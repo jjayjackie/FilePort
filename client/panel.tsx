@@ -804,7 +804,9 @@ export function FilePortPanel({
             refreshCurrent();
             return;
           }
-          await new Promise((r) => setTimeout(r, 150));
+          await new Promise<void>((r) => {
+            setTimeout(() => r(), 150);
+          });
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -867,7 +869,9 @@ export function FilePortPanel({
         } catch {
           return;
         }
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise<void>((r) => {
+          setTimeout(() => r(), 250);
+        });
       }
     };
     void poll();
