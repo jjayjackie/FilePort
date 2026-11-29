@@ -11,7 +11,6 @@ import type {
   uploadFinish,
   uploadPut,
   uploadPut64,
-  wireEcho,
 } from "../shared/contracts";
 import {
   BASE64_RAW_CHUNK_BYTES,
