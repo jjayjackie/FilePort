@@ -79,7 +79,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(sessionOpen, async ({ workspaceId }, { paseo }) => {
     await serviceByContext.init();
     const ws = await paseo.workspaces.ref(workspaceId).refresh();
-    const directory = ws?.directory;
+    const directory = ws?.workspaceDirectory;
     if (!directory) {
       throw new Error(`Workspace ${workspaceId} is unavailable or has no directory`);
     }
