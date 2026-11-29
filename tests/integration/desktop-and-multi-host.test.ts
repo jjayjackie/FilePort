@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { hmacSha256HexClient } from "../../client/crypto";
 import type { DesktopProof, DiscoveredMount } from "../../shared/schemas";
-import type { DesktopLaunchEnvironment, ExecCommand } from "../../server/desktop/launch";
+import { buildSshArgv, type DesktopLaunchEnvironment, type ExecCommand } from "../../server/desktop/launch";
 import { FilePortService } from "../../server/service";
 
 function makeProof(deviceId: string, secretHex: string, scope: string): DesktopProof {
@@ -242,7 +242,22 @@ test("two-daemon scenario: pairing, mount mapping precedence, offline-mount safe
     assert.equal(sshRes.status, "matched");
     assert.equal(sshRes.effectiveAction, "open-ssh-terminal");
     assert.ok(sshRes.sshCommandPreview?.includes("ssh -t -p 2222 alice@build.example.com"));
-    assert.ok(sshRes.sshCommandPreview?.includes("o'\\''malley; $bad"));
+    const directArgv = buildSshArgv({
+      host: "build.example.com",
+      user: "alice",
+      port: 2222,
+      remoteDir: "/srv/projects/o'malley; $bad",
+    });
+    assert.equal(
+      directArgv.argv[directArgv.argv.length - 1],
+      "cd '/srv/projects/o'\\''malley; $bad' && exec \"$SHELL\" -l",
+    );
+    await desktopService.desktopResolver.openAction({
+      deviceId,
+      actionToken: sshRes.actionToken!,
+      terminalId: "Terminal",
+    });
+    assert.equal(executedCommands.at(-1)?.command, "/usr/bin/osascript");
 
     // 8. Tied mappings return status "ambiguous" with both candidates
     mountOnline = true;
