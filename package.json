@@ -1,0 +1,46 @@
+{
+  "name": "file-port",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Browse workspace and parent directories, transfer files to Paseo hosts, and open mapped paths on your desktop.",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json",
+    "lint": "eslint .",
+    "test": "node --import tsx --test --test-reporter=spec tests/unit/*.test.ts tests/integration/*.test.ts",
+    "audit": "node scripts/audit-boundaries.mjs",
+    "bundle:check": "node scripts/bundle-check.mjs",
+    "assets:check": "node scripts/check-assets.mjs",
+    "stage": "node scripts/stage.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@getpaseo/client": "0.18.1",
+    "@getpaseo/plugin": "0.18.1",
+    "@getpaseo/protocol": "0.18.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^24.0.0",
+    "@types/react": "~19.2.0",
+    "esbuild": "^0.25.0",
+    "eslint": "^9.39.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "react": "19.2.3",
+    "react-native": "0.86.3",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.0",
+    "zod": "^4.4.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "author": "jjayjackie",
+  "homepage": "https://github.com/jjayjackie/FilePort",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jjayjackie/FilePort.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jjayjackie/FilePort/issues"
+  }
+}
