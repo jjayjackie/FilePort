@@ -1,0 +1,338 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+import {
+  BASE64_MAX_CHARS,
+  DEFAULT_MAX_CONCURRENT_TRANSFERS,
+  DEFAULT_MAX_PATH_SEGMENTS,
+  DEFAULT_MAX_RECURSIVE_ENTRIES,
+  DEFAULT_MAX_STAGED_BYTES,
+  DEFAULT_PREVIEW_MAX_BYTES,
+  DEFAULT_TRANSFER_LEASE_MS,
+  isValidSegmentName,
+} from "./frames";
+
+export const CapSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export const OpIdSchema = z.uuid();
+export const OffsetSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const RevSchema = z.string().min(1).max(256);
+export const PathStringSchema = z.string().min(1).max(4096);
+export const NameSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .refine(isValidSegmentName, "Invalid filesystem segment name");
+
+export const EntryKindSchema = z.enum(["file", "directory", "link", "other"]);
+export type EntryKind = z.infer<typeof EntryKindSchema>;
+
+export const LinkTargetKindSchema = z.enum(["file", "directory", "broken", "outside", "loop", "other"]);
+export type LinkTargetKind = z.infer<typeof LinkTargetKindSchema>;
+
+export const RootModeSchema = z.enum(["read", "write"]);
+export type RootMode = z.infer<typeof RootModeSchema>;
+
+export const RootOriginSchema = z.enum(["workspace", "home", "granted", "configured"]);
+export type RootOrigin = z.infer<typeof RootOriginSchema>;
+
+export const SortFieldSchema = z.enum(["name", "modified", "size"]);
+export type SortField = z.infer<typeof SortFieldSchema>;
+
+export const SortDirectionSchema = z.enum(["asc", "desc"]);
+export type SortDirection = z.infer<typeof SortDirectionSchema>;
+
+export const ConflictPolicySchema = z.enum(["fail", "skip", "keepBoth", "replace"]);
+export type ConflictPolicy = z.infer<typeof ConflictPolicySchema>;
+
+export const PlatformFlavorSchema = z.enum(["posix", "win32"]);
+export type PlatformFlavor = z.infer<typeof PlatformFlavorSchema>;
+
+export const HostOsSchema = z.enum(["darwin", "linux", "win32", "other"]);
+export type HostOs = z.infer<typeof HostOsSchema>;
+
+export const EntrySchema = z.strictObject({
+  id: CapSchema,
+  name: z.string().min(1).max(512),
+  kind: EntryKindSchema,
+  revision: RevSchema,
+  size: z.number().int().nonnegative(),
+  modifiedAt: z.string().min(1).max(64),
+  permissions: z.string().max(32),
+  hidden: z.boolean(),
+  readable: z.boolean(),
+  writable: z.boolean(),
+  linkTargetKind: LinkTargetKindSchema.optional(),
+  displayPath: PathStringSchema,
+});
+export type FileEntry = z.infer<typeof EntrySchema>;
+
+export const RootGrantSchema = z.strictObject({
+  rootId: CapSchema,
+  label: z.string().min(1).max(256),
+  displayPath: PathStringSchema,
+  mode: RootModeSchema,
+  origin: RootOriginSchema,
+  dirCap: CapSchema,
+  removable: z.boolean(),
+});
+export type RootGrant = z.infer<typeof RootGrantSchema>;
+
+export const BreadcrumbSegmentSchema = z.strictObject({
+  label: z.string().min(1).max(256),
+  displayPath: PathStringSchema,
+  dirCap: CapSchema.nullable(),
+  authorized: z.boolean(),
+});
+export type BreadcrumbSegment = z.infer<typeof BreadcrumbSegmentSchema>;
+
+export const DirectoryContextSchema = z.strictObject({
+  dir: CapSchema,
+  rootId: CapSchema,
+  displayPath: PathStringSchema,
+  workspaceRelativePath: z.string().nullable(),
+  mode: RootModeSchema,
+  canGoUp: z.boolean(),
+  upBoundaryReason: z.enum(["fs_root", "grant_boundary", "permission_denied"]).nullable(),
+  proposedParentPath: PathStringSchema.nullable(),
+  breadcrumbs: z.array(BreadcrumbSegmentSchema),
+});
+export type DirectoryContext = z.infer<typeof DirectoryContextSchema>;
+
+export const ResourceLimitsSchema = z.strictObject({
+  binaryChunkBytes: z.number().int().positive(),
+  base64RawChunkBytes: z.number().int().positive(),
+  maxPathSegments: z.number().int().positive(),
+  maxRecursiveEntries: z.number().int().positive(),
+  transferLeaseMs: z.number().int().positive(),
+  maxConcurrentTransfers: z.number().int().positive(),
+  maxStagedBytes: z.number().int().positive(),
+  previewMaxBytes: z.number().int().positive(),
+});
+export type ResourceLimits = z.infer<typeof ResourceLimitsSchema>;
+
+export const HostCapabilitiesSchema = z.strictObject({
+  os: HostOsSchema,
+  pathFlavor: PlatformFlavorSchema,
+  hostname: z.string().min(1).max(255),
+  homePath: PathStringSchema.nullable(),
+  allowWiderRootGrants: z.boolean(),
+  supportsNativeDesktopOpen: z.boolean(),
+  desktopOpenUnavailableReason: z.string().nullable(),
+  availableTerminals: z.array(z.string().min(1).max(64)),
+  fileManagerLabel: z.enum(["finder", "explorer", "files", "folder"]),
+});
+export type HostCapabilities = z.infer<typeof HostCapabilitiesSchema>;
+
+export const MutationConflictSchema = z.strictObject({
+  code: z.enum(["exists", "revision_mismatch", "type_mismatch", "protected_path", "boundary_denied", "not_found"]),
+  message: z.string().min(1).max(512),
+  existingEntry: EntrySchema.optional(),
+});
+export type MutationConflict = z.infer<typeof MutationConflictSchema>;
+
+export const OperationReceiptSchema = z.strictObject({
+  op: OpIdSchema,
+  status: z.enum(["committed", "skipped", "conflict", "failed"]),
+  entry: EntrySchema.optional(),
+  conflict: MutationConflictSchema.optional(),
+  message: z.string().max(512).optional(),
+  committedAt: z.string().min(1).max(64),
+});
+export type OperationReceipt = z.infer<typeof OperationReceiptSchema>;
+
+export const TrashItemSchema = z.strictObject({
+  trashId: CapSchema,
+  originalPath: PathStringSchema,
+  originalName: z.string().min(1).max(255),
+  kind: EntryKindSchema,
+  size: z.number().int().nonnegative(),
+  deletedAt: z.string().min(1).max(64),
+  revision: RevSchema,
+  sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+});
+export type TrashItem = z.infer<typeof TrashItemSchema>;
+
+export const TransferPhaseSchema = z.enum([
+  "pending",
+  "transferring",
+  "conflict",
+  "committed",
+  "aborted",
+  "expired",
+  "failed",
+]);
+export type TransferPhase = z.infer<typeof TransferPhaseSchema>;
+
+export const TransferStatusSchema = z.strictObject({
+  transfer: CapSchema,
+  direction: z.enum(["upload", "download"]),
+  phase: TransferPhaseSchema,
+  acknowledgedOffset: OffsetSchema,
+  totalSize: OffsetSchema,
+  expiresAt: z.string().min(1).max(64),
+  finalReceipt: OperationReceiptSchema.optional(),
+  error: z.string().max(512).optional(),
+});
+export type TransferStatus = z.infer<typeof TransferStatusSchema>;
+
+export const SearchHitSchema = z.strictObject({
+  entry: EntrySchema,
+  relativePath: z.string().min(1).max(4096),
+  parentCap: CapSchema,
+});
+export type SearchHit = z.infer<typeof SearchHitSchema>;
+
+export const JobStatusSchema = z.strictObject({
+  jobId: CapSchema,
+  kind: z.enum(["search", "copy", "move", "tar"]),
+  status: z.enum(["running", "completed", "cancelled", "failed"]),
+  scannedCount: z.number().int().nonnegative(),
+  processedCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative().nullable(),
+  truncated: z.boolean(),
+  searchHits: z.array(SearchHitSchema).optional(),
+  nextCursor: z.string().max(256).nullable().optional(),
+  committedItems: z.array(EntrySchema).optional(),
+  conflicts: z.array(MutationConflictSchema).optional(),
+  error: z.string().max(512).optional(),
+});
+export type JobStatus = z.infer<typeof JobStatusSchema>;
+
+export const MountProtocolSchema = z.enum(["sshfs", "sftp", "smb", "nfs", "fuse-t", "unknown"]);
+export type MountProtocol = z.infer<typeof MountProtocolSchema>;
+
+export const DiscoveredMountSchema = z.strictObject({
+  mountId: z.string().min(1).max(128),
+  protocol: MountProtocolSchema,
+  localMountpoint: PathStringSchema,
+  remoteHost: z.string().max(255).nullable(),
+  remoteUser: z.string().max(64).nullable(),
+  remotePort: z.number().int().min(1).max(65535).nullable(),
+  remotePrefix: z.string().max(4096).nullable(),
+  fsType: z.string().min(1).max(64),
+  requiresExplicitMapping: z.boolean(),
+  supportsPosixCwd: z.boolean(),
+  note: z.string().max(256).nullable(),
+});
+export type DiscoveredMount = z.infer<typeof DiscoveredMountSchema>;
+
+export const MountMappingSchema = z.strictObject({
+  id: z.string().min(1).max(128),
+  desktopHostId: z.string().min(1).max(256),
+  remoteHostId: z.string().min(1).max(256),
+  remoteHostLabel: z.string().min(1).max(256),
+  remotePrefix: PathStringSchema,
+  remoteFlavor: PlatformFlavorSchema,
+  localPrefix: PathStringSchema,
+  protocol: MountProtocolSchema,
+  mountIdentity: z.string().max(256).nullable(),
+  sshHost: z.string().max(255).nullable(),
+  sshUser: z.string().max(64).nullable(),
+  sshPort: z.number().int().min(1).max(65535).nullable(),
+  enabled: z.boolean(),
+});
+export type MountMapping = z.infer<typeof MountMappingSchema>;
+
+export const DesktopActionKindSchema = z.enum([
+  "reveal",
+  "open-containing-folder",
+  "open-native-terminal",
+  "open-ssh-terminal",
+]);
+export type DesktopActionKind = z.infer<typeof DesktopActionKindSchema>;
+
+export const DesktopProofSchema = z.strictObject({
+  deviceId: z.string().min(8).max(128),
+  timestamp: z.number().int().positive(),
+  nonce: z.string().regex(/^[0-9a-f]{32}$/),
+  signature: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export type DesktopProof = z.infer<typeof DesktopProofSchema>;
+
+export const DesktopCandidateSchema = z.strictObject({
+  source: z.enum(["mapping", "auto-mount"]),
+  label: z.string().min(1).max(256),
+  localPath: PathStringSchema,
+  protocol: MountProtocolSchema,
+  mappingId: z.string().max(128).nullable(),
+});
+export type DesktopCandidate = z.infer<typeof DesktopCandidateSchema>;
+
+export const DesktopResolveResultSchema = z.strictObject({
+  status: z.enum(["matched", "ambiguous", "unbound", "mount_offline", "unavailable"]),
+  requestedAction: DesktopActionKindSchema,
+  effectiveAction: DesktopActionKindSchema.nullable(),
+  resolvedLocalPath: PathStringSchema.nullable(),
+  sshCommandPreview: z.string().max(1024).nullable(),
+  actionToken: CapSchema.nullable(),
+  expiresAt: z.string().max(64).nullable(),
+  reason: z.string().max(512).nullable(),
+  candidates: z.array(DesktopCandidateSchema),
+  availableTerminals: z.array(z.string().min(1).max(64)),
+});
+export type DesktopResolveResult = z.infer<typeof DesktopResolveResultSchema>;
+
+export const Base64PayloadSchema = z.string().max(BASE64_MAX_CHARS);
+
+/** Host-scoped settings persisted by Paseo daemon for this plugin installation. */
+export const HostSettingsSchema = z.strictObject({
+  allowWiderRootGrants: z.boolean().default(true),
+  preconfiguredRoots: z
+    .array(
+      z.strictObject({
+        path: PathStringSchema,
+        label: z.string().min(1).max(128),
+        mode: RootModeSchema.default("read"),
+      }),
+    )
+    .max(32)
+    .default([]),
+  preferredTerminal: z.string().max(64).default("auto"),
+  maxPathSegments: z.number().int().min(8).max(128).default(DEFAULT_MAX_PATH_SEGMENTS),
+  maxRecursiveEntries: z.number().int().min(100).max(50_000).default(DEFAULT_MAX_RECURSIVE_ENTRIES),
+  transferLeaseMs: z.number().int().min(60_000).max(3_600_000).default(DEFAULT_TRANSFER_LEASE_MS),
+  maxConcurrentTransfers: z.number().int().min(1).max(4).default(DEFAULT_MAX_CONCURRENT_TRANSFERS),
+  maxStagedBytes: z.number().int().min(16 * 1024 * 1024).max(2 * 1024 * 1024 * 1024).default(DEFAULT_MAX_STAGED_BYTES),
+  previewMaxBytes: z.number().int().min(4096).max(1024 * 1024).default(DEFAULT_PREVIEW_MAX_BYTES),
+});
+export type HostSettings = z.infer<typeof HostSettingsSchema>;
+
+export const hostSettingsDefinition = defineSettings({
+  id: "host_policy",
+  scope: "host",
+  version: 1,
+  schema: HostSettingsSchema,
+});
+
+/** Device-scoped settings persisted per Paseo app client. */
+export const DeviceSettingsSchema = z.strictObject({
+  showHiddenFiles: z.boolean().default(false),
+  sortField: SortFieldSchema.default("name"),
+  sortDirection: SortDirectionSchema.default("asc"),
+  rememberRecentPaths: z.boolean().default(true),
+  preferredDesktopHostId: z.string().max(256).default(""),
+  enableSameWindowHandoff: z.boolean().default(true),
+  showPreviewPaneOnWide: z.boolean().default(true),
+});
+export type DeviceSettings = z.infer<typeof DeviceSettingsSchema>;
+
+export const deviceSettingsDefinition = defineSettings({
+  id: "device_prefs",
+  scope: "device",
+  version: 1,
+  schema: DeviceSettingsSchema,
+});
+
+/** Tab persisted UI state stored via Paseo's `useTabState`. */
+export const PanelTabStateSchema = z.strictObject({
+  version: z.literal(1),
+  currentPath: z.string().max(4096).nullable(),
+  showHidden: z.boolean().optional(),
+  sortField: SortFieldSchema.optional(),
+  sortDirection: SortDirectionSchema.optional(),
+});
+export type PanelTabState = z.infer<typeof PanelTabStateSchema>;
+
+export const DEFAULT_PANEL_TAB_STATE: PanelTabState = {
+  version: 1,
+  currentPath: null,
+};

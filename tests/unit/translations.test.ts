@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+
+function flatten(obj: Record<string, unknown>, prefix = "", out = new Map<string, string>()): Map<string, string> {
+  for (const [key, value] of Object.entries(obj)) {
+    const full = prefix ? `${prefix}.${key}` : key;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      flatten(value as Record<string, unknown>, full, out);
+    } else if (typeof value === "string") {
+      out.set(full, value);
+    } else {
+      throw new Error(`Unexpected non-string translation leaf at ${full}`);
+    }
+  }
+  return out;
+}
+
+function placeholders(value: string): string[] {
+  return [...value.matchAll(/\{\{([a-zA-Z0-9_]+)\}\}/g)].map((m) => m[1]).sort();
+}
+
+test("en.json and zh-CN.json have identical keys and interpolation variables", async () => {
+  const enRaw = JSON.parse(await readFile(join(root, "client/locales/en.json"), "utf8")) as Record<string, unknown>;
+  const zhRaw = JSON.parse(await readFile(join(root, "client/locales/zh-CN.json"), "utf8")) as Record<string, unknown>;
+  const en = flatten(enRaw);
+  const zh = flatten(zhRaw);
+
+  assert.ok(en.size > 80, "expected rich translation catalog");
+  assert.deepEqual([...en.keys()].sort(), [...zh.keys()].sort());
+  for (const [key, enVal] of en) {
+    assert.deepEqual(placeholders(zh.get(key)!), placeholders(enVal), `placeholder mismatch at ${key}`);
+  }
+});
+
+test("OVERVIEW.md and OVERVIEW.zh-CN.md satisfy Paseo registry validator rules", async () => {
+  for (const file of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
+    const text = await readFile(join(root, file), "utf8");
+    assert.ok(text.trim().length > 200, `${file} should be substantive`);
+    assert.equal(/\bpaseo\s+plugin\s+add\b/i.test(text), false, `${file} must not include paseo plugin add`);
+    assert.equal(/\bnpm\s+(?:install|i)\b/i.test(text), false, `${file} must not include npm install`);
+    assert.equal(/img\.shields\.io/i.test(text), false, `${file} must not contain badges`);
+  }
+});
+
+test("sidebar SVG icon complies with Paseo inline SVG safety rules", async () => {
+  const svg = await readFile(join(root, "client/icons/file-port.svg"), "utf8");
+  assert.ok(svg.trimStart().startsWith("<svg"));
+  assert.ok(svg.includes("currentColor"));
+  assert.equal(/<(script|style|foreignObject)/i.test(svg), false);
+  assert.equal(/\son[a-z]+\s*=|javascript:/i.test(svg), false);
+});

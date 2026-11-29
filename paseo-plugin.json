@@ -1,0 +1,21 @@
+{
+  "id": "file-port",
+  "name": "FilePort",
+  "description": "Browse workspace and parent directories, transfer files to Paseo hosts, and open mapped paths on your desktop.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshots/explorer-en-light.png",
+    "assets/screenshots/explorer-en-dark.png",
+    "assets/screenshots/explorer-zh-light.png",
+    "assets/screenshots/explorer-zh-dark.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "FilePort",
+      "description": "浏览工作区及上级目录，向 Paseo 主机拖拽传输文件，并在本机打开已挂载映射的目录与终端。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}
