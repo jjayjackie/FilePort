@@ -62,6 +62,7 @@ export const EntrySchema = z.strictObject({
   writable: z.boolean(),
   linkTargetKind: LinkTargetKindSchema.optional(),
   displayPath: PathStringSchema,
+  workspaceRelativePath: z.string().nullable().optional(),
 });
 export type FileEntry = z.infer<typeof EntrySchema>;
 
@@ -110,6 +111,7 @@ export const ResourceLimitsSchema = z.strictObject({
 export type ResourceLimits = z.infer<typeof ResourceLimitsSchema>;
 
 export const HostCapabilitiesSchema = z.strictObject({
+  hostInstanceId: CapSchema,
   os: HostOsSchema,
   pathFlavor: PlatformFlavorSchema,
   hostname: z.string().min(1).max(255),
@@ -142,9 +144,10 @@ export type OperationReceipt = z.infer<typeof OperationReceiptSchema>;
 export const TrashItemSchema = z.strictObject({
   trashId: CapSchema,
   originalPath: PathStringSchema,
-  originalName: z.string().min(1).max(255),
+  originalName: NameSchema,
   kind: EntryKindSchema,
   size: z.number().int().nonnegative(),
+  sizeKnown: z.boolean().default(true),
   deletedAt: z.string().min(1).max(64),
   revision: RevSchema,
   sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -156,6 +159,7 @@ export const TransferPhaseSchema = z.enum([
   "transferring",
   "conflict",
   "committed",
+  "skipped",
   "aborted",
   "expired",
   "failed",
@@ -178,8 +182,19 @@ export const SearchHitSchema = z.strictObject({
   entry: EntrySchema,
   relativePath: z.string().min(1).max(4096),
   parentCap: CapSchema,
+  parentDisplayPath: PathStringSchema,
 });
 export type SearchHit = z.infer<typeof SearchHitSchema>;
+
+export const PreparedDownloadSchema = z.strictObject({
+  transfer: CapSchema,
+  fileName: z.string().min(1).max(512),
+  mimeType: z.string().min(1).max(128),
+  totalSize: OffsetSchema,
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  expiresAt: z.string().min(1).max(64),
+});
+export type PreparedDownload = z.infer<typeof PreparedDownloadSchema>;
 
 export const JobStatusSchema = z.strictObject({
   jobId: CapSchema,
@@ -193,6 +208,7 @@ export const JobStatusSchema = z.strictObject({
   nextCursor: z.string().max(256).nullable().optional(),
   committedItems: z.array(EntrySchema).optional(),
   conflicts: z.array(MutationConflictSchema).optional(),
+  preparedDownload: PreparedDownloadSchema.optional(),
   error: z.string().max(512).optional(),
 });
 export type JobStatus = z.infer<typeof JobStatusSchema>;
@@ -203,11 +219,15 @@ export type MountProtocol = z.infer<typeof MountProtocolSchema>;
 export const DiscoveredMountSchema = z.strictObject({
   mountId: z.string().min(1).max(128),
   protocol: MountProtocolSchema,
-  localMountpoint: PathStringSchema,
+  /** POSIX or Windows filesystem mountpoint; null for URI-only mounts (e.g. GVFS without FUSE path). */
+  localMountpoint: PathStringSchema.nullable(),
+  /** Sanitized file-manager URI without credentials, query, or fragment (for URI-only GVFS). */
+  remoteUri: z.string().max(4096).nullable(),
   remoteHost: z.string().max(255).nullable(),
   remoteUser: z.string().max(64).nullable(),
   remotePort: z.number().int().min(1).max(65535).nullable(),
   remotePrefix: z.string().max(4096).nullable(),
+  mountRoot: z.string().max(4096).nullable(),
   fsType: z.string().min(1).max(64),
   requiresExplicitMapping: z.boolean(),
   supportsPosixCwd: z.boolean(),
@@ -242,9 +262,12 @@ export type DesktopActionKind = z.infer<typeof DesktopActionKindSchema>;
 
 export const DesktopProofSchema = z.strictObject({
   deviceId: z.string().min(8).max(128),
+  hostInstanceId: CapSchema,
+  epoch: z.number().int().nonnegative(),
   timestamp: z.number().int().positive(),
   nonce: z.string().regex(/^[0-9a-f]{32}$/),
-  signature: z.string().regex(/^[0-9a-f]{64}$/),
+  requestHash: CapSchema,
+  signature: CapSchema,
 });
 export type DesktopProof = z.infer<typeof DesktopProofSchema>;
 

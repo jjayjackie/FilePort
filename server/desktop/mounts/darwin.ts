@@ -8,8 +8,8 @@ const execFileAsync = promisify(execFile);
 /**
  * Pure parser for macOS `/sbin/mount` lines:
  *   `<source> on <mountpoint> (<fstype>, opt1, opt2, ...)`
- * Deliberately drops mount options (only reads the filesystem type token) and flags
- * Fuse-T / loopback mounts as requiring explicit user mapping.
+ * Drops all mount options, strips SMB credentials, flags Fuse-T/loopback mounts for explicit
+ * mapping, and hashes the full endpoint tuple into `mountId`.
  */
 export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
@@ -32,7 +32,11 @@ export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
     let requiresExplicitMapping = false;
     let note: string | null = null;
 
-    if (fsType.includes("fuse-t") || source.toLowerCase().includes("fuse-t") || (fsType === "nfs" && /^localhost:|^127\.0\.0\.1:|^\[?::1\]?:/i.test(source))) {
+    if (
+      fsType.includes("fuse-t") ||
+      source.toLowerCase().includes("fuse-t") ||
+      (fsType === "nfs" && /^localhost:|^127\.0\.0\.1:|^\[?::1\]?:/i.test(source))
+    ) {
       protocol = "fuse-t";
       requiresExplicitMapping = true;
       note = "Fuse-T / loopback export cannot uniquely identify the original SSH host; bind an explicit mapping";
@@ -66,14 +70,17 @@ export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
       continue;
     }
 
+    const identityMaterial = `darwin|${fsType}|${mountpoint}|${remoteUser ?? ""}|${remoteHost ?? ""}|${remotePort ?? ""}|${remotePrefix ?? ""}`;
     mounts.push({
-      mountId: sha256Hex(`darwin:${fsType}:${mountpoint}:${remoteHost ?? ""}:${remotePrefix ?? ""}`).slice(0, 24),
+      mountId: sha256Hex(identityMaterial).slice(0, 32),
       protocol,
       localMountpoint: mountpoint,
+      remoteUri: null,
       remoteHost,
       remoteUser,
       remotePort,
       remotePrefix,
+      mountRoot: "/",
       fsType,
       requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -105,7 +112,7 @@ function parseMacSmbSource(source: string): {
   host: string | null;
   remotePrefix: string | null;
 } {
-  // Strip any password portion if present in `//user:pass@host/share` before storing!
+  // Always strip any password component from `//user:pass@host/share`.
   const cleaned = source.replace(/^\/\//, "");
   const slashIdx = cleaned.indexOf("/");
   const authority = slashIdx >= 0 ? cleaned.slice(0, slashIdx) : cleaned;

@@ -1,18 +1,19 @@
 import { join } from "node:path";
-import { normalizePrefixPath } from "../../shared/frames";
-import type { MountMapping } from "../../shared/schemas";
+import { z } from "zod";
+import { isAbsolutePathForFlavor, normalizePrefixPath } from "../../shared/frames";
+import { MountMappingSchema, type MountMapping } from "../../shared/schemas";
 import { KeyedMutex, readPrivateJson, sha256Hex, writePrivateJsonAtomic } from "../storage";
 
-interface MappingsFile {
-  version: 1;
-  counter: number;
-  revision: string;
-  mappings: MountMapping[];
-}
+const MappingsFileSchema = z.strictObject({
+  version: z.literal(1),
+  counter: z.number().int().nonnegative(),
+  revision: z.string().min(1).max(256),
+  mappings: z.array(MountMappingSchema),
+});
 
 /**
  * Owner-only persistent mount mappings store on the local desktop daemon, with optimistic
- * revision checking to avoid conflicting concurrent edits.
+ * revision checking, absolute-path validation, and in-place editing by stable ID.
  */
 export class MountMappingStore {
   private readonly filePath: string;
@@ -20,21 +21,30 @@ export class MountMappingStore {
   private counter = 0;
   private revision = "rev-0-empty";
   private mappings: MountMapping[] = [];
-  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
-  constructor(dataDir: string) {
+  constructor(
+    dataDir: string,
+    private readonly localPlatform: NodeJS.Platform = process.platform,
+  ) {
     this.filePath = join(dataDir, "mount-mappings.json");
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await readPrivateJson<MappingsFile>(this.filePath).catch(() => null);
-    if (raw && raw.version === 1 && Array.isArray(raw.mappings)) {
-      this.counter = typeof raw.counter === "number" ? raw.counter : 0;
-      this.mappings = raw.mappings;
-      this.revision = typeof raw.revision === "string" && raw.revision ? raw.revision : this.computeRevision();
+  async ensureLoaded(): Promise<void> {
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadInternal();
     }
-    this.loaded = true;
+    return this.loadPromise;
+  }
+
+  private async loadInternal(): Promise<void> {
+    const raw = await readPrivateJson<unknown>(this.filePath).catch(() => null);
+    const parsed = MappingsFileSchema.safeParse(raw);
+    if (parsed.success) {
+      this.counter = parsed.data.counter;
+      this.mappings = parsed.data.mappings;
+      this.revision = parsed.data.revision || this.computeRevision();
+    }
   }
 
   private computeRevision(): string {
@@ -44,8 +54,8 @@ export class MountMappingStore {
   private async persist(): Promise<void> {
     this.counter += 1;
     this.revision = this.computeRevision();
-    const payload: MappingsFile = {
-      version: 1,
+    const payload = {
+      version: 1 as const,
       counter: this.counter,
       revision: this.revision,
       mappings: this.mappings,
@@ -58,13 +68,24 @@ export class MountMappingStore {
     return { revision: this.revision, mappings: [...this.mappings] };
   }
 
-  async save(expectedRevision: string, inputMapping: MountMapping): Promise<{
+  async save(
+    expectedRevision: string,
+    inputMapping: MountMapping,
+  ): Promise<{
     status: "saved" | "conflict";
     revision: string;
     mappings: MountMapping[];
     error?: string;
   }> {
     await this.ensureLoaded();
+    const localFlavor = this.localPlatform === "win32" ? "win32" : "posix";
+    if (!isAbsolutePathForFlavor(inputMapping.remotePrefix, inputMapping.remoteFlavor)) {
+      throw new Error(`Remote prefix must be a valid absolute ${inputMapping.remoteFlavor} path`);
+    }
+    if (!isAbsolutePathForFlavor(inputMapping.localPrefix, localFlavor)) {
+      throw new Error(`Local mount prefix must be a valid absolute ${localFlavor} path`);
+    }
+
     return this.mutex.run("mappings", async () => {
       if (expectedRevision !== this.revision) {
         return {
@@ -77,7 +98,7 @@ export class MountMappingStore {
       const normalized: MountMapping = {
         ...inputMapping,
         remotePrefix: normalizePrefixPath(inputMapping.remotePrefix, inputMapping.remoteFlavor),
-        localPrefix: inputMapping.localPrefix.trim(),
+        localPrefix: normalizePrefixPath(inputMapping.localPrefix, localFlavor),
       };
       const idx = this.mappings.findIndex((item) => item.id === normalized.id);
       if (idx >= 0) {
@@ -94,7 +115,10 @@ export class MountMappingStore {
     });
   }
 
-  async remove(expectedRevision: string, mappingId: string): Promise<{
+  async remove(
+    expectedRevision: string,
+    mappingId: string,
+  ): Promise<{
     status: "saved" | "conflict";
     revision: string;
     mappings: MountMapping[];

@@ -9,7 +9,6 @@ import {
   DesktopResolveResultSchema,
   DirectoryContextSchema,
   DiscoveredMountSchema,
-  EntryKindSchema,
   EntrySchema,
   HostCapabilitiesSchema,
   JobStatusSchema,
@@ -21,6 +20,7 @@ import {
   OperationReceiptSchema,
   PathStringSchema,
   PlatformFlavorSchema,
+  PreparedDownloadSchema,
   ResourceLimitsSchema,
   RevSchema,
   RootGrantSchema,
@@ -30,6 +30,10 @@ import {
   TransferStatusSchema,
   TrashItemSchema,
 } from "./schemas";
+
+/**
+ * Every RPC method name strictly matches Paseo v0.18.1's `^[a-z][a-z0-9._-]*$` contract.
+ */
 
 /** Single-byte binary transport capability probe (top-level Uint8Array). */
 export const wireEcho = defineRpc({
@@ -121,7 +125,7 @@ export const dirResolve = defineRpc({
 });
 
 export const dirResolvePath = defineRpc({
-  name: "dir.resolvePath",
+  name: "dir.resolve-path",
   input: z.strictObject({
     session: CapSchema,
     path: PathStringSchema,
@@ -168,6 +172,8 @@ export const entryStat = defineRpc({
     canPreview: z.boolean(),
     canWrite: z.boolean(),
     linkTargetDisplay: z.string().max(4096).nullable(),
+    /** Canonical directory path to request a grant for when a symlink points outside authorized roots. */
+    grantTargetDir: PathStringSchema.nullable(),
   }),
 });
 
@@ -302,7 +308,7 @@ export const trashRestore = defineRpc({
 });
 
 export const trashPreviewPurge = defineRpc({
-  name: "trash.previewPurge",
+  name: "trash.preview-purge",
   input: z.strictObject({
     session: CapSchema,
     trashIds: z.array(CapSchema).min(1).max(200).optional(),
@@ -313,6 +319,7 @@ export const trashPreviewPurge = defineRpc({
     expiresAt: z.string().min(1).max(64),
     count: z.number().int().nonnegative(),
     totalBytes: z.number().int().nonnegative(),
+    hasUnknownSizes: z.boolean(),
     items: z.array(TrashItemSchema),
   }),
 });
@@ -378,7 +385,7 @@ export const uploadFinish = defineRpc({
   input: z.strictObject({
     transfer: CapSchema,
     size: OffsetSchema,
-    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    sha256: CapSchema,
     op: OpIdSchema,
   }),
   output: OperationReceiptSchema,
@@ -400,6 +407,25 @@ export const transferAbort = defineRpc({
   output: TransferStatusSchema,
 });
 
+/**
+ * Starts asynchronous download preparation (pinning a file or creating a POSIX ustar `.tar`)
+ * as a cancellable job so large files/folders never hit Paseo's 30-second RPC timeout.
+ */
+export const downloadPrepare = defineRpc({
+  name: "download.prepare",
+  input: z.strictObject({
+    session: CapSchema,
+    entry: CapSchema,
+    expectedRev: RevSchema,
+    format: z.enum(["file", "tar"]).default("file"),
+    op: OpIdSchema,
+  }),
+  output: z.strictObject({
+    jobId: CapSchema,
+  }),
+});
+
+/** Direct fast-path download open for regular files (returns prepared transfer handle without blocking hash). */
 export const downloadBegin = defineRpc({
   name: "download.begin",
   input: z.strictObject({
@@ -409,14 +435,7 @@ export const downloadBegin = defineRpc({
     format: z.enum(["file", "tar"]).default("file"),
     op: OpIdSchema,
   }),
-  output: z.strictObject({
-    transfer: CapSchema,
-    fileName: z.string().min(1).max(512),
-    mimeType: z.string().min(1).max(128),
-    totalSize: OffsetSchema,
-    sha256: z.string().regex(/^[0-9a-f]{64}$/),
-    expiresAt: z.string().min(1).max(64),
-  }),
+  output: PreparedDownloadSchema,
 });
 
 export const downloadRead = defineRpc({
@@ -485,7 +504,7 @@ export const opStatus = defineRpc({
   }),
 });
 
-// --- Desktop pairing, mount discovery, persistent mappings, and local OS openers ---
+// --- Desktop pairing, mount discovery, persistent mappings, and authenticated OS launchers ---
 
 export const desktopPairStatus = defineRpc({
   name: "desktop.pair.status",
@@ -493,6 +512,8 @@ export const desktopPairStatus = defineRpc({
     deviceId: z.string().min(8).max(128),
   }),
   output: z.strictObject({
+    hostInstanceId: CapSchema,
+    epoch: z.number().int().nonnegative(),
     paired: z.boolean(),
     pairedAt: z.string().max(64).nullable(),
     deviceCount: z.number().int().nonnegative(),
@@ -500,17 +521,22 @@ export const desktopPairStatus = defineRpc({
   }),
 });
 
+/**
+ * Initiates local desktop pairing. The 6-character challenge code is NEVER returned over RPC;
+ * it is written exclusively to an owner-only local file on the desktop host (`pairing-code.txt`).
+ */
 export const desktopPairBegin = defineRpc({
   name: "desktop.pair.begin",
   input: z.strictObject({
     deviceId: z.string().min(8).max(128),
     deviceLabel: z.string().min(1).max(128),
+    purpose: z.enum(["pair", "revoke"]).default("pair"),
   }),
   output: z.strictObject({
     challengeId: CapSchema,
-    challengeCode: z.string().regex(/^[A-Z0-9]{6}$/),
+    challengeFilePath: PathStringSchema,
     expiresAt: z.string().min(1).max(64),
-    note: z.string().max(256),
+    note: z.string().max(320),
   }),
 });
 
@@ -521,9 +547,12 @@ export const desktopPairFinish = defineRpc({
     challengeCode: z.string().min(6).max(12),
     deviceId: z.string().min(8).max(128),
     deviceLabel: z.string().min(1).max(128),
-    deviceSecret: z.string().regex(/^[0-9a-f]{64}$/),
+    deviceSecret: CapSchema,
+    replaceExisting: z.boolean().default(false),
   }),
   output: z.strictObject({
+    hostInstanceId: CapSchema,
+    epoch: z.number().int().nonnegative(),
     paired: z.boolean(),
     pairedAt: z.string().min(1).max(64),
   }),
@@ -533,9 +562,13 @@ export const desktopPairRevoke = defineRpc({
   name: "desktop.pair.revoke",
   input: z.strictObject({
     deviceId: z.string().min(8).max(128),
+    proof: DesktopProofSchema.optional(),
+    challengeId: CapSchema.optional(),
+    challengeCode: z.string().min(6).max(12).optional(),
   }),
   output: z.strictObject({
     revoked: z.boolean(),
+    epoch: z.number().int().nonnegative(),
   }),
 });
 
@@ -597,12 +630,11 @@ export const desktopResolve = defineRpc({
   name: "desktop.resolve",
   input: z.strictObject({
     proof: DesktopProofSchema,
-    desktopHostId: z.string().min(1).max(256),
     remoteHostId: z.string().min(1).max(256),
+    remoteHostInstanceId: CapSchema.optional(),
     remoteHostName: z.string().max(255).optional(),
     remotePath: PathStringSchema,
     remoteFlavor: PlatformFlavorSchema.default("posix"),
-    entryKind: EntryKindSchema.default("file"),
     action: DesktopActionKindSchema,
     preferredMappingId: z.string().max(128).optional(),
     preferredLocalPath: PathStringSchema.optional(),

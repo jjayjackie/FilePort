@@ -29,10 +29,10 @@ jobs:
           - { os: macos-15-intel, node: 22, primary: false }
           - { os: windows-latest, node: 22, primary: false }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -48,14 +48,13 @@ jobs:
         run: npm run lint
       - name: Unit and integration tests (isolated fixtures)
         run: npm test
-      - name: Paseo-compatible CJS bundle check
+      - name: Paseo-compatible CJS bundle build and live runtime evaluation
         run: npm run bundle:check
-      - name: Runtime dependency audit
+      - name: Runtime dependency audit (blocking)
         run: npm audit --omit=dev --audit-level=high
-      - name: Full dependency audit (informational)
+      - name: Full dev/toolchain dependency audit (blocking)
         if: matrix.primary
-        continue-on-error: true
-        run: npm audit --audit-level=critical
+        run: npm audit --audit-level=high
 
   codeql:
     name: CodeQL
@@ -65,13 +64,13 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: javascript-typescript
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
 
   package:
     name: package
@@ -79,15 +78,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
+          cache: npm
+      - name: Install SDK and compiler for staged archive verification
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Stage plugin
         run: node scripts/stage.mjs
-      - name: Build and verify archives
+      - name: Build and verify both .tar.gz and .zip archives
         id: archive
         run: |
           version=$(node -p "require('./package.json').version")
@@ -97,16 +99,41 @@ jobs:
           zip -qr "${name}.zip" file-port
           sha256sum "${name}.tar.gz" "${name}.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          # Reopen staged archive to verify required Paseo files are present and tests are excluded
-          mkdir -p /tmp/verify-unpack
-          tar -xzf "${name}.tar.gz" -C /tmp/verify-unpack
-          test -f /tmp/verify-unpack/file-port/paseo-plugin.json
-          test -f /tmp/verify-unpack/file-port/index.client.tsx
-          test -f /tmp/verify-unpack/file-port/index.server.ts
-          test -f /tmp/verify-unpack/file-port/assets/icon.png
-          test ! -d /tmp/verify-unpack/file-port/tests
+
+          # Unpack BOTH .tar.gz and .zip into separate directories
+          rm -rf /tmp/verify-tar /tmp/verify-zip
+          mkdir -p /tmp/verify-tar /tmp/verify-zip
+          tar -xzf "${name}.tar.gz" -C /tmp/verify-tar
+          unzip -q "${name}.zip" -d /tmp/verify-zip
+
+          # Verify exact file inventory parity across staged dir, .tar.gz, and .zip
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            function walk(dir, base = dir) {
+              const out = [];
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) out.push(...walk(full, base));
+                else out.push(path.relative(base, full).split(path.sep).join("/"));
+              }
+              return out.sort();
+            }
+            const staged = walk("file-port");
+            const fromTar = walk("/tmp/verify-tar/file-port");
+            const fromZip = walk("/tmp/verify-zip/file-port");
+            const assert = require("node:assert/strict");
+            assert.deepEqual(fromTar, staged, "tar.gz inventory mismatch");
+            assert.deepEqual(fromZip, staged, "zip inventory mismatch");
+            assert.ok(!staged.some((f) => f.startsWith("tests/") || f.startsWith("scripts/") || f.endsWith(".test.ts")), "dev/test files leaked into archive");
+            console.log(`Archive inventory verified (${staged.length} files identical across staged, .tar.gz, and .zip).`);
+          '
           echo "name=${name}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - name: Compile and live-evaluate extracted .tar.gz plugin
+        run: node scripts/bundle-check.mjs /tmp/verify-tar/file-port
+      - name: Compile and live-evaluate extracted .zip plugin
+        run: node scripts/bundle-check.mjs /tmp/verify-zip/file-port
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.archive.outputs.name }}
           path: |
@@ -124,14 +151,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Check tag matches package version
         run: |
           version=$(node -p "require('./package.json').version")
           test "${GITHUB_REF_NAME}" = "v${version}" || { echo "::error::Tag ${GITHUB_REF_NAME} does not match version ${version}"; exit 1; }
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: file-port-*
           path: release

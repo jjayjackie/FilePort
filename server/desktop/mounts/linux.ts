@@ -17,7 +17,6 @@ function parseSshfsSource(source: string): {
   port: number | null;
   remotePrefix: string | null;
 } {
-  // Forms: `user@host:/path`, `host:/path`, `user@[2001:db8::1]:/path`, `ssh://user@host:2222/path`
   const cleaned = source.trim();
   if (cleaned.startsWith("ssh://") || cleaned.startsWith("sftp://")) {
     try {
@@ -69,7 +68,10 @@ function classifyLinuxFsType(fsType: string): MountProtocol | null {
 }
 
 /**
- * Pure parser for Linux `/proc/self/mountinfo`. Strips all mount options so credentials never escape.
+ * Pure parser for Linux `/proc/self/mountinfo`.
+ * - Respects field [3] (mount root) so subdirectory bind mounts never resolve to the wrong prefix.
+ * - Strips all mount options so credentials never escape.
+ * - Includes full endpoint metadata in `mountId`.
  */
 export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
@@ -80,6 +82,7 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
     const sepIdx = tokens.indexOf("-");
     if (sepIdx < 6 || sepIdx + 2 >= tokens.length) continue;
 
+    const mountRoot = unescapeMountInfoField(tokens[3] ?? "/");
     const mountpoint = unescapeMountInfoField(tokens[4] ?? "");
     const fsType = unescapeMountInfoField(tokens[sepIdx + 1] ?? "");
     const source = unescapeMountInfoField(tokens[sepIdx + 2] ?? "");
@@ -112,8 +115,12 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
       requiresExplicitMapping = true;
       note = "NFS export requires confirming the corresponding remote filesystem path";
     } else if (protocol === "sftp") {
-      // gvfsd-fuse root itself; individual sftp mounts are correlated via GIO.
       continue;
+    }
+
+    if (mountRoot && mountRoot !== "/") {
+      requiresExplicitMapping = true;
+      note = `Subdirectory bind mount (root ${mountRoot}) requires confirming the effective remote prefix`;
     }
 
     if (remoteHost && /^(localhost|127\.0\.0\.1|::1)$/i.test(remoteHost)) {
@@ -121,14 +128,17 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
       note = "Loopback mount endpoint cannot uniquely identify a remote SSH host";
     }
 
+    const identityMaterial = `linux|${fsType}|${mountRoot}|${mountpoint}|${remoteUser ?? ""}|${remoteHost ?? ""}|${remotePort ?? ""}|${remotePrefix ?? ""}`;
     mounts.push({
-      mountId: sha256Hex(`linux:${fsType}:${mountpoint}:${remoteHost ?? ""}:${remotePrefix ?? ""}`).slice(0, 24),
+      mountId: sha256Hex(identityMaterial).slice(0, 32),
       protocol,
       localMountpoint: mountpoint,
+      remoteUri: null,
       remoteHost,
       remoteUser,
       remotePort,
       remotePrefix,
+      mountRoot,
       fsType,
       requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -138,14 +148,32 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
   return mounts;
 }
 
+/** Sanitizes an `sftp://` URI by stripping credentials, query strings, and fragments. */
+export function sanitizeSftpUri(rawUri: string): string | null {
+  try {
+    const parsed = new URL(rawUri);
+    if (parsed.protocol !== "sftp:") return null;
+    const host = parsed.hostname;
+    if (!host) return null;
+    const port = parsed.port ? `:${parsed.port}` : "";
+    const user = parsed.username ? `${encodeURIComponent(decodeURIComponent(parsed.username))}@` : "";
+    const cleanPath = parsed.pathname || "/";
+    return `sftp://${user}${host}${port}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Pure parser for `gio mount -li` output identifying GVFS `sftp://` mounts and their local FUSE paths.
+ * Pure parser for `gio mount -li` output identifying GVFS `sftp://` mounts.
+ * Keeps `localMountpoint` strictly for POSIX FUSE paths and stores sanitized `remoteUri` separately.
  */
 export function parseGioMountList(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
   const blocks = output.split(/\n(?=Mount\(\d+\):)/);
   for (const block of blocks) {
-    const uriMatch = /default_location=(sftp:\/\/[^\s]+)/i.exec(block) ?? /activation_root=(sftp:\/\/[^\s]+)/i.exec(block);
+    const uriMatch =
+      /default_location=(sftp:\/\/[^\s]+)/i.exec(block) ?? /activation_root=(sftp:\/\/[^\s]+)/i.exec(block);
     if (!uriMatch) continue;
     let parsed: URL;
     try {
@@ -153,22 +181,29 @@ export function parseGioMountList(output: string): DiscoveredMount[] {
     } catch {
       continue;
     }
-    const localMatch = /local_path=([^\r\n]+)/i.exec(block) ?? /Mount\([^)]+\):.*->\s*(\/run\/user\/[^\r\n]+)/i.exec(block);
-    const localMountpoint = localMatch ? localMatch[1].trim() : uriMatch[1];
-    const supportsPosixCwd = localMountpoint.startsWith("/");
+    const sanitizedUri = sanitizeSftpUri(uriMatch[1]);
+    if (!sanitizedUri) continue;
+
+    const localMatch =
+      /local_path=(\/[^\r\n]+)/i.exec(block) ?? /Mount\([^)]+\):.*->\s*(\/run\/user\/[^\r\n]+)/i.exec(block);
+    const localMountpoint = localMatch ? localMatch[1].trim() : null;
+    const supportsPosixCwd = Boolean(localMountpoint);
     const host = parsed.hostname.replace(/^\[|\]$/g, "") || null;
     const port = parsed.port ? Number.parseInt(parsed.port, 10) : null;
     const user = parsed.username ? decodeURIComponent(parsed.username) : null;
     const remotePrefix = decodeURIComponent(parsed.pathname || "/");
 
+    const identityMaterial = `gvfs|${localMountpoint ?? ""}|${sanitizedUri}|${user ?? ""}|${host ?? ""}|${port ?? ""}|${remotePrefix}`;
     mounts.push({
-      mountId: sha256Hex(`gvfs:${localMountpoint}:${host ?? ""}:${remotePrefix}`).slice(0, 24),
+      mountId: sha256Hex(identityMaterial).slice(0, 32),
       protocol: "sftp",
       localMountpoint,
+      remoteUri: sanitizedUri,
       remoteHost: host,
       remoteUser: user,
       remotePort: port,
       remotePrefix,
+      mountRoot: "/",
       fsType: "gvfs-sftp",
       requiresExplicitMapping: !host || /^(localhost|127\.0\.0\.1|::1)$/i.test(host),
       supportsPosixCwd,

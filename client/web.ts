@@ -1,12 +1,17 @@
 import { Platform } from "react-native";
 import { DOWNLOAD_BLOB_LIMIT_BYTES, isValidSegmentName } from "../shared/frames";
 import type { DesktopActionKind, DesktopProof, EntryKind, PlatformFlavor } from "../shared/schemas";
-import { hmacSha256HexClient, randomHexClient, randomUuidClient } from "./crypto";
+import {
+  canonicalRequestHashClient,
+  hmacSha256HexClient,
+  randomHexClient,
+  randomUuidClient,
+} from "./crypto";
 
 /**
  * Guarded browser/DOM adapter for Desktop (Electron) and Web Paseo clients.
  * Every browser global is feature-detected behind structural interfaces so `tsconfig.json`
- * stays free of `lib: ["DOM"]` and React Native iOS/Android degrades cleanly without errors.
+ * stays free of `lib: ["DOM"]` and React Native iOS/Android degrades cleanly.
  */
 
 interface WebStorageLike {
@@ -30,10 +35,16 @@ export interface DroppedUploadItem {
   file?: BrowserFileLike;
 }
 
+export interface DropCollectionResult {
+  items: DroppedUploadItem[];
+  skippedCount: number;
+}
+
 export interface DesktopHandoffRequest {
   requestId: string;
   desktopHostId: string;
   remoteHostId: string;
+  remoteHostInstanceId?: string;
   remoteHostName: string;
   remotePath: string;
   remoteFlavor: PlatformFlavor;
@@ -45,8 +56,8 @@ export interface DesktopHandoffRequest {
 
 export interface DesktopHandoffOutcome {
   accepted: boolean;
-  launched?: boolean;
-  status: "launched" | "prompted" | "unavailable" | "rejected";
+  /** Handoff receiver NEVER auto-launches; it prompts on L or rejects/unavailable. */
+  status: "prompted" | "unavailable" | "rejected";
   message?: string;
 }
 
@@ -55,7 +66,6 @@ export type LocalDesktopReceiver = (request: DesktopHandoffRequest) => Promise<D
 interface EventTargetLike {
   addEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
   removeEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
-  contains?(other: unknown): boolean;
   tagName?: string;
   isContentEditable?: boolean;
 }
@@ -131,12 +141,13 @@ interface WritableStreamLike {
   abort?(): Promise<void>;
 }
 
-interface SavePickerHandleLike {
+export interface SavePickerHandleLike {
   createWritable(): Promise<WritableStreamLike>;
 }
 
 interface WindowLike {
   showSaveFilePicker?(options: { suggestedName: string }): Promise<SavePickerHandleLike>;
+  showDirectoryPicker?(): Promise<FileSystemHandleLike>;
   URL?: {
     createObjectURL(blob: unknown): string;
     revokeObjectURL(url: string): void;
@@ -152,13 +163,28 @@ interface DocumentLike {
   };
 }
 
+export interface PairedDesktopCredential {
+  secret: string;
+  hostInstanceId: string;
+  epoch: number;
+}
+
 const STORAGE_PREFIX = "file-port:v1:";
 const DEVICE_ID_KEY = `${STORAGE_PREFIX}device-id`;
 const HANDOFF_TTL_MS = 60_000;
 
-function getStorage(): WebStorageLike | null {
+function getLocalStorage(): WebStorageLike | null {
   try {
     const store = (globalThis as { localStorage?: WebStorageLike }).localStorage;
+    return store && typeof store.getItem === "function" && typeof store.setItem === "function" ? store : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSessionStorage(): WebStorageLike | null {
+  try {
+    const store = (globalThis as { sessionStorage?: WebStorageLike }).sessionStorage;
     return store && typeof store.getItem === "function" && typeof store.setItem === "function" ? store : null;
   } catch {
     return null;
@@ -170,7 +196,7 @@ export function isWebPlatform(): boolean {
 }
 
 export function readStoredJson<T>(key: string): T | null {
-  const store = getStorage();
+  const store = getLocalStorage();
   if (!store) return null;
   try {
     const raw = store.getItem(`${STORAGE_PREFIX}${key}`);
@@ -181,17 +207,17 @@ export function readStoredJson<T>(key: string): T | null {
 }
 
 export function writeStoredJson(key: string, value: unknown): void {
-  const store = getStorage();
+  const store = getLocalStorage();
   if (!store) return;
   try {
     store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(value));
   } catch {
-    // Storage quota exceeded or restricted mode — degrade silently.
+    // Ignore storage quota or private-mode failures.
   }
 }
 
 export function removeStoredKey(key: string): void {
-  const store = getStorage();
+  const store = getLocalStorage();
   if (!store) return;
   try {
     store.removeItem(`${STORAGE_PREFIX}${key}`);
@@ -201,11 +227,11 @@ export function removeStoredKey(key: string): void {
 }
 
 let inMemoryDeviceId: string | null = null;
-const inMemorySecrets = new Map<string, string>();
+const inMemoryCredentials = new Map<string, PairedDesktopCredential>();
 
 export function getOrCreateDeviceId(): string {
   if (inMemoryDeviceId) return inMemoryDeviceId;
-  const store = getStorage();
+  const store = getLocalStorage();
   if (store) {
     try {
       const existing = store.getItem(DEVICE_ID_KEY);
@@ -218,42 +244,107 @@ export function getOrCreateDeviceId(): string {
       inMemoryDeviceId = created;
       return created;
     } catch {
-      // Fall back to ephemeral device ID.
+      // Fall through to in-memory device ID.
     }
   }
   inMemoryDeviceId = `dev-${randomUuidClient()}`;
   return inMemoryDeviceId;
 }
 
-export function readPairedSecret(desktopHostId: string): string | null {
-  const mem = inMemorySecrets.get(desktopHostId);
+/**
+ * Stores pairing credentials in memory + sessionStorage (never persisted indefinitely to
+ * unencrypted origin-wide localStorage across browser restarts).
+ */
+export function readPairedCredential(desktopHostId: string): PairedDesktopCredential | null {
+  const mem = inMemoryCredentials.get(desktopHostId);
   if (mem) return mem;
-  const stored = readStoredJson<{ secret: string }>(`pair-secret:${desktopHostId}`);
-  if (stored && typeof stored.secret === "string" && /^[0-9a-f]{64}$/.test(stored.secret)) {
-    inMemorySecrets.set(desktopHostId, stored.secret);
-    return stored.secret;
+  const sStore = getSessionStorage();
+  if (sStore) {
+    try {
+      const raw = sStore.getItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<PairedDesktopCredential>;
+        if (
+          typeof parsed.secret === "string" &&
+          /^[0-9a-f]{64}$/.test(parsed.secret) &&
+          typeof parsed.hostInstanceId === "string" &&
+          /^[0-9a-f]{64}$/.test(parsed.hostInstanceId) &&
+          typeof parsed.epoch === "number"
+        ) {
+          const cred: PairedDesktopCredential = {
+            secret: parsed.secret,
+            hostInstanceId: parsed.hostInstanceId,
+            epoch: parsed.epoch,
+          };
+          inMemoryCredentials.set(desktopHostId, cred);
+          return cred;
+        }
+      }
+    } catch {
+      // Ignore malformed session storage.
+    }
   }
   return null;
 }
 
-export function savePairedSecret(desktopHostId: string, secretHex: string): void {
-  inMemorySecrets.set(desktopHostId, secretHex);
-  writeStoredJson(`pair-secret:${desktopHostId}`, { secret: secretHex });
+export function savePairedCredential(desktopHostId: string, cred: PairedDesktopCredential): void {
+  inMemoryCredentials.set(desktopHostId, cred);
+  const sStore = getSessionStorage();
+  if (sStore) {
+    try {
+      sStore.setItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`, JSON.stringify(cred));
+    } catch {
+      // In-memory credential still works for this window session.
+    }
+  }
 }
 
-export function clearPairedSecret(desktopHostId: string): void {
-  inMemorySecrets.delete(desktopHostId);
-  removeStoredKey(`pair-secret:${desktopHostId}`);
+export function updatePairedEpoch(desktopHostId: string, hostInstanceId: string, epoch: number): void {
+  const existing = readPairedCredential(desktopHostId);
+  if (!existing || existing.hostInstanceId !== hostInstanceId) return;
+  if (existing.epoch !== epoch) {
+    savePairedCredential(desktopHostId, { ...existing, epoch });
+  }
 }
 
-export function createDesktopProof(desktopHostId: string, scope: string): DesktopProof | null {
-  const secret = readPairedSecret(desktopHostId);
-  if (!secret) return null;
+export function clearPairedCredential(desktopHostId: string): void {
+  inMemoryCredentials.delete(desktopHostId);
+  const sStore = getSessionStorage();
+  if (sStore) {
+    try {
+      sStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+}
+
+/**
+ * Signs a canonical request-bound HMAC-SHA256 desktop proof bound to
+ * `(hostInstanceId, epoch, scope, canonicalRequestHash, deviceId, timestamp, nonce)`.
+ */
+export function createDesktopProof(
+  desktopHostId: string,
+  scope: string,
+  requestPayload: unknown,
+): DesktopProof | null {
+  const cred = readPairedCredential(desktopHostId);
+  if (!cred) return null;
   const deviceId = getOrCreateDeviceId();
   const timestamp = Date.now();
   const nonce = randomHexClient(16);
-  const signature = hmacSha256HexClient(secret, `${scope}:${deviceId}:${timestamp}:${nonce}`);
-  return { deviceId, timestamp, nonce, signature };
+  const requestHash = canonicalRequestHashClient(scope, requestPayload);
+  const signingInput = `${cred.hostInstanceId}:${cred.epoch}:${scope}:${requestHash}:${deviceId}:${timestamp}:${nonce}`;
+  const signature = hmacSha256HexClient(cred.secret, signingInput);
+  return {
+    deviceId,
+    hostInstanceId: cred.hostInstanceId,
+    epoch: cred.epoch,
+    timestamp,
+    nonce,
+    requestHash,
+    signature,
+  };
 }
 
 function isEditableElement(target: EventTargetLike | null | undefined): boolean {
@@ -335,15 +426,66 @@ async function walkWebkitEntry(
   }
 }
 
+interface CapturedDropItem {
+  handlePromise: Promise<FileSystemHandleLike | null> | null;
+  webkitEntry: FileSystemEntryLike | null;
+  flatFile: BrowserFileLike | null;
+}
+
+/**
+ * Pure per-item drop resolver exported for unit testing:
+ * resolves each captured item independently (`getAsFileSystemHandle` -> `webkitGetAsEntry` -> `flatFile`)
+ * so one failing modern handle NEVER suppresses or loses sibling items!
+ */
+export async function resolveCapturedDropItems(captured: CapturedDropItem[]): Promise<DropCollectionResult> {
+  const items: DroppedUploadItem[] = [];
+  let skippedCount = 0;
+
+  for (const cap of captured) {
+    let handled = false;
+    if (cap.handlePromise) {
+      try {
+        const handle = await cap.handlePromise;
+        if (handle) {
+          const before = items.length;
+          await walkFileSystemHandle(handle, [], items);
+          if (items.length > before) handled = true;
+        }
+      } catch {
+        // Fall through to per-item legacy entry or flat file.
+      }
+    }
+    if (!handled && cap.webkitEntry) {
+      try {
+        const before = items.length;
+        await walkWebkitEntry(cap.webkitEntry, [], items);
+        if (items.length > before) handled = true;
+      } catch {
+        // Fall through to flat file.
+      }
+    }
+    if (!handled && cap.flatFile) {
+      if (isValidSegmentName(cap.flatFile.name)) {
+        items.push({ kind: "file", relativeSegments: [cap.flatFile.name], file: cap.flatFile });
+        handled = true;
+      }
+    }
+    if (!handled) {
+      skippedCount += 1;
+    }
+  }
+  return { items, skippedCount };
+}
+
 /**
  * Attaches drag-and-drop and focused clipboard-paste file listeners to a React Native Web View ref.
- * Captures `DataTransferItem` handles synchronously during `drop` before any `await`.
+ * Captures ALL fallback representations PER ITEM synchronously during the drop event.
  */
 export function attachDropAndPasteTarget(
   node: unknown,
   callbacks: {
     onDragActiveChange(active: boolean): void;
-    onDropItems(items: DroppedUploadItem[]): void;
+    onDropItems(result: DropCollectionResult): void;
   },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
@@ -383,56 +525,34 @@ export function attachDropAndPasteTarget(
     dragDepth = 0;
     callbacks.onDragActiveChange(false);
 
-    // Synchronously capture all entries/handles before the browser clears `dataTransfer`.
-    const handlePromises: Promise<FileSystemHandleLike | null>[] = [];
-    const webkitEntries: FileSystemEntryLike[] = [];
-    const flatFiles: BrowserFileLike[] = [];
-    const items = ev.dataTransfer?.items;
-    if (items && items.length > 0) {
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
+    // Synchronously capture ALL fallback representations per item before the browser clears dataTransfer.
+    const captured: CapturedDropItem[] = [];
+    const dtItems = ev.dataTransfer?.items;
+    if (dtItems && dtItems.length > 0) {
+      for (let i = 0; i < dtItems.length; i += 1) {
+        const item = dtItems[i];
         if (!item || item.kind !== "file") continue;
-        if (typeof item.getAsFileSystemHandle === "function") {
-          handlePromises.push(item.getAsFileSystemHandle().catch(() => null));
-        } else if (typeof item.webkitGetAsEntry === "function") {
-          const entry = item.webkitGetAsEntry();
-          if (entry) webkitEntries.push(entry);
-        } else if (typeof item.getAsFile === "function") {
-          const f = item.getAsFile();
-          if (f) flatFiles.push(f);
-        }
+        captured.push({
+          handlePromise:
+            typeof item.getAsFileSystemHandle === "function"
+              ? item.getAsFileSystemHandle().catch(() => null)
+              : null,
+          webkitEntry: typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null,
+          flatFile: typeof item.getAsFile === "function" ? item.getAsFile() : null,
+        });
       }
     } else if (ev.dataTransfer?.files) {
       for (let i = 0; i < ev.dataTransfer.files.length; i += 1) {
         const f = ev.dataTransfer.files[i];
-        if (f) flatFiles.push(f);
+        if (f) captured.push({ handlePromise: null, webkitEntry: null, flatFile: f });
       }
     }
 
-    void (async () => {
-      const collected: DroppedUploadItem[] = [];
-      if (handlePromises.length > 0) {
-        const handles = await Promise.all(handlePromises);
-        for (const h of handles) {
-          if (h) await walkFileSystemHandle(h, [], collected);
-        }
+    void resolveCapturedDropItems(captured).then((result) => {
+      if (result.items.length > 0 || result.skippedCount > 0) {
+        callbacks.onDropItems(result);
       }
-      if (collected.length === 0 && webkitEntries.length > 0) {
-        for (const entry of webkitEntries) {
-          await walkWebkitEntry(entry, [], collected);
-        }
-      }
-      if (collected.length === 0 && flatFiles.length > 0) {
-        for (const file of flatFiles) {
-          if (isValidSegmentName(file.name)) {
-            collected.push({ kind: "file", relativeSegments: [file.name], file });
-          }
-        }
-      }
-      if (collected.length > 0) {
-        callbacks.onDropItems(collected);
-      }
-    })();
+    });
   };
 
   const onPaste = (raw: unknown) => {
@@ -462,7 +582,7 @@ export function attachDropAndPasteTarget(
       const name = isValidSegmentName(file.name) ? file.name : `pasted-${Date.now()}.bin`;
       collected.push({ kind: "file", relativeSegments: [name], file });
     }
-    callbacks.onDropItems(collected);
+    callbacks.onDropItems({ items: collected, skippedCount: 0 });
   };
 
   el.addEventListener("dragenter", onDragEnter);
@@ -480,23 +600,49 @@ export function attachDropAndPasteTarget(
   };
 }
 
-/** Attaches contextmenu (right-click) interception to a React Native Web row node. */
-export function attachContextMenuHandler(
+/** Attaches contextmenu (right-click) and drag-hover interception to a React Native Web row node. */
+export function attachRowWebHandlers(
   node: unknown,
-  onContextMenu: (coords: { x: number; y: number }) => void,
+  handlers: {
+    onContextMenu(coords: { x: number; y: number }): void;
+    onDragHoverChange?(hovered: boolean): void;
+  },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
     return () => {};
   }
   const el = node as EventTargetLike;
-  const handler = (raw: unknown) => {
+  const onCtx = (raw: unknown) => {
     const ev = raw as MouseEventLike;
     ev.preventDefault();
     ev.stopPropagation();
-    onContextMenu({ x: ev.clientX, y: ev.clientY });
+    handlers.onContextMenu({ x: ev.clientX, y: ev.clientY });
   };
-  el.addEventListener("contextmenu", handler);
-  return () => el.removeEventListener("contextmenu", handler);
+  const onDragOver = (raw: unknown) => {
+    const ev = raw as DragEventLike;
+    if (!hasDesktopFiles(ev.dataTransfer)) return;
+    handlers.onDragHoverChange?.(true);
+  };
+  const onDragLeave = () => {
+    handlers.onDragHoverChange?.(false);
+  };
+  const onDrop = () => {
+    handlers.onDragHoverChange?.(false);
+  };
+  el.addEventListener("contextmenu", onCtx);
+  if (handlers.onDragHoverChange) {
+    el.addEventListener("dragover", onDragOver);
+    el.addEventListener("dragleave", onDragLeave);
+    el.addEventListener("drop", onDrop);
+  }
+  return () => {
+    el.removeEventListener("contextmenu", onCtx);
+    if (handlers.onDragHoverChange) {
+      el.removeEventListener("dragover", onDragOver);
+      el.removeEventListener("dragleave", onDragLeave);
+      el.removeEventListener("drop", onDrop);
+    }
+  };
 }
 
 export interface TreeKeyboardCallbacks {
@@ -509,12 +655,17 @@ export interface TreeKeyboardCallbacks {
   onFocusFilter(): void;
   onCopy(): void;
   onCut(): void;
+  hasInternalClipboard(): boolean;
   onPaste(): void;
   onCopyPath(): void;
   onEscape(): void;
 }
 
-/** Attaches keyboard navigation scoped strictly to the FilePort tree container while ignoring text inputs. */
+/**
+ * Attaches keyboard navigation scoped strictly to the FilePort tree container.
+ * Only consumes `Cmd/Ctrl+V` when FilePort actually holds an internal clipboard so browser
+ * file-paste events continue working naturally!
+ */
 export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbacks): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
     return () => {};
@@ -525,7 +676,6 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
     if (isEditableElement(ev.target)) return;
     const mod = ev.metaKey || ev.ctrlKey;
 
-    // Never intercept Paseo's Cmd+E explorer toggle or Cmd+K command center.
     if (mod && (ev.key.toLowerCase() === "e" || ev.key.toLowerCase() === "k")) return;
 
     if (ev.key === "ArrowDown") {
@@ -562,8 +712,11 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
       ev.preventDefault();
       cb.onCut();
     } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === "v") {
-      ev.preventDefault();
-      cb.onPaste();
+      // Only hijack paste when FilePort holds an internal copy/cut selection.
+      if (cb.hasInternalClipboard()) {
+        ev.preventDefault();
+        cb.onPaste();
+      }
     } else if (ev.key === "Escape") {
       cb.onEscape();
     }
@@ -572,11 +725,31 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
   return () => el.removeEventListener("keydown", handler);
 }
 
-/** Opens a native file or folder picker via a transient DOM `<input type="file">`. */
-export function pickLocalFiles(options: { directory: boolean }): Promise<DroppedUploadItem[]> {
-  if (Platform.OS !== "web") return Promise.resolve([]);
+/**
+ * Opens a native file or folder picker.
+ * For directories, prefers `window.showDirectoryPicker()` (which preserves empty subdirectories!),
+ * falling back to a transient `<input type="file" webkitdirectory>` where unavailable.
+ */
+export async function pickLocalFiles(options: { directory: boolean }): Promise<DroppedUploadItem[]> {
+  if (Platform.OS !== "web") return [];
+  const win = globalThis as unknown as WindowLike;
+
+  if (options.directory && typeof win.showDirectoryPicker === "function") {
+    try {
+      const dirHandle = await win.showDirectoryPicker();
+      const out: DroppedUploadItem[] = [];
+      await walkFileSystemHandle(dirHandle, [], out);
+      return out;
+    } catch (error) {
+      if ((error as { name?: string })?.name === "AbortError") {
+        return [];
+      }
+      // Fall back to webkitdirectory input if picker API failed unexpectedly.
+    }
+  }
+
   const doc = (globalThis as { document?: DocumentLike }).document;
-  if (!doc || typeof doc.createElement !== "function") return Promise.resolve([]);
+  if (!doc || typeof doc.createElement !== "function") return [];
 
   return new Promise((resolve) => {
     const input = doc.createElement("input");
@@ -619,37 +792,58 @@ export interface DownloadWriter {
   abort(): Promise<void>;
 }
 
+export type PreAcquiredSaveTarget =
+  | { status: "handle"; handle: SavePickerHandleLike }
+  | { status: "cancelled" }
+  | { status: "blob_fallback" }
+  | { status: "unsupported" };
+
 /**
- * Acquires a streaming File System Access API writer if available (must be called during user gesture),
- * or falls back to a bounded 32 MiB in-memory Blob download with guaranteed `URL.revokeObjectURL`.
+ * MUST be invoked synchronously during the initiating click gesture BEFORE any RPC,
+ * so browser user activation does not expire and user cancellation (`AbortError`) is respected cleanly.
  */
-export async function createDownloadWriter(input: {
+export async function acquireSaveTargetOnGesture(suggestedName: string): Promise<PreAcquiredSaveTarget> {
+  if (Platform.OS !== "web") return { status: "unsupported" };
+  const win = globalThis as unknown as WindowLike;
+  if (typeof win.showSaveFilePicker === "function") {
+    try {
+      const handle = await win.showSaveFilePicker({ suggestedName });
+      return { status: "handle", handle };
+    } catch (error) {
+      if ((error as { name?: string })?.name === "AbortError") {
+        return { status: "cancelled" };
+      }
+      return { status: "blob_fallback" };
+    }
+  }
+  const doc = (globalThis as { document?: DocumentLike }).document;
+  if (!doc || !win.Blob || !win.URL) return { status: "unsupported" };
+  return { status: "blob_fallback" };
+}
+
+export async function openDownloadWriter(input: {
+  target: PreAcquiredSaveTarget;
   fileName: string;
   mimeType: string;
   totalSize: number;
-}): Promise<DownloadWriter | { error: "blob_limit_exceeded" | "unsupported" }> {
-  if (Platform.OS !== "web") return { error: "unsupported" };
-  const win = globalThis as unknown as WindowLike;
+}): Promise<DownloadWriter | { error: "blob_limit_exceeded" | "unsupported" | "cancelled" }> {
+  if (input.target.status === "cancelled") return { error: "cancelled" };
+  if (input.target.status === "unsupported") return { error: "unsupported" };
 
-  if (typeof win.showSaveFilePicker === "function") {
-    try {
-      const pickerHandle = await win.showSaveFilePicker({ suggestedName: input.fileName });
-      const stream = await pickerHandle.createWritable();
-      return {
-        mode: "stream",
-        write: (chunk) => stream.write(chunk),
-        finish: () => stream.close(),
-        abort: () => (stream.abort ? stream.abort() : stream.close()),
-      };
-    } catch {
-      // User cancelled picker or API unavailable in context -> fall back only if under Blob cap.
-    }
+  if (input.target.status === "handle") {
+    const stream = await input.target.handle.createWritable();
+    return {
+      mode: "stream",
+      write: (chunk) => stream.write(chunk),
+      finish: () => stream.close(),
+      abort: () => (stream.abort ? stream.abort() : stream.close()),
+    };
   }
 
   if (input.totalSize > DOWNLOAD_BLOB_LIMIT_BYTES) {
     return { error: "blob_limit_exceeded" };
   }
-
+  const win = globalThis as unknown as WindowLike;
   const doc = (globalThis as { document?: DocumentLike }).document;
   if (!doc || !win.Blob || !win.URL) return { error: "unsupported" };
 
@@ -684,7 +878,7 @@ export async function createDownloadWriter(input: {
   };
 }
 
-// --- Narrow same-window L <-> R desktop handoff registry (in-memory, zero secrets) ---
+// --- Narrow same-window L <-> R desktop handoff bus (prompt-only, never auto-launches!) ---
 
 interface HandoffBus {
   receivers: Map<string, LocalDesktopReceiver>;
@@ -739,23 +933,43 @@ export function storePendingHandoffRequest(
   return request;
 }
 
-export function consumePendingHandoffRequest(requestId: string): DesktopHandoffRequest | null {
+/** Peeks at a pending handoff request WITHOUT consuming it so a mismatched host never eats it. */
+export function peekPendingHandoffRequest(requestId: string): DesktopHandoffRequest | null {
   const bus = getHandoffBus();
   const req = bus.pendingRequests.get(requestId);
   if (!req) return null;
-  bus.pendingRequests.delete(requestId);
-  if (Date.now() > req.expiresAtMs) return null;
+  if (Date.now() > req.expiresAtMs) {
+    bus.pendingRequests.delete(requestId);
+    return null;
+  }
   return req;
+}
+
+/** Consumes a pending handoff request ONLY when `activeHostId` matches `req.desktopHostId`. */
+export function consumePendingHandoffRequest(
+  requestId: string,
+  activeHostId: string,
+): { status: "consumed"; request: DesktopHandoffRequest } | { status: "wrong_host"; targetHostId: string } | { status: "missing" } {
+  const bus = getHandoffBus();
+  const req = peekPendingHandoffRequest(requestId);
+  if (!req) return { status: "missing" };
+  if (req.desktopHostId !== activeHostId) {
+    return { status: "wrong_host", targetHostId: req.desktopHostId };
+  }
+  bus.pendingRequests.delete(requestId);
+  return { status: "consumed", request: req };
 }
 
 export async function dispatchDesktopHandoff(request: DesktopHandoffRequest): Promise<DesktopHandoffOutcome> {
   const bus = getHandoffBus();
-  if (Date.now() > request.expiresAtMs) {
-    return { accepted: false, status: "rejected", message: "Desktop handoff request expired" };
+  // Verify the request actually exists in the pending bus, matches target host, and is unexpired.
+  const registered = bus.pendingRequests.get(request.requestId);
+  if (!registered || registered.desktopHostId !== request.desktopHostId || Date.now() > registered.expiresAtMs) {
+    return { accepted: false, status: "rejected", message: "Desktop handoff request is invalid or expired" };
   }
   const receiver = bus.receivers.get(request.desktopHostId);
   if (!receiver) {
     return { accepted: false, status: "unavailable", message: "No active local desktop receiver in this window" };
   }
-  return receiver(request);
+  return receiver(registered);
 }

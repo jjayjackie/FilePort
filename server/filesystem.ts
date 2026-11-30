@@ -1,6 +1,7 @@
 import { access, constants, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, stat } from "node:fs/promises";
-import type { Stats } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import type { BigIntStats, Stats } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { isUnsafeWindowsNamespace } from "../shared/frames";
 import type {
   ConflictPolicy,
   DirectoryContext,
@@ -14,16 +15,29 @@ import type {
   SortField,
 } from "../shared/schemas";
 import type { OperationJournal } from "./journal";
-import { isFilesystemRoot, isPathWithin, type RootManager, type SessionRecord, validateOsSegmentName } from "./roots";
+import {
+  isFilesystemRoot,
+  isPathWithin,
+  type RootManager,
+  type SessionRecord,
+  validateOsSegmentName,
+} from "./roots";
 import { KeyedMutex, randomCap } from "./storage";
 
-export function formatRevision(st: Stats): string {
-  const mtimeNs = typeof st.mtimeMs === "number" ? Math.trunc(st.mtimeMs) : 0;
-  return `${mtimeNs}:${st.size}:${st.ino ?? 0}`;
+export function formatRevision(st: Stats | BigIntStats): string {
+  const mtimeNs = "mtimeNs" in st && typeof st.mtimeNs === "bigint"
+    ? st.mtimeNs.toString()
+    : String(Math.trunc(Number(st.mtimeMs) * 1_000_000));
+  return `${mtimeNs}:${String(st.size)}:${String(st.dev)}:${String(st.ino)}:${String(Number(st.mode) & 0o7777)}`;
 }
 
-export function formatPermissions(mode: number): string {
-  const perms = mode & 0o777;
+export function isSameFilesystemObject(a: Stats | BigIntStats, b: Stats | BigIntStats): boolean {
+  if (BigInt(a.ino) === 0n || BigInt(b.ino) === 0n) return false;
+  return BigInt(a.dev) === BigInt(b.dev) && BigInt(a.ino) === BigInt(b.ino);
+}
+
+export function formatPermissions(mode: number | bigint): string {
+  const perms = Number(mode) & 0o777;
   const bits = [
     perms & 0o400 ? "r" : "-",
     perms & 0o200 ? "w" : "-",
@@ -38,7 +52,7 @@ export function formatPermissions(mode: number): string {
   return `${bits} (${perms.toString(8).padStart(3, "0")})`;
 }
 
-export function entryKindFromStats(st: Stats): EntryKind {
+export function entryKindFromStats(st: Stats | BigIntStats): EntryKind {
   if (st.isSymbolicLink()) return "link";
   if (st.isDirectory()) return "directory";
   if (st.isFile()) return "file";
@@ -54,18 +68,42 @@ export function buildKeepBothName(originalName: string, attempt: number): string
   return `${stem}${suffix}${hasRealExt ? ext : ""}`;
 }
 
-export async function statOptional(targetPath: string): Promise<Stats | null> {
+export async function statOptional(targetPath: string): Promise<BigIntStats | null> {
   try {
-    return await lstat(targetPath);
+    return await lstat(targetPath, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw error;
   }
 }
 
+interface RawListedItem {
+  name: string;
+  fullPath: string;
+  kind: EntryKind;
+  linkTargetKind?: LinkTargetKind;
+  st: BigIntStats;
+}
+
+interface CachedListing {
+  queryKey: string;
+  sessionId: string;
+  dir: string;
+  revision: string;
+  items: RawListedItem[];
+  expiresAtMs: number;
+}
+
+const MAX_LISTING_CACHE = 48;
+const MAX_CURSORS = 256;
+
 export class FilesystemService {
   readonly targetMutex = new KeyedMutex();
-  private readonly cursors = new Map<string, { dir: string; offset: number; revision: string; expiresAtMs: number }>();
+  private readonly listingCache = new Map<string, CachedListing>();
+  private readonly cursors = new Map<
+    string,
+    { queryKey: string; sessionId: string; dir: string; offset: number; revision: string; expiresAtMs: number }
+  >();
 
   constructor(
     private readonly roots: RootManager,
@@ -77,9 +115,12 @@ export class FilesystemService {
     session: SessionRecord,
     rootId: string,
     fullPath: string,
-    stInput?: Stats,
+    stInput?: BigIntStats,
   ): Promise<FileEntry> {
-    const st = stInput ?? (await lstat(fullPath));
+    if (this.roots.isExcludedInternalPath(fullPath)) {
+      throw new Error("Access to FilePort private plugin data is forbidden");
+    }
+    const st = stInput ?? (await lstat(fullPath, { bigint: true }));
     const kind = entryKindFromStats(st);
     const name = basename(fullPath) || fullPath;
     let linkTargetKind: LinkTargetKind | undefined;
@@ -88,16 +129,20 @@ export class FilesystemService {
     if (kind === "link") {
       try {
         const resolved = await realpath(fullPath);
-        const targetStat = await stat(resolved);
-        const authorized = Boolean(this.roots.findAuthorizingRoot(resolved));
-        if (!authorized) {
+        if (this.roots.isExcludedInternalPath(resolved)) {
           linkTargetKind = "outside";
-        } else if (targetStat.isDirectory()) {
-          linkTargetKind = "directory";
-        } else if (targetStat.isFile()) {
-          linkTargetKind = "file";
         } else {
-          linkTargetKind = "other";
+          const targetStat = await stat(resolved);
+          const authorized = Boolean(this.roots.findAuthorizingRoot(session, resolved));
+          if (!authorized) {
+            linkTargetKind = "outside";
+          } else if (targetStat.isDirectory()) {
+            linkTargetKind = "directory";
+          } else if (targetStat.isFile()) {
+            linkTargetKind = "file";
+          } else {
+            linkTargetKind = "other";
+          }
         }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
@@ -112,18 +157,19 @@ export class FilesystemService {
       .then(() => true)
       .catch(() => false);
     const writable =
-      this.roots.hasWriteAccess(dirname(fullPath)) &&
+      this.roots.hasWriteAccess(session, dirname(fullPath)) &&
       (await access(fullPath, constants.W_OK)
         .then(() => true)
         .catch(() => false));
 
     const cap = this.roots.issueCap(session, rootId, capCanonical, fullPath, kind === "link");
+    const wsRel = this.roots.workspaceRelativePath(session, kind === "link" ? fullPath : capCanonical);
     return {
       id: cap,
       name,
       kind,
       revision: formatRevision(st),
-      size: st.isFile() ? st.size : 0,
+      size: st.isFile() ? Number(st.size) : 0,
       modifiedAt: st.mtime.toISOString(),
       permissions: formatPermissions(st.mode),
       hidden: name.startsWith("."),
@@ -131,12 +177,13 @@ export class FilesystemService {
       writable,
       linkTargetKind,
       displayPath: fullPath,
+      workspaceRelativePath: wsRel,
     };
   }
 
   async openRoot(sessionId: string, rootId: string): Promise<DirectoryContext> {
     const session = this.roots.requireSession(sessionId);
-    const root = this.roots.requireRoot(rootId);
+    const root = this.roots.requireRootForSession(session, rootId);
     const st = await lstat(root.canonicalPath);
     if (!st.isDirectory()) throw new Error("Authorized root is no longer a directory");
     return this.roots.buildDirectoryContext(session, root, root.canonicalPath, root.canonicalPath);
@@ -150,11 +197,17 @@ export class FilesystemService {
   }> {
     const { session, handle } = this.roots.requireHandle(sessionId, dirCap);
     const currentCanonical = await realpath(handle.canonicalPath);
+    if (!this.roots.findAuthorizingRoot(session, currentCanonical)) {
+      throw new Error("Current directory is no longer authorized");
+    }
     if (isFilesystemRoot(currentCanonical)) {
       return { status: "boundary", boundaryReason: "fs_root", proposedParentPath: null };
     }
     const parentPath = dirname(currentCanonical);
-    const parentGrant = this.roots.findAuthorizingRoot(parentPath);
+    if (this.roots.isExcludedInternalPath(parentPath)) {
+      return { status: "boundary", boundaryReason: "grant_boundary", proposedParentPath: null };
+    }
+    const parentGrant = this.roots.findAuthorizingRoot(session, parentPath);
     if (!parentGrant) {
       return {
         status: "boundary",
@@ -184,7 +237,7 @@ export class FilesystemService {
     reason?: string;
   }> {
     const session = this.roots.requireSession(sessionId);
-    const root = this.roots.requireRoot(rootId);
+    const root = this.roots.requireRootForSession(session, rootId);
     const maxSegments = this.getHostSettings().maxPathSegments;
     if (segments.length > maxSegments) {
       return { status: "boundary", reason: `Path exceeds maximum segment depth (${maxSegments})` };
@@ -194,6 +247,9 @@ export class FilesystemService {
     for (const segment of segments) {
       validateOsSegmentName(segment);
       const nextLexical = join(currentPath, segment);
+      if (this.roots.isExcludedInternalPath(nextLexical, segment)) {
+        return { status: "boundary", reason: "Access to FilePort private plugin data is forbidden" };
+      }
       const st = await statOptional(nextLexical);
       if (!st) return { status: "not_found", reason: `Segment not found: ${segment}` };
       if (st.isSymbolicLink()) {
@@ -207,11 +263,16 @@ export class FilesystemService {
             reason: code === "ELOOP" ? "Symlink loop detected" : "Broken symbolic link",
           };
         }
-        const targetGrant = this.roots.findAuthorizingRoot(resolved);
+        if (this.roots.isExcludedInternalPath(resolved)) {
+          return { status: "boundary", reason: "Symbolic link target is private plugin data" };
+        }
+        const targetGrant = this.roots.findAuthorizingRoot(session, resolved);
         if (!targetGrant) {
+          const targetStat = await stat(resolved).catch(() => null);
+          const grantDir = targetStat?.isDirectory() ? resolved : dirname(resolved);
           return {
             status: "boundary",
-            proposedPath: resolved,
+            proposedPath: grantDir,
             reason: "Symbolic link target lies outside authorized roots",
           };
         }
@@ -222,7 +283,7 @@ export class FilesystemService {
     }
 
     const finalCanonical = await realpath(currentPath);
-    const authorizingRoot = this.roots.findAuthorizingRoot(finalCanonical);
+    const authorizingRoot = this.roots.findAuthorizingRoot(session, finalCanonical);
     if (!authorizingRoot) {
       return {
         status: "boundary",
@@ -230,7 +291,7 @@ export class FilesystemService {
         reason: "Resolved path lies outside authorized roots",
       };
     }
-    const finalStat = await lstat(finalCanonical);
+    const finalStat = await lstat(finalCanonical, { bigint: true });
     if (finalStat.isDirectory()) {
       const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, finalCanonical, currentPath);
       return { status: "ok", directory };
@@ -246,16 +307,22 @@ export class FilesystemService {
     reason?: string;
   }> {
     const session = this.roots.requireSession(sessionId);
-    const abs = resolve(requestedPath);
+    if (!isAbsolute(requestedPath.trim()) || isUnsafeWindowsNamespace(requestedPath)) {
+      return { status: "boundary", reason: "Target path must be a valid absolute path" };
+    }
+    const abs = resolve(requestedPath.trim());
     const canonical = await realpath(abs).catch(() => null);
     if (!canonical) {
       return { status: "not_found", reason: "Directory does not exist" };
+    }
+    if (this.roots.isExcludedInternalPath(canonical)) {
+      return { status: "boundary", reason: "Access to FilePort private plugin data is forbidden" };
     }
     const st = await lstat(canonical).catch(() => null);
     if (!st || !st.isDirectory()) {
       return { status: "not_found", reason: "Target is not a directory" };
     }
-    const authorizingRoot = this.roots.findAuthorizingRoot(canonical);
+    const authorizingRoot = this.roots.findAuthorizingRoot(session, canonical);
     if (!authorizingRoot) {
       return {
         status: "boundary",
@@ -287,67 +354,111 @@ export class FilesystemService {
     let targetDir = handle.canonicalPath;
     if (handle.isSymlink) {
       targetDir = await realpath(handle.lexicalPath);
+    } else {
+      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath);
+      targetDir = await realpath(handle.lexicalPath);
     }
-    const authorizingRoot = this.roots.findAuthorizingRoot(targetDir);
+    const authorizingRoot = this.roots.findAuthorizingRoot(session, targetDir);
     if (!authorizingRoot) {
       throw new Error("Directory is outside authorized roots");
     }
-    const dirStat = await lstat(targetDir);
+    const dirStat = await lstat(targetDir, { bigint: true });
     if (!dirStat.isDirectory()) {
       throw new Error("Target handle is not a directory");
     }
     const revision = formatRevision(dirStat);
     const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, targetDir, targetDir);
 
+    const needle = input.filter?.trim().toLowerCase() ?? "";
+    const queryKey = `${session.sessionId}|${targetDir}|${revision}|${input.hidden ? "1" : "0"}|${input.sort}|${input.direction}|${needle}`;
+
     let startOffset = 0;
     if (input.cursor) {
-      this.pruneCursors();
+      this.pruneCaches();
       const saved = this.cursors.get(input.cursor);
-      if (!saved || saved.dir !== targetDir || saved.revision !== revision) {
-        throw new Error("Directory listing cursor expired; please refresh");
+      if (!saved || saved.queryKey !== queryKey || saved.sessionId !== session.sessionId) {
+        throw new Error("Directory listing cursor expired or mismatched query; please refresh");
       }
       startOffset = saved.offset;
     }
 
-    const rawNames = await readdir(targetDir);
-    const needle = input.filter?.trim().toLowerCase() ?? "";
-    const entries: FileEntry[] = [];
+    let cached = this.listingCache.get(queryKey);
+    if (!cached || cached.expiresAtMs <= Date.now()) {
+      const rawNames = await readdir(targetDir);
+      const rawItems: RawListedItem[] = [];
+      for (const name of rawNames) {
+        if (!input.hidden && name.startsWith(".")) continue;
+        if (needle && !name.toLowerCase().includes(needle)) continue;
+        const childPath = join(targetDir, name);
+        if (this.roots.isExcludedInternalPath(childPath, name)) continue;
+        const childStat = await statOptional(childPath).catch(() => null);
+        if (!childStat) continue;
+        const kind = entryKindFromStats(childStat);
+        let linkTargetKind: LinkTargetKind | undefined;
+        if (kind === "link") {
+          try {
+            const resolved = await realpath(childPath);
+            if (this.roots.isExcludedInternalPath(resolved) || !this.roots.findAuthorizingRoot(session, resolved)) {
+              linkTargetKind = "outside";
+            } else {
+              const targetStat = await stat(resolved);
+              linkTargetKind = targetStat.isDirectory() ? "directory" : targetStat.isFile() ? "file" : "other";
+            }
+          } catch (error) {
+            linkTargetKind = (error as NodeJS.ErrnoException)?.code === "ELOOP" ? "loop" : "broken";
+          }
+        }
+        rawItems.push({ name, fullPath: childPath, kind, linkTargetKind, st: childStat });
+      }
 
-    for (const name of rawNames) {
-      if (!input.hidden && name.startsWith(".")) continue;
-      if (needle && !name.toLowerCase().includes(needle)) continue;
-      const childPath = join(targetDir, name);
-      const childStat = await statOptional(childPath).catch(() => null);
-      if (!childStat) continue;
-      entries.push(await this.buildEntry(session, authorizingRoot.rootId, childPath, childStat));
+      const dirRank = (item: RawListedItem): number =>
+        item.kind === "directory" || (item.kind === "link" && item.linkTargetKind === "directory") ? 0 : 1;
+      const mul = input.direction === "desc" ? -1 : 1;
+      rawItems.sort((a, b) => {
+        const rankDiff = dirRank(a) - dirRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        if (input.sort === "modified") {
+          const diff = Number(a.st.mtimeNs - b.st.mtimeNs);
+          return diff !== 0 ? diff * mul : a.name.localeCompare(b.name);
+        }
+        if (input.sort === "size") {
+          const sizeA = a.st.isFile() ? Number(a.st.size) : 0;
+          const sizeB = b.st.isFile() ? Number(b.st.size) : 0;
+          const diff = sizeA - sizeB;
+          return diff !== 0 ? diff * mul : a.name.localeCompare(b.name);
+        }
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * mul;
+      });
+
+      this.evictListingCacheIfNeeded();
+      cached = {
+        queryKey,
+        sessionId: session.sessionId,
+        dir: targetDir,
+        revision,
+        items: rawItems,
+        expiresAtMs: Date.now() + 60_000,
+      };
+      this.listingCache.set(queryKey, cached);
     }
 
-    const dirRank = (entry: FileEntry): number => {
-      if (entry.kind === "directory") return 0;
-      if (entry.kind === "link" && entry.linkTargetKind === "directory") return 0;
-      return 1;
-    };
+    // Allocate Cap handles ONLY for the returned page slice!
+    const slice = cached.items.slice(startOffset, startOffset + input.limit);
+    const pageItems: FileEntry[] = [];
+    for (const item of slice) {
+      pageItems.push(await this.buildEntry(session, authorizingRoot.rootId, item.fullPath, item.st));
+    }
 
-    const mul = input.direction === "desc" ? -1 : 1;
-    entries.sort((a, b) => {
-      const rankDiff = dirRank(a) - dirRank(b);
-      if (rankDiff !== 0) return rankDiff;
-      if (input.sort === "modified") {
-        const diff = a.modifiedAt.localeCompare(b.modifiedAt);
-        return diff !== 0 ? diff * mul : a.name.localeCompare(b.name);
-      }
-      if (input.sort === "size") {
-        const diff = a.size - b.size;
-        return diff !== 0 ? diff * mul : a.name.localeCompare(b.name);
-      }
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * mul;
-    });
-
-    const pageItems = entries.slice(startOffset, startOffset + input.limit);
     let nextCursor: string | null = null;
-    if (startOffset + input.limit < entries.length) {
+    if (startOffset + input.limit < cached.items.length) {
+      if (this.cursors.size >= MAX_CURSORS) {
+        const firstKey = this.cursors.keys().next().value;
+        if (firstKey) this.cursors.delete(firstKey);
+      }
       const token = randomCap().slice(0, 32);
       this.cursors.set(token, {
+        queryKey,
+        sessionId: session.sessionId,
         dir: targetDir,
         offset: startOffset + input.limit,
         revision,
@@ -360,7 +471,7 @@ export class FilesystemService {
       directory,
       items: pageItems,
       nextCursor,
-      totalVisible: entries.length,
+      totalVisible: cached.items.length,
       revision,
     };
   }
@@ -372,20 +483,41 @@ export class FilesystemService {
     canPreview: boolean;
     canWrite: boolean;
     linkTargetDisplay: string | null;
+    grantTargetDir: string | null;
   }> {
     const { session, handle, root } = this.roots.requireHandle(sessionId, entryCap);
-    const st = await lstat(handle.lexicalPath);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
+    const st = await lstat(handle.lexicalPath, { bigint: true });
     const entry = await this.buildEntry(session, root.rootId, handle.lexicalPath, st);
-    const wsRel = this.roots.workspaceRelativePath(session, handle.canonicalPath);
-    const linkTargetDisplay = st.isSymbolicLink() ? await readlink(handle.lexicalPath).catch(() => null) : null;
+    const wsRel = this.roots.workspaceRelativePath(session, handle.isSymlink ? handle.lexicalPath : handle.canonicalPath);
+    let linkTargetDisplay: string | null = null;
+    let grantTargetDir: string | null = null;
+
+    if (st.isSymbolicLink()) {
+      linkTargetDisplay = await readlink(handle.lexicalPath).catch(() => null);
+      if (entry.linkTargetKind === "outside") {
+        const canonicalTarget = await realpath(handle.lexicalPath).catch(() => null);
+        if (canonicalTarget && !this.roots.isExcludedInternalPath(canonicalTarget)) {
+          const targetStat = await stat(canonicalTarget).catch(() => null);
+          if (targetStat?.isDirectory()) {
+            grantTargetDir = canonicalTarget;
+          } else if (targetStat?.isFile()) {
+            const parent = dirname(canonicalTarget);
+            if (!this.roots.isExcludedInternalPath(parent)) grantTargetDir = parent;
+          }
+        }
+      }
+    }
+
     const isRegular = st.isFile() || (st.isSymbolicLink() && entry.linkTargetKind === "file");
     return {
       entry,
       workspaceRelativePath: wsRel,
       canOpenInPaseo: Boolean(isRegular && wsRel !== null && wsRel !== "."),
       canPreview: isRegular,
-      canWrite: this.roots.hasWriteAccess(dirname(handle.lexicalPath)),
+      canWrite: this.roots.hasWriteAccess(session, dirname(handle.lexicalPath)),
       linkTargetDisplay,
+      grantTargetDir,
     };
   }
 
@@ -398,11 +530,14 @@ export class FilesystemService {
     revision: string;
     reason?: string;
   }> {
-    const { handle } = this.roots.requireHandle(sessionId, entryCap);
-    const st = await lstat(handle.lexicalPath);
+    const { session, handle } = this.roots.requireHandle(sessionId, entryCap);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
+    const st = await lstat(handle.lexicalPath, { bigint: true });
+
+    let openPath = handle.lexicalPath;
     if (st.isSymbolicLink()) {
       const target = await realpath(handle.lexicalPath).catch(() => null);
-      if (!target || !this.roots.findAuthorizingRoot(target)) {
+      if (!target || this.roots.isExcludedInternalPath(target) || !this.roots.findAuthorizingRoot(session, target)) {
         return {
           mode: "unsupported",
           content: "",
@@ -413,58 +548,57 @@ export class FilesystemService {
           reason: "Symbolic link target is outside authorized roots",
         };
       }
-    }
-    const resolvedStat = await stat(handle.lexicalPath);
-    if (!resolvedStat.isFile()) {
-      return {
-        mode: "unsupported",
-        content: "",
-        truncated: false,
-        bytesRead: 0,
-        totalSize: 0,
-        revision: formatRevision(resolvedStat),
-        reason: "Preview is only supported for regular files",
-      };
+      openPath = target;
     }
 
-    const maxBytes = this.getHostSettings().previewMaxBytes;
-    const toRead = Math.min(resolvedStat.size, maxBytes);
-    const buf = Buffer.allocUnsafe(toRead);
-    const fd = await open(handle.lexicalPath, "r");
-    let bytesRead = 0;
+    const fd = await open(openPath, "r");
     try {
+      const fdStat = await fd.stat({ bigint: true });
+      if (!fdStat.isFile()) {
+        return {
+          mode: "unsupported",
+          content: "",
+          truncated: false,
+          bytesRead: 0,
+          totalSize: 0,
+          revision: formatRevision(fdStat),
+          reason: "Preview is only supported for regular files",
+        };
+      }
+      const totalSize = Number(fdStat.size);
+      const maxBytes = this.getHostSettings().previewMaxBytes;
+      const toRead = Math.min(totalSize, maxBytes);
+      const buf = Buffer.allocUnsafe(toRead);
+      let bytesRead = 0;
       while (bytesRead < toRead) {
         const res = await fd.read(buf, bytesRead, toRead - bytesRead, bytesRead);
         if (res.bytesRead === 0) break;
         bytesRead += res.bytesRead;
       }
-    } finally {
-      await fd.close();
-    }
-    const slice = buf.subarray(0, bytesRead);
-    const truncated = resolvedStat.size > bytesRead;
-    const isBinary = detectBinaryBuffer(slice);
-
-    if (isBinary) {
-      const hexSample = slice.subarray(0, Math.min(slice.byteLength, 2048));
+      const slice = buf.subarray(0, bytesRead);
+      const truncated = totalSize > bytesRead;
+      if (detectBinaryBuffer(slice)) {
+        const hexSample = slice.subarray(0, Math.min(slice.byteLength, 2048));
+        return {
+          mode: "hex",
+          content: formatHexDump(hexSample),
+          truncated: totalSize > hexSample.byteLength,
+          bytesRead: hexSample.byteLength,
+          totalSize,
+          revision: formatRevision(fdStat),
+        };
+      }
       return {
-        mode: "hex",
-        content: formatHexDump(hexSample),
-        truncated: resolvedStat.size > hexSample.byteLength,
-        bytesRead: hexSample.byteLength,
-        totalSize: resolvedStat.size,
-        revision: formatRevision(resolvedStat),
+        mode: "text",
+        content: slice.toString("utf8"),
+        truncated,
+        bytesRead,
+        totalSize,
+        revision: formatRevision(fdStat),
       };
+    } finally {
+      await fd.close().catch(() => {});
     }
-
-    return {
-      mode: "text",
-      content: slice.toString("utf8"),
-      truncated,
-      bytesRead,
-      totalSize: resolvedStat.size,
-      revision: formatRevision(resolvedStat),
-    };
   }
 
   async createEntry(input: {
@@ -475,9 +609,18 @@ export class FilesystemService {
     op: string;
   }): Promise<OperationReceipt> {
     validateOsSegmentName(input.name);
+    if (this.roots.isExcludedInternalPath(input.name, input.name)) {
+      return {
+        op: input.op,
+        status: "conflict",
+        conflict: { code: "protected_path", message: "Reserved internal filename cannot be created" },
+        committedAt: new Date().toISOString(),
+      };
+    }
     const { session, handle, root } = this.roots.requireHandle(input.session, input.parent);
-    const parentDir = await realpath(handle.canonicalPath);
-    if (!this.roots.hasWriteAccess(parentDir)) {
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath);
+    const parentDir = await realpath(handle.lexicalPath);
+    if (!this.roots.hasWriteAccess(session, parentDir)) {
       return {
         op: input.op,
         status: "conflict",
@@ -489,7 +632,7 @@ export class FilesystemService {
       };
     }
 
-    return this.journal.executeIdempotent(
+    const receipt = await this.journal.executeIdempotent(
       input.op,
       "entry.create",
       { parentDir, kind: input.kind, name: input.name },
@@ -524,6 +667,16 @@ export class FilesystemService {
           };
         }),
     );
+
+    // Reissue a fresh live handle when replaying a persisted committed receipt.
+    if (receipt.status === "committed" && receipt.entry) {
+      const targetPath = join(parentDir, input.name);
+      const st = await statOptional(targetPath);
+      if (st) {
+        return { ...receipt, entry: await this.buildEntry(session, root.rootId, targetPath, st) };
+      }
+    }
+    return receipt;
   }
 
   async renameEntry(input: {
@@ -534,19 +687,28 @@ export class FilesystemService {
     op: string;
   }): Promise<OperationReceipt> {
     validateOsSegmentName(input.name);
-    const { session, handle, root } = this.roots.requireHandle(input.session, input.entry);
-    const sourcePath = handle.lexicalPath;
-    const parentDir = dirname(sourcePath);
-
-    if (this.roots.isProtectedPath(handle.canonicalPath)) {
+    if (this.roots.isExcludedInternalPath(input.name, input.name)) {
       return {
         op: input.op,
         status: "conflict",
-        conflict: { code: "protected_path", message: "Protected root or system directory cannot be renamed" },
+        conflict: { code: "protected_path", message: "Reserved internal filename cannot be used" },
         committedAt: new Date().toISOString(),
       };
     }
-    if (!this.roots.hasWriteAccess(parentDir)) {
+    const { session, handle, root } = this.roots.requireHandle(input.session, input.entry);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
+    const sourcePath = handle.lexicalPath;
+    const parentDir = dirname(sourcePath);
+
+    if (this.roots.isProtectedFromDestruction(session, handle.canonicalPath)) {
+      return {
+        op: input.op,
+        status: "conflict",
+        conflict: { code: "protected_path", message: "Protected root or ancestor directory cannot be renamed" },
+        committedAt: new Date().toISOString(),
+      };
+    }
+    if (!this.roots.hasWriteAccess(session, parentDir)) {
       return {
         op: input.op,
         status: "conflict",
@@ -610,21 +772,38 @@ export class FilesystemService {
     );
   }
 
-  /**
-   * Reserves a unique non-existing destination path inside `destDir` for `keepBoth` conflicts.
-   */
   async resolveDestinationForPolicy(input: {
     session: SessionRecord;
     destRootId: string;
     destDir: string;
     desiredName: string;
-    sourceKind: EntryKind;
+    sourceStat: BigIntStats;
     policy: ConflictPolicy;
-  }): Promise<{ action: "proceed"; destPath: string; replaceExisting: boolean } | { action: "skip" } | { action: "conflict"; conflict: MutationConflict }> {
+  }): Promise<
+    | { action: "proceed"; destPath: string; replaceExisting: boolean }
+    | { action: "skip" }
+    | { action: "conflict"; conflict: MutationConflict }
+  > {
     const baseTarget = join(input.destDir, input.desiredName);
     const existing = await statOptional(baseTarget);
     if (!existing) {
       return { action: "proceed", destPath: baseTarget, replaceExisting: false };
+    }
+    if (isSameFilesystemObject(input.sourceStat, existing)) {
+      if (input.policy === "keepBoth") {
+        // Copying onto self with keepBoth allocates a fresh copy name cleanly.
+      } else if (input.policy === "skip") {
+        return { action: "skip" };
+      } else {
+        return {
+          action: "conflict",
+          conflict: {
+            code: "exists",
+            message: `Source and destination refer to the same file or directory: ${input.desiredName}`,
+            existingEntry: await this.buildEntry(input.session, input.destRootId, baseTarget, existing),
+          },
+        };
+      }
     }
     if (input.policy === "skip") {
       return { action: "skip" };
@@ -652,14 +831,16 @@ export class FilesystemService {
         conflict: { code: "exists", message: `Unable to allocate unique copy name for ${input.desiredName}` },
       };
     }
-    // policy === "replace": never merge file <-> directory or silently wipe a non-empty directory.
+
+    // policy === "replace": never merge file <-> directory or wipe non-empty directory.
     const existingKind = entryKindFromStats(existing);
-    if (existingKind !== input.sourceKind) {
+    const sourceKind = entryKindFromStats(input.sourceStat);
+    if (existingKind !== sourceKind) {
       return {
         action: "conflict",
         conflict: {
           code: "type_mismatch",
-          message: `Cannot replace ${existingKind} with ${input.sourceKind}: ${input.desiredName}`,
+          message: `Cannot replace ${existingKind} with ${sourceKind}: ${input.desiredName}`,
           existingEntry: await this.buildEntry(input.session, input.destRootId, baseTarget, existing),
         },
       };
@@ -681,7 +862,10 @@ export class FilesystemService {
   }
 
   /**
-   * Copies a file or directory tree safely without ever following symlinks or copying into itself.
+   * Copies a file or directory tree into a fresh destination path safely:
+   * - Never follows symlinks or crosses mount boundaries (`st.dev !== rootDev`).
+   * - Excludes FilePort private plugin data & staging artifacts.
+   * - Tracks whether any entry was skipped so callers (e.g. EXDEV move) NEVER delete incomplete sources.
    */
   async copyTreeSafe(input: {
     sourcePath: string;
@@ -690,40 +874,82 @@ export class FilesystemService {
     maxEntries: number;
     counter: { count: number };
     shouldCancel: () => boolean;
-  }): Promise<void> {
+    strictComplete?: boolean;
+  }): Promise<{ skippedCount: number }> {
     if (input.shouldCancel()) throw new Error("Operation cancelled");
-    const srcStat = await lstat(input.sourcePath);
+    const srcStat = await lstat(input.sourcePath, { bigint: true });
     if (srcStat.isSymbolicLink()) {
-      throw new Error(`Refusing to follow symbolic link during recursive copy: ${basename(input.sourcePath)}`);
+      throw new Error(`Refusing to follow symbolic link during copy: ${basename(input.sourcePath)}`);
     }
     if (srcStat.isDirectory() && isPathWithin(input.sourcePath, input.destPath)) {
       throw new Error("Cannot copy a directory into itself");
     }
 
+    const rootDev = srcStat.dev;
+    let skippedCount = 0;
+
     const walk = async (src: string, dst: string, depth: number): Promise<void> => {
       if (input.shouldCancel()) throw new Error("Operation cancelled");
       if (depth > input.maxDepth) throw new Error(`Copy exceeded maximum path depth (${input.maxDepth})`);
-      const st = await lstat(src);
-      if (st.isSymbolicLink()) return; // Never follow symlinks inside recursive copy
+      if (this.roots.isExcludedInternalPath(src)) {
+        if (input.strictComplete) {
+          throw new Error("Cannot move directory containing FilePort private plugin data");
+        }
+        skippedCount += 1;
+        return;
+      }
+      const st = await lstat(src, { bigint: true });
+      if (st.isSymbolicLink()) {
+        if (input.strictComplete) {
+          throw new Error(`Cross-volume move cannot transfer symbolic link safely: ${basename(src)}`);
+        }
+        skippedCount += 1;
+        return;
+      }
+      if (st.dev !== rootDev) {
+        if (input.strictComplete) {
+          throw new Error(`Cross-volume move cannot cross nested mountpoint: ${basename(src)}`);
+        }
+        skippedCount += 1;
+        return;
+      }
       input.counter.count += 1;
       if (input.counter.count > input.maxEntries) {
         throw new Error(`Copy exceeded maximum entry budget (${input.maxEntries})`);
       }
       if (st.isDirectory()) {
-        await mkdir(dst, { recursive: false, mode: st.mode & 0o777 });
+        await mkdir(dst, { recursive: false, mode: Number(st.mode) & 0o777 });
         const children = await readdir(src);
         for (const child of children) {
           await walk(join(src, child), join(dst, child), depth + 1);
         }
       } else if (st.isFile()) {
-        await copySingleFileAtomic(src, dst, st.mode & 0o777);
+        await copySingleFileAtomic(src, dst, Number(st.mode) & 0o777);
+      } else {
+        if (input.strictComplete) {
+          throw new Error(`Cross-volume move cannot transfer special filesystem entry: ${basename(src)}`);
+        }
+        skippedCount += 1;
       }
     };
 
     await walk(input.sourcePath, input.destPath, 0);
+    return { skippedCount };
   }
 
-  private pruneCursors(): void {
+  private evictListingCacheIfNeeded(): void {
+    const now = Date.now();
+    for (const [k, v] of this.listingCache) {
+      if (v.expiresAtMs <= now) this.listingCache.delete(k);
+    }
+    while (this.listingCache.size >= MAX_LISTING_CACHE) {
+      const oldest = this.listingCache.keys().next().value;
+      if (!oldest) break;
+      this.listingCache.delete(oldest);
+    }
+  }
+
+  private pruneCaches(): void {
     const now = Date.now();
     for (const [key, value] of this.cursors) {
       if (value.expiresAtMs <= now) this.cursors.delete(key);
@@ -731,18 +957,31 @@ export class FilesystemService {
   }
 }
 
+/**
+ * Copies a single file to `destPath` atomically via an exclusive same-directory temp file,
+ * verifying every byte written matches every byte read.
+ */
 export async function copySingleFileAtomic(srcPath: string, destPath: string, mode = 0o644): Promise<void> {
   const tmpPath = join(dirname(destPath), `.fileport-copy-${process.pid}-${randomCap().slice(0, 12)}`);
   const reader = await open(srcPath, "r");
   let writer: Awaited<ReturnType<typeof open>> | null = null;
+  let createdTmp = false;
   try {
     writer = await open(tmpPath, "wx", mode || 0o644);
+    createdTmp = true;
     const buf = Buffer.allocUnsafe(64 * 1024);
     let offset = 0;
     while (true) {
       const { bytesRead } = await reader.read(buf, 0, buf.byteLength, offset);
       if (bytesRead === 0) break;
-      await writer.write(buf, 0, bytesRead, offset);
+      let writtenTotal = 0;
+      while (writtenTotal < bytesRead) {
+        const res = await writer.write(buf, writtenTotal, bytesRead - writtenTotal, offset + writtenTotal);
+        if (res.bytesWritten <= 0) {
+          throw new Error("Short write while copying file");
+        }
+        writtenTotal += res.bytesWritten;
+      }
       offset += bytesRead;
     }
     await writer.sync();
@@ -751,7 +990,7 @@ export async function copySingleFileAtomic(srcPath: string, destPath: string, mo
     await rename(tmpPath, destPath);
   } catch (error) {
     if (writer) await writer.close().catch(() => {});
-    await rm(tmpPath, { force: true }).catch(() => {});
+    if (createdTmp) await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
   } finally {
     await reader.close().catch(() => {});

@@ -4,12 +4,16 @@ import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  downloadBegin,
   downloadClose,
+  downloadPrepare,
   downloadRead,
   downloadRead64,
   entryCreate,
+  jobCancel,
+  jobStatus,
+  opStatus,
   transferAbort,
+  transferStatus,
   trashList,
   trashPreviewPurge,
   trashPurge,
@@ -21,14 +25,14 @@ import {
   wireEcho,
 } from "../shared/contracts";
 import { formatByteSize } from "../shared/frames";
-import type { TrashItem } from "../shared/schemas";
+import type { RootGrant, TransferPhase, TrashItem } from "../shared/schemas";
 import { randomUuidClient } from "./crypto";
 import { messages } from "./messages";
 import type { TransferItemState, TransferRpcBindings } from "./transfers";
 import { Badge, Button, ConfirmDialog, Divider, useText } from "./ui";
 
 /**
- * Binds all transfer RPCs against the active surface's `PluginRpcProvider`.
+ * Binds all transfer & job RPCs against the active surface's `PluginRpcProvider`.
  */
 export function useTransferRpc(): TransferRpcBindings {
   const callWireEcho = useRpc(wireEcho);
@@ -37,11 +41,15 @@ export function useTransferRpc(): TransferRpcBindings {
   const callUploadPut = useRpc(uploadPut);
   const callUploadPut64 = useRpc(uploadPut64);
   const callUploadFinish = useRpc(uploadFinish);
+  const callTransferStatus = useRpc(transferStatus);
   const callTransferAbort = useRpc(transferAbort);
-  const callDownloadBegin = useRpc(downloadBegin);
+  const callDownloadPrepare = useRpc(downloadPrepare);
   const callDownloadRead = useRpc(downloadRead);
   const callDownloadRead64 = useRpc(downloadRead64);
   const callDownloadClose = useRpc(downloadClose);
+  const callJobStatus = useRpc(jobStatus);
+  const callJobCancel = useRpc(jobCancel);
+  const callOpStatus = useRpc(opStatus);
 
   return useMemo(
     () => ({
@@ -51,19 +59,27 @@ export function useTransferRpc(): TransferRpcBindings {
       uploadPut: callUploadPut,
       uploadPut64: callUploadPut64,
       uploadFinish: callUploadFinish,
+      transferStatus: callTransferStatus,
       transferAbort: callTransferAbort,
-      downloadBegin: callDownloadBegin,
+      downloadPrepare: callDownloadPrepare,
       downloadRead: callDownloadRead,
       downloadRead64: callDownloadRead64,
       downloadClose: callDownloadClose,
+      jobStatus: callJobStatus,
+      jobCancel: callJobCancel,
+      opStatus: callOpStatus,
     }),
     [
-      callDownloadBegin,
       callDownloadClose,
+      callDownloadPrepare,
       callDownloadRead,
       callDownloadRead64,
       callEntryCreate,
+      callJobCancel,
+      callJobStatus,
+      callOpStatus,
       callTransferAbort,
+      callTransferStatus,
       callUploadBegin,
       callUploadFinish,
       callUploadPut,
@@ -74,24 +90,26 @@ export function useTransferRpc(): TransferRpcBindings {
 }
 
 /**
- * Creates a Paseo integrated terminal at the exact target `cwd` (never creating duplicates while
- * awaiting observation), observes `useTerminals`, and focuses the created terminal via `ref.focus()`.
+ * Creates a Paseo integrated terminal at the exact target `cwd`, tracks the pending focus ID
+ * in React state so `useTerminals` updates arriving before or after `create()` reliably trigger
+ * `ref.focus()`, and prevents duplicate concurrent creates.
  */
 export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
   const paseo = usePaseo();
   const terminals = useTerminals({ hosts: [hostId] });
-  const pendingFocusIdRef = useRef<string | null>(null);
+  const terminalsRef = useRef(terminals);
+  terminalsRef.current = terminals;
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
   const creatingRef = useRef(false);
 
   useEffect(() => {
-    const targetId = pendingFocusIdRef.current;
-    if (!targetId) return;
-    const match = terminals.find((ref) => ref.id === targetId);
+    if (!pendingFocusId) return;
+    const match = terminals.find((ref) => ref.id === pendingFocusId);
     if (match) {
-      pendingFocusIdRef.current = null;
+      setPendingFocusId(null);
       paseo.terminals.ref(match).focus();
     }
-  }, [paseo, terminals]);
+  }, [paseo, pendingFocusId, terminals]);
 
   return useCallback(
     async (cwd: string) => {
@@ -99,17 +117,18 @@ export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
       creatingRef.current = true;
       try {
         const handle = await paseo.terminals.create({ workspaceId, cwd });
-        const immediate = terminals.find((ref) => ref.id === handle.id);
+        const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
         if (immediate) {
+          setPendingFocusId(null);
           paseo.terminals.ref(immediate).focus();
         } else {
-          pendingFocusIdRef.current = handle.id;
+          setPendingFocusId(handle.id);
         }
       } finally {
         creatingRef.current = false;
       }
     },
-    [paseo, terminals, workspaceId],
+    [paseo, workspaceId],
   );
 }
 
@@ -117,12 +136,14 @@ export function TrashModal({
   theme,
   open,
   session,
+  roots,
   onClose,
   onMutated,
 }: {
   theme: PluginTheme;
   open: boolean;
   session: string | null;
+  roots: readonly RootGrant[];
   onClose(): void;
   onMutated(): void;
 }) {
@@ -137,30 +158,41 @@ export function TrashModal({
   const callTrashPurge = useRpc(trashPurge);
 
   const [items, setItems] = useState<TrashItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [restoreDestCap, setRestoreDestCap] = useState<string>("");
   const [pendingPurge, setPendingPurge] = useState<{
     token: string;
     count: number;
     totalBytes: number;
+    hasUnknownSizes: boolean;
   } | null>(null);
 
-  const load = useCallback(async () => {
-    if (!session) return;
-    setLoading(true);
-    try {
-      const res = await callTrashList({ session, limit: 100 });
-      setItems(res.items);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoading(false);
-    }
-  }, [callTrashList, session, toast]);
+  const writableRoots = useMemo(() => roots.filter((r) => r.mode === "write"), [roots]);
+
+  const load = useCallback(
+    async (cursor?: string, append = false) => {
+      if (!session) return;
+      setLoading(true);
+      try {
+        const res = await callTrashList({ session, cursor, limit: 100 });
+        setItems((prev) => (append ? [...prev, ...res.items] : res.items));
+        setTotal(res.total);
+        setNextCursor(res.nextCursor);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [callTrashList, session, toast],
+  );
 
   useEffect(() => {
     if (open && session) {
-      void load();
+      void load(undefined, false);
     }
   }, [open, session, load]);
 
@@ -171,6 +203,7 @@ export function TrashModal({
       const receipt = await callTrashRestore({
         session,
         trashId: item.trashId,
+        destination: restoreDestCap || undefined,
         policy: "keepBoth",
         op: randomUuidClient(),
       });
@@ -179,9 +212,9 @@ export function TrashModal({
           variant: "success",
         });
         onMutated();
-        await load();
+        await load(undefined, false);
       } else {
-        toast.error(receipt.conflict?.message ?? receipt.message ?? "Restore failed");
+        toast.error(receipt.conflict?.message ?? receipt.message ?? t("common.errorPrefix", { message: "Restore" }));
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -199,6 +232,7 @@ export function TrashModal({
         token: preview.confirmToken,
         count: preview.count,
         totalBytes: preview.totalBytes,
+        hasUnknownSizes: preview.hasUnknownSizes,
       });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -216,7 +250,7 @@ export function TrashModal({
       });
       setPendingPurge(null);
       toast.show(t("trash.purged", { count: res.purgedCount }), { variant: "success" });
-      await load();
+      await load(undefined, false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -224,28 +258,67 @@ export function TrashModal({
     }
   };
 
+  const purgeSizeLabel = pendingPurge
+    ? `${formatByteSize(pendingPurge.totalBytes)}${
+        pendingPurge.hasUnknownSizes ? ` ${t("trash.sizeUnknownSuffix")}` : ""
+      }`
+    : "0 B";
+
   return (
     <>
       <Modal title={t("trash.title")} open={open} onOpenChange={(next) => !next && onClose()}>
         <Modal.Content>
           <View style={{ gap: 10 }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Badge theme={theme} label={t("common.itemsCount", { count: items.length })} />
+              <Badge theme={theme} label={t("common.itemsCount", { count: total })} />
               <View style={{ flexDirection: "row", gap: 6 }}>
-                <Button theme={theme} label={t("nav.refresh")} icon="RefreshCw" compact onPress={() => void load()} />
+                <Button
+                  theme={theme}
+                  label={t("nav.refresh")}
+                  icon="RefreshCw"
+                  compact
+                  onPress={() => void load(undefined, false)}
+                />
                 <Button
                   theme={theme}
                   label={t("trash.purgeAll")}
                   icon="Trash2"
                   variant="danger"
                   compact
-                  disabled={items.length === 0}
+                  disabled={total === 0}
                   onPress={() => void handleRequestPurge(undefined, true)}
                 />
               </View>
             </View>
+
+            {/* Authorized restore target selector (supports restoring even when original root was revoked) */}
+            {writableRoots.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text style={tx.microLabel}>{t("trash.restoreDestination")}</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                  <Button
+                    theme={theme}
+                    label={t("trash.restoreOriginal")}
+                    compact
+                    variant={restoreDestCap === "" ? "primary" : "secondary"}
+                    onPress={() => setRestoreDestCap("")}
+                  />
+                  {writableRoots.map((root) => (
+                    <Button
+                      key={root.rootId}
+                      theme={theme}
+                      label={root.label}
+                      compact
+                      variant={restoreDestCap === root.dirCap ? "primary" : "secondary"}
+                      onPress={() => setRestoreDestCap(root.dirCap)}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
             <Divider theme={theme} />
-            {loading ? (
+            {loading && items.length === 0 ? (
               <Text style={tx.muted}>{t("common.loading")}</Text>
             ) : items.length === 0 ? (
               <Text style={tx.muted}>{t("trash.empty")}</Text>
@@ -273,7 +346,10 @@ export function TrashModal({
                         <Text numberOfLines={1} style={[tx.body, { flex: 1, fontWeight: "600" }]}>
                           {item.originalName}
                         </Text>
-                        <Text style={tx.monoMuted}>{formatByteSize(item.size)}</Text>
+                        <Text style={tx.monoMuted}>
+                          {formatByteSize(item.size)}
+                          {item.sizeKnown === false ? ` ${t("trash.sizeUnknownSuffix")}` : ""}
+                        </Text>
                       </View>
                       <Text numberOfLines={1} style={tx.monoMuted}>
                         {item.originalPath}
@@ -299,6 +375,17 @@ export function TrashModal({
                       </View>
                     </View>
                   ))}
+                  {nextCursor ? (
+                    <View style={{ alignItems: "center", paddingTop: 4 }}>
+                      <Button
+                        theme={theme}
+                        label={t("common.loadMore")}
+                        compact
+                        busy={loading}
+                        onPress={() => void load(nextCursor, true)}
+                      />
+                    </View>
+                  ) : null}
                 </View>
               </ScrollView>
             )}
@@ -312,7 +399,7 @@ export function TrashModal({
         title={t("trash.confirmPurgeTitle")}
         body={t("trash.confirmPurgeBody", {
           count: pendingPurge?.count ?? 0,
-          size: formatByteSize(pendingPurge?.totalBytes ?? 0),
+          size: purgeSizeLabel,
         })}
         confirmLabel={t("trash.purgeSelected")}
         cancelLabel={t("dialogs.cancel")}
@@ -323,6 +410,10 @@ export function TrashModal({
       />
     </>
   );
+}
+
+function phaseLabelKey(phase: TransferPhase): `transfer.phase.${TransferPhase}` {
+  return `transfer.phase.${phase}`;
 }
 
 export function TransferQueueModal({
@@ -366,9 +457,11 @@ export function TransferQueueModal({
                     ? "success"
                     : item.phase === "failed"
                       ? "danger"
-                      : item.phase === "conflict"
+                      : item.phase === "conflict" || item.phase === "skipped"
                         ? "warning"
                         : "accent";
+                const cancellable =
+                  item.phase === "pending" || item.phase === "transferring" || item.phase === "conflict";
                 return (
                   <View
                     key={item.id}
@@ -391,14 +484,20 @@ export function TransferQueueModal({
                         {item.relativePath}
                       </Text>
                       <Badge theme={theme} label={`${pct}%`} tone={tone} />
-                      {item.phase === "pending" || item.phase === "transferring" || item.phase === "conflict" ? (
-                        <Pressable onPress={() => onCancel(item.id)} hitSlop={6}>
+                      {cancellable ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("transfer.cancel")}
+                          onPress={() => onCancel(item.id)}
+                          hitSlop={6}
+                        >
                           <Icon name="X" size={14} color={c.foregroundMuted} />
                         </Pressable>
                       ) : null}
                     </View>
                     <Text style={tx.monoMuted}>
-                      {formatByteSize(item.bytesTransferred)} / {formatByteSize(item.totalBytes)} · {item.phase}
+                      {formatByteSize(item.bytesTransferred)} / {formatByteSize(item.totalBytes)} ·{" "}
+                      {t(phaseLabelKey(item.phase))}
                     </Text>
                     {item.error ? (
                       <Text style={{ color: c.statusDanger, fontSize: 11 }}>{item.error}</Text>
@@ -425,13 +524,15 @@ export function TransferQueueModal({
                             variant="primary"
                             onPress={() => item.conflict?.resolve("keepBoth")}
                           />
-                          <Button
-                            theme={theme}
-                            label={t("transfer.replace")}
-                            compact
-                            variant="danger"
-                            onPress={() => item.conflict?.resolve("replace")}
-                          />
+                          {item.conflict.canReplace ? (
+                            <Button
+                              theme={theme}
+                              label={t("transfer.replace")}
+                              compact
+                              variant="danger"
+                              onPress={() => item.conflict?.resolve("replace")}
+                            />
+                          ) : null}
                         </View>
                       </View>
                     ) : null}

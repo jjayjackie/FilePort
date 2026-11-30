@@ -1,16 +1,21 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { isSafeSshHost, isSafeSshUser, quotePosixSingleArg } from "../../shared/frames";
 import type { DesktopActionKind, EntryKind } from "../../shared/schemas";
+import { sanitizeSftpUri } from "./mounts/linux";
 
 const execFileAsync = promisify(execFile);
 
 export interface ExecCommand {
   command: string;
   args: string[];
+  /** Explicit OS-level working directory (avoids shell/PowerShell/WT command-line parsing of paths). */
+  cwd?: string;
+  /** True for interactive GUI apps launched detached without an exit-wait timeout. */
+  detached?: boolean;
 }
 
 export type CommandExecutor = (cmd: ExecCommand) => Promise<void>;
@@ -34,31 +39,71 @@ async function defaultIsExecutableAvailable(executable: string): Promise<boolean
     .catch(() => false);
 }
 
+/**
+ * Separates short-lived synchronous IPC probes (like `gdbus`) from interactive GUI spawns.
+ * Interactive GUI terminals and file managers launch detached (`unref()`) so they are NEVER
+ * terminated by an 8-second RPC timeout.
+ */
 async function defaultExec(cmd: ExecCommand): Promise<void> {
+  if (cmd.detached) {
+    await new Promise<void>((resolveLaunch, rejectLaunch) => {
+      const child = spawn(cmd.command, cmd.args, {
+        cwd: cmd.cwd,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+      });
+      child.once("error", rejectLaunch);
+      child.once("spawn", () => {
+        child.unref();
+        resolveLaunch();
+      });
+    });
+    return;
+  }
   await execFileAsync(cmd.command, cmd.args, {
+    cwd: cmd.cwd,
     timeout: 8000,
     maxBuffer: 128 * 1024,
   });
 }
 
+function detectInteractiveGuiSession(platform: NodeJS.Platform): boolean {
+  if (platform === "linux") {
+    return Boolean(process.env.DISPLAY?.trim() || process.env.WAYLAND_DISPLAY?.trim());
+  }
+  if (platform === "darwin") {
+    // Reject obvious headless SSH-only daemon sessions with no Aqua GUI session indicators.
+    if (process.env.SSH_CONNECTION && !process.env.TERM_PROGRAM && !process.env.__CF_USER_TEXT_ENCODING) {
+      return false;
+    }
+    return true;
+  }
+  if (platform === "win32") {
+    // Reject non-interactive Windows service sessions (Session 0 / SYSTEM).
+    const sessionName = process.env.SESSIONNAME?.trim().toLowerCase() ?? "";
+    if (sessionName === "services") return false;
+    return true;
+  }
+  return false;
+}
+
 export function createDefaultLaunchEnv(): DesktopLaunchEnvironment {
   return {
     platform: process.platform,
-    hasGuiSession: () => {
-      if (process.platform === "darwin" || process.platform === "win32") return true;
-      return Boolean(process.env.DISPLAY?.trim() || process.env.WAYLAND_DISPLAY?.trim());
-    },
+    hasGuiSession: () => detectInteractiveGuiSession(process.platform),
     isExecutableAvailable: defaultIsExecutableAvailable,
     exec: defaultExec,
   };
 }
 
-export interface TerminalAdapterDescriptor {
+const LINUX_TERMINALS: Array<{
   id: string;
   label: string;
-}
-
-const LINUX_TERMINALS: Array<{ id: string; label: string; bin: string; cwdArgs: (dir: string) => string[]; execArgs: (argv: string[]) => string[] }> = [
+  bin: string;
+  cwdArgs: (dir: string) => string[];
+  execArgs: (argv: string[]) => string[];
+}> = [
   {
     id: "gnome-terminal",
     label: "GNOME Terminal",
@@ -129,6 +174,11 @@ export async function detectAvailableTerminals(env: DesktopLaunchEnvironment): P
   return [];
 }
 
+/** Escapes semicolons per Microsoft Windows Terminal subcommand delimiter rules (`;` -> `\;`). */
+export function escapeWindowsTerminalArg(arg: string): string {
+  return arg.replaceAll(";", "\\;");
+}
+
 /** Builds the exact OpenSSH argv array for an interactive remote terminal at `remoteDir`. */
 export function buildSshArgv(input: {
   host: string;
@@ -142,7 +192,11 @@ export function buildSshArgv(input: {
   if (input.user && !isSafeSshUser(input.user)) {
     throw new Error("Invalid SSH username for remote terminal launch");
   }
-  if (input.port !== undefined && input.port !== null && (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535)) {
+  if (
+    input.port !== undefined &&
+    input.port !== null &&
+    (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535)
+  ) {
     throw new Error("Invalid SSH port");
   }
   const dest = input.user ? `${input.user}@${input.host}` : input.host;
@@ -157,31 +211,66 @@ export function buildSshArgv(input: {
 }
 
 /**
- * Reveals a local file or directory in the OS file manager without ever executing the selected file.
+ * Reveals a verified local file/directory (or sanitized GVFS `sftp://` URI on Linux)
+ * without EVER executing a selected file.
  */
 export async function launchRevealInFileManager(
   env: DesktopLaunchEnvironment,
-  localPath: string,
-  entryKind: EntryKind,
+  target: { localPath: string | null; remoteUri: string | null },
+  verifiedEntryKind: EntryKind,
 ): Promise<{ effectiveAction: DesktopActionKind; targetLabel: string }> {
   if (!env.hasGuiSession()) {
     throw new Error("No interactive desktop GUI session is available on this host");
   }
-  const absPath = env.platform === "win32" ? localPath : resolve(localPath);
+
+  // Handle sanitized URI-only GVFS targets on Linux WITHOUT calling path.resolve().
+  if (!target.localPath && target.remoteUri) {
+    const cleanUri = sanitizeSftpUri(target.remoteUri);
+    if (!cleanUri) throw new Error("Invalid GVFS SFTP URI");
+    if (env.platform !== "linux") {
+      throw new Error("URI-only SFTP reveal is only supported on Linux GVFS");
+    }
+    if (await env.isExecutableAvailable("gdbus")) {
+      await env.exec({
+        command: "gdbus",
+        args: [
+          "call",
+          "--session",
+          "--dest",
+          "org.freedesktop.FileManager1",
+          "--object-path",
+          "/org/freedesktop/FileManager1",
+          "--method",
+          "org.freedesktop.FileManager1.ShowItems",
+          `[${JSON.stringify(cleanUri)}]`,
+          "",
+        ],
+        detached: false,
+      });
+      return { effectiveAction: "reveal", targetLabel: "Files" };
+    }
+    throw new Error("org.freedesktop.FileManager1 (gdbus) is required to reveal URI-only GVFS targets safely");
+  }
+
+  if (!target.localPath) {
+    throw new Error("Missing local path for file manager reveal");
+  }
+
+  const absPath = env.platform === "win32" ? target.localPath : resolve(target.localPath);
 
   if (env.platform === "darwin") {
-    await env.exec({ command: "/usr/bin/open", args: ["-R", absPath] });
+    await env.exec({ command: "/usr/bin/open", args: ["-R", absPath], detached: false });
     return { effectiveAction: "reveal", targetLabel: "Finder" };
   }
 
   if (env.platform === "win32") {
-    const args = entryKind === "directory" ? [absPath] : [`/select,${absPath}`];
-    await env.exec({ command: "explorer.exe", args });
+    const args = verifiedEntryKind === "directory" ? [absPath] : [`/select,${absPath}`];
+    await env.exec({ command: "explorer.exe", args, detached: true });
     return { effectiveAction: "reveal", targetLabel: "File Explorer" };
   }
 
   if (env.platform === "linux") {
-    const fileUri = absPath.startsWith("sftp://") ? absPath : pathToFileURL(absPath).href;
+    const fileUri = pathToFileURL(absPath).href;
     if (await env.isExecutableAvailable("gdbus")) {
       try {
         await env.exec({
@@ -198,14 +287,15 @@ export async function launchRevealInFileManager(
             `[${JSON.stringify(fileUri)}]`,
             "",
           ],
+          detached: false,
         });
         return { effectiveAction: "reveal", targetLabel: "Files" };
       } catch {
-        // Fall through to opening containing directory only (never executing the file itself).
+        // Fall through to opening containing directory ONLY (never passing a file to xdg-open).
       }
     }
-    const containingDir = entryKind === "directory" ? absPath : dirname(absPath);
-    await env.exec({ command: "xdg-open", args: [containingDir] });
+    const containingDir = verifiedEntryKind === "directory" ? absPath : dirname(absPath);
+    await env.exec({ command: "xdg-open", args: [containingDir], detached: true });
     return { effectiveAction: "open-containing-folder", targetLabel: "Open containing folder" };
   }
 
@@ -213,7 +303,9 @@ export async function launchRevealInFileManager(
 }
 
 /**
- * Opens an allowlisted native OS terminal at the verified local directory, passing the path strictly as data.
+ * Opens an allowlisted native OS terminal at the verified local directory.
+ * On Windows, sets the working directory strictly via OS process `cwd` (NEVER passing
+ * untrusted paths into PowerShell `-Command` or Windows Terminal's `;`-delimited CLI grammar!).
  */
 export async function launchNativeTerminalAtDir(
   env: DesktopLaunchEnvironment,
@@ -227,29 +319,29 @@ export async function launchNativeTerminalAtDir(
 
   if (env.platform === "darwin") {
     const app = preferredTerminalId === "iTerm" ? "iTerm" : "Terminal";
-    await env.exec({ command: "/usr/bin/open", args: ["-a", app, absDir] });
+    await env.exec({ command: "/usr/bin/open", args: ["-a", app, absDir], detached: false });
     return { targetLabel: app };
   }
 
   if (env.platform === "win32") {
     if (preferredTerminalId !== "powershell" && (await env.isExecutableAvailable("wt.exe"))) {
-      await env.exec({ command: "wt.exe", args: ["new-tab", "--startingDirectory", absDir] });
+      // `-d .` inherits the OS-set `cwd` so untrusted path characters (like `;`) NEVER enter wt.exe's parser!
+      await env.exec({ command: "wt.exe", args: ["new-tab", "-d", "."], cwd: absDir, detached: true });
       return { targetLabel: "Windows Terminal" };
     }
-    await env.exec({
-      command: "powershell.exe",
-      args: ["-NoExit", "-Command", "Set-Location", "-LiteralPath", absDir],
-    });
+    // Launch PowerShell directly with OS-set `cwd` and NO `-Command` argument at all!
+    await env.exec({ command: "powershell.exe", args: ["-NoExit"], cwd: absDir, detached: true });
     return { targetLabel: "PowerShell" };
   }
 
   if (env.platform === "linux") {
-    const candidates = preferredTerminalId && preferredTerminalId !== "auto"
-      ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
-      : LINUX_TERMINALS;
+    const candidates =
+      preferredTerminalId && preferredTerminalId !== "auto"
+        ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
+        : LINUX_TERMINALS;
     for (const term of candidates) {
       if (await env.isExecutableAvailable(term.bin)) {
-        await env.exec({ command: term.bin, args: term.cwdArgs(absDir) });
+        await env.exec({ command: term.bin, args: term.cwdArgs(absDir), cwd: absDir, detached: true });
         return { targetLabel: term.label };
       }
     }
@@ -274,19 +366,21 @@ export async function launchNativeSshTerminal(
 
   if (env.platform === "win32") {
     if (await env.isExecutableAvailable("wt.exe")) {
-      await env.exec({ command: "wt.exe", args: ["new-tab", "--", ...argv] });
+      const wtSafeArgs = argv.map(escapeWindowsTerminalArg);
+      await env.exec({ command: "wt.exe", args: ["new-tab", "--", ...wtSafeArgs], detached: true });
       return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
     }
     throw new Error("Windows Terminal (wt.exe) is required to launch native SSH sessions safely");
   }
 
   if (env.platform === "linux") {
-    const candidates = preferredTerminalId && preferredTerminalId !== "auto"
-      ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
-      : LINUX_TERMINALS;
+    const candidates =
+      preferredTerminalId && preferredTerminalId !== "auto"
+        ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
+        : LINUX_TERMINALS;
     for (const term of candidates) {
       if (await env.isExecutableAvailable(term.bin)) {
-        await env.exec({ command: term.bin, args: term.execArgs(argv) });
+        await env.exec({ command: term.bin, args: term.execArgs(argv), detached: true });
         return { targetLabel: `${term.label} (SSH)`, preview: displayPreview };
       }
     }
@@ -294,15 +388,13 @@ export async function launchNativeSshTerminal(
   }
 
   if (env.platform === "darwin") {
-    // Pass argv safely to osascript without string-interpolating untrusted shell code:
-    // osascript reads argv via `on run argv`, concatenates already-validated tokens cleanly.
     const app = preferredTerminalId === "iTerm" ? "iTerm" : "Terminal";
     const script =
       app === "iTerm"
         ? 'on run argv\nset cmd to item 1 of argv\ntell application "iTerm" to create window with default profile command cmd\nend run'
         : 'on run argv\nset cmd to item 1 of argv\ntell application "Terminal"\nactivate\ndo script cmd\nend tell\nend run';
     const commandLine = argv.map((token) => quotePosixSingleArg(token)).join(" ");
-    await env.exec({ command: "/usr/bin/osascript", args: ["-e", script, commandLine] });
+    await env.exec({ command: "/usr/bin/osascript", args: ["-e", script, commandLine], detached: false });
     return { targetLabel: `${app} (SSH)`, preview: displayPreview };
   }
 

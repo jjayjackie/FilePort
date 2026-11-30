@@ -1,62 +1,98 @@
 import { join } from "node:path";
-import type { OperationReceipt } from "../shared/schemas";
-import { KeyedMutex, readPrivateJson, sha256Hex, writePrivateJsonAtomic } from "./storage";
+import { z } from "zod";
+import { OperationReceiptSchema, type OperationReceipt } from "../shared/schemas";
+import { canonicalRequestHash, KeyedMutex, readPrivateJson, writePrivateJsonAtomic } from "./storage";
 
-interface JournalRecord {
-  op: string;
-  requestHash: string;
-  receipt: OperationReceipt;
-  recordedAtMs: number;
-}
+const JournalRecordSchema = z.strictObject({
+  op: z.uuid(),
+  scope: z.string().min(1).max(64),
+  requestHash: z.string().regex(/^[0-9a-f]{64}$/),
+  state: z.enum(["in_flight", "settled"]),
+  receipt: OperationReceiptSchema.optional(),
+  recordedAtMs: z.number().int().nonnegative(),
+});
+type JournalRecord = z.infer<typeof JournalRecordSchema>;
 
-interface JournalFile {
-  version: 1;
-  records: JournalRecord[];
-}
+const JournalFileSchema = z.strictObject({
+  version: z.literal(1),
+  records: z.array(JournalRecordSchema),
+});
 
 const MAX_RECORDS = 1000;
 const RECORD_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Durable operation journal providing idempotent receipts keyed by `(op, requestHash)`.
- * Rejects reusing an operation ID with a different request body.
+ * Durable intent + receipt journal keyed by `(op, requestHash)`.
+ * - Writes `in_flight` intent BEFORE mutating disk so crashes are reconciled deterministically on startup.
+ * - Rejects reusing an operation ID with a different canonical request payload.
+ * - Never drops mismatched operation ID errors silently.
  */
 export class OperationJournal {
   private readonly filePath: string;
   private readonly mutex = new KeyedMutex();
   private readonly records = new Map<string, JournalRecord>();
-  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, "operation-journal.json");
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
-    const raw = await readPrivateJson<JournalFile>(this.filePath).catch(() => null);
-    if (raw && raw.version === 1 && Array.isArray(raw.records)) {
+  async ensureLoaded(): Promise<void> {
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadInternal();
+    }
+    return this.loadPromise;
+  }
+
+  private async loadInternal(): Promise<void> {
+    const raw = await readPrivateJson<unknown>(this.filePath).catch(() => null);
+    const parsed = JournalFileSchema.safeParse(raw);
+    let dirty = false;
+    if (parsed.success) {
       const cutoff = Date.now() - RECORD_TTL_MS;
-      for (const rec of raw.records) {
-        if (rec && typeof rec.op === "string" && typeof rec.requestHash === "string" && rec.recordedAtMs >= cutoff) {
+      for (const rec of parsed.data.records) {
+        if (rec.recordedAtMs < cutoff) {
+          dirty = true;
+          continue;
+        }
+        if (rec.state === "in_flight") {
+          // Reconcile interrupted in-flight operations on restart with an explicit uncertain/failed receipt.
+          this.records.set(rec.op, {
+            ...rec,
+            state: "settled",
+            receipt: {
+              op: rec.op,
+              status: "failed",
+              message: "Operation was interrupted by daemon restart before completion",
+              committedAt: new Date().toISOString(),
+            },
+          });
+          dirty = true;
+        } else {
           this.records.set(rec.op, rec);
         }
       }
     }
-    this.loaded = true;
+    if (dirty) {
+      await this.persist();
+    }
   }
 
   hashRequest(scope: string, payload: unknown): string {
-    return sha256Hex(`${scope}:${JSON.stringify(payload)}`);
+    return canonicalRequestHash(scope, payload);
   }
 
-  async lookup(op: string, requestHash?: string): Promise<OperationReceipt | null> {
+  async lookup(op: string, expectedRequestHash?: string): Promise<OperationReceipt | null> {
     await this.ensureLoaded();
     const record = this.records.get(op);
     if (!record) return null;
-    if (requestHash && record.requestHash !== requestHash) {
+    if (expectedRequestHash && record.requestHash !== expectedRequestHash) {
       throw new Error(`Operation ID ${op} was already used with a different request payload`);
     }
-    return record.receipt;
+    if (record.state === "in_flight") {
+      throw new Error(`Operation ${op} is currently in progress`);
+    }
+    return record.receipt ?? null;
   }
 
   async executeIdempotent(
@@ -67,19 +103,90 @@ export class OperationJournal {
   ): Promise<OperationReceipt> {
     const requestHash = this.hashRequest(scope, payload);
     return this.mutex.run(`op:${op}`, async () => {
-      const existing = await this.lookup(op, requestHash);
-      if (existing) return existing;
-      const receipt = await runner();
-      await this.record(op, requestHash, receipt);
-      return receipt;
+      await this.ensureLoaded();
+      const existing = this.records.get(op);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new Error(`Operation ID ${op} was already used with a different request payload`);
+        }
+        if (existing.state === "settled" && existing.receipt) {
+          return existing.receipt;
+        }
+        throw new Error(`Operation ${op} is already in progress`);
+      }
+
+      // Persist durable intent BEFORE mutating filesystem.
+      this.records.set(op, {
+        op,
+        scope,
+        requestHash,
+        state: "in_flight",
+        recordedAtMs: Date.now(),
+      });
+      await this.persist();
+
+      try {
+        const receipt = await runner();
+        this.records.set(op, {
+          op,
+          scope,
+          requestHash,
+          state: "settled",
+          receipt,
+          recordedAtMs: Date.now(),
+        });
+        this.prune();
+        await this.persist();
+        return receipt;
+      } catch (error) {
+        this.records.set(op, {
+          op,
+          scope,
+          requestHash,
+          state: "settled",
+          receipt: {
+            op,
+            status: "failed",
+            message: error instanceof Error ? error.message : String(error),
+            committedAt: new Date().toISOString(),
+          },
+          recordedAtMs: Date.now(),
+        });
+        this.prune();
+        await this.persist();
+        throw error;
+      }
     });
   }
 
-  async record(op: string, requestHash: string, receipt: OperationReceipt): Promise<void> {
+  async recordIntent(op: string, scope: string, requestHash: string): Promise<void> {
     await this.ensureLoaded();
+    const existing = this.records.get(op);
+    if (existing && existing.requestHash !== requestHash) {
+      throw new Error(`Operation ID ${op} was already used with a different request payload`);
+    }
+    if (existing && existing.state === "settled") return;
     this.records.set(op, {
       op,
+      scope,
       requestHash,
+      state: "in_flight",
+      recordedAtMs: Date.now(),
+    });
+    await this.persist();
+  }
+
+  async recordSettled(op: string, scope: string, requestHash: string, receipt: OperationReceipt): Promise<void> {
+    await this.ensureLoaded();
+    const existing = this.records.get(op);
+    if (existing && existing.requestHash !== requestHash) {
+      throw new Error(`Operation ID ${op} was already used with a different request payload`);
+    }
+    this.records.set(op, {
+      op,
+      scope,
+      requestHash,
+      state: "settled",
       receipt,
       recordedAtMs: Date.now(),
     });
@@ -90,11 +197,15 @@ export class OperationJournal {
   private prune(): void {
     const cutoff = Date.now() - RECORD_TTL_MS;
     for (const [op, rec] of this.records) {
-      if (rec.recordedAtMs < cutoff) this.records.delete(op);
+      if (rec.recordedAtMs < cutoff && rec.state === "settled") {
+        this.records.delete(op);
+      }
     }
     if (this.records.size > MAX_RECORDS) {
-      const sorted = [...this.records.values()].sort((a, b) => a.recordedAtMs - b.recordedAtMs);
-      for (const extra of sorted.slice(0, sorted.length - MAX_RECORDS)) {
+      const settled = [...this.records.values()]
+        .filter((r) => r.state === "settled")
+        .sort((a, b) => a.recordedAtMs - b.recordedAtMs);
+      for (const extra of settled.slice(0, Math.max(0, this.records.size - MAX_RECORDS))) {
         this.records.delete(extra.op);
       }
     }
@@ -102,8 +213,8 @@ export class OperationJournal {
 
   private async persist(): Promise<void> {
     await this.mutex.run("persist", async () => {
-      const payload: JournalFile = {
-        version: 1,
+      const payload = {
+        version: 1 as const,
         records: [...this.records.values()],
       };
       await writePrivateJsonAtomic(this.filePath, payload);

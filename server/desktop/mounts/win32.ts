@@ -11,7 +11,11 @@ interface SmbMappingRecord {
   Status?: string | null;
 }
 
-/** Parses SSHFS-Win / WinFsp UNC paths like `\\sshfs\alice@build.example.com!2222\srv\projects`. */
+/**
+ * Parses SSHFS-Win / WinFsp UNC syntax accurately per WinFsp documentation:
+ * - `\\sshfs.r\user@host!port\srv\projects` and `\\sshfs.kr\...` are ROOT-RELATIVE (`remotePrefix = "/srv/projects"`).
+ * - `\\sshfs\user@host!port\sub` and `\\sshfs.k\...` are HOME-RELATIVE (`remotePrefix = null`, requires explicit mapping because remote `$HOME` is unknown to the Windows mount table).
+ */
 export function parseSshfsWinUnc(remotePath: string): {
   protocol: MountProtocol;
   remoteHost: string | null;
@@ -21,10 +25,12 @@ export function parseSshfsWinUnc(remotePath: string): {
   requiresExplicitMapping: boolean;
   note: string | null;
 } {
-  const sshfsMatch = /^\\\\sshfs(?:\.[a-z0-9]+)?\\([^\\]+)(?:\\(.*))?$/i.exec(remotePath.trim());
+  const sshfsMatch = /^\\\\(sshfs(?:\.[a-z0-9]+)?)\\([^\\]+)(?:\\(.*))?$/i.exec(remotePath.trim());
   if (sshfsMatch) {
-    const authority = sshfsMatch[1];
-    const tail = sshfsMatch[2] ? `/${sshfsMatch[2].replaceAll("\\", "/")}` : "/";
+    const provider = sshfsMatch[1].toLowerCase();
+    const isRootRelative = provider === "sshfs.r" || provider === "sshfs.kr";
+    const authority = sshfsMatch[2];
+    const tail = sshfsMatch[3] ? `/${sshfsMatch[3].replaceAll("\\", "/")}` : "/";
     const portSplit = authority.split("!");
     const userHost = portSplit[0] ?? "";
     const port = portSplit[1] && /^\d+$/.test(portSplit[1]) ? Number.parseInt(portSplit[1], 10) : null;
@@ -32,6 +38,19 @@ export function parseSshfsWinUnc(remotePath: string): {
     const user = atIdx >= 0 ? userHost.slice(0, atIdx) : null;
     const host = (atIdx >= 0 ? userHost.slice(atIdx + 1) : userHost).replace(/^\[|\]$/g, "") || null;
     const isLoopback = Boolean(host && /^(localhost|127\.0\.0\.1|::1)$/i.test(host));
+
+    if (!isRootRelative) {
+      return {
+        protocol: "sshfs",
+        remoteHost: host,
+        remoteUser: user,
+        remotePort: port,
+        remotePrefix: null,
+        requiresExplicitMapping: true,
+        note: `Home-relative SSHFS-Win share (${provider}) requires confirming the absolute remote prefix`,
+      };
+    }
+
     return {
       protocol: "sshfs",
       remoteHost: host,
@@ -95,14 +114,18 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
     if (status === "unavailable" || status === "disconnected") continue;
 
     const info = parseSshfsWinUnc(remotePath);
+    const localMountpoint = /^[a-zA-Z]:$/.test(localPath) ? `${localPath}\\` : localPath;
+    const identityMaterial = `win32|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
-      mountId: sha256Hex(`win32:${localPath.toLowerCase()}:${remotePath.toLowerCase()}`).slice(0, 24),
+      mountId: sha256Hex(identityMaterial).slice(0, 32),
       protocol: info.protocol,
-      localMountpoint: /^[a-zA-Z]:$/.test(localPath) ? `${localPath}\\` : localPath,
+      localMountpoint,
+      remoteUri: null,
       remoteHost: info.remoteHost,
       remoteUser: info.remoteUser,
       remotePort: info.remotePort,
       remotePrefix: info.remotePrefix,
+      mountRoot: null,
       fsType: info.protocol === "sshfs" ? "sshfs-win" : "smb",
       requiresExplicitMapping: info.requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -120,20 +143,22 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
     const line = rawLine.trim();
     const match = rowRe.exec(line);
     if (!match) continue;
-    const status = match[1].toLowerCase();
-    if (status !== "ok") continue;
+    if (match[1].toLowerCase() !== "ok") continue;
     const drive = match[2] ? `${match[2]}\\` : null;
     const remotePath = match[3];
     const localMountpoint = drive ?? remotePath;
     const info = parseSshfsWinUnc(remotePath);
+    const identityMaterial = `win32-netuse|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
-      mountId: sha256Hex(`win32-netuse:${localMountpoint.toLowerCase()}:${remotePath.toLowerCase()}`).slice(0, 24),
+      mountId: sha256Hex(identityMaterial).slice(0, 32),
       protocol: info.protocol,
       localMountpoint,
+      remoteUri: null,
       remoteHost: info.remoteHost,
       remoteUser: info.remoteUser,
       remotePort: info.remotePort,
       remotePrefix: info.remotePrefix,
+      mountRoot: null,
       fsType: info.protocol === "sshfs" ? "sshfs-win" : "smb",
       requiresExplicitMapping: info.requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -154,7 +179,7 @@ export async function discoverWindowsMounts(): Promise<DiscoveredMount[]> {
 
   const discovered = new Map<string, DiscoveredMount>();
   for (const mount of parseWindowsSmbMappingsJson(psOut)) {
-    discovered.set(mount.localMountpoint.toLowerCase(), mount);
+    if (mount.localMountpoint) discovered.set(mount.localMountpoint.toLowerCase(), mount);
   }
 
   const netOut = await execFileAsync("net.exe", ["use"], {
@@ -164,6 +189,7 @@ export async function discoverWindowsMounts(): Promise<DiscoveredMount[]> {
     .then((res) => res.stdout)
     .catch(() => "");
   for (const mount of parseWindowsNetUseOutput(netOut)) {
+    if (!mount.localMountpoint) continue;
     const key = mount.localMountpoint.toLowerCase();
     if (!discovered.has(key)) {
       discovered.set(key, mount);

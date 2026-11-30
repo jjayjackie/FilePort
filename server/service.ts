@@ -1,5 +1,5 @@
 import { homedir, hostname } from "node:os";
-import { BINARY_CHUNK_BYTES, BASE64_RAW_CHUNK_BYTES } from "../shared/frames";
+import { BASE64_RAW_CHUNK_BYTES, BINARY_CHUNK_BYTES } from "../shared/frames";
 import {
   HostSettingsSchema,
   type HostCapabilities,
@@ -20,7 +20,7 @@ import { FilesystemService } from "./filesystem";
 import { JobManager } from "./jobs";
 import { OperationJournal } from "./journal";
 import { RootManager } from "./roots";
-import { resolvePluginDataDir } from "./storage";
+import { loadOrCreateHostInstanceId, resolvePluginDataDir } from "./storage";
 import { TransferManager } from "./transfers";
 import { TrashService } from "./trash";
 
@@ -47,7 +47,8 @@ export class FilePortService {
   private readonly getHostSettings: () => HostSettings;
   private readonly resolveWorkspaceDirectory: (workspaceId: string) => Promise<string>;
   private readonly launchEnv: DesktopLaunchEnvironment;
-  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private hostInstanceIdPromise: Promise<string> | null = null;
 
   constructor(options: FilePortServiceOptions) {
     this.dataDir = resolvePluginDataDir(options.dataDir);
@@ -56,22 +57,50 @@ export class FilePortService {
     this.resolveWorkspaceDirectory = options.resolveWorkspaceDirectory;
     this.launchEnv = options.launchEnv ?? createDefaultLaunchEnv();
 
+    const getHostInstanceId = () => this.getHostInstanceId();
+
     this.journal = new OperationJournal(this.dataDir);
     this.roots = new RootManager(this.dataDir, this.getHostSettings);
     this.fs = new FilesystemService(this.roots, this.journal, this.getHostSettings);
     this.trash = new TrashService(this.dataDir, this.roots, this.fs, this.journal);
     this.transfers = new TransferManager(this.dataDir, this.roots, this.fs, this.journal, this.getHostSettings);
-    this.jobs = new JobManager(this.roots, this.fs, this.getHostSettings);
-    this.pairing = new DesktopPairingService(this.dataDir);
-    this.mappings = new MountMappingStore(this.dataDir);
+    this.jobs = new JobManager(this.roots, this.fs, this.transfers, this.getHostSettings);
+    this.pairing = new DesktopPairingService(
+      this.dataDir,
+      getHostInstanceId,
+      () => this.launchEnv.hasGuiSession(),
+    );
+    this.mappings = new MountMappingStore(this.dataDir, this.launchEnv.platform);
     this.mountDiscovery = new MountDiscoveryService(options.mountDiscover);
-    this.desktopResolver = new DesktopActionResolver(this.mountDiscovery, this.mappings, this.launchEnv);
+    this.desktopResolver = new DesktopActionResolver(
+      this.mountDiscovery,
+      this.mappings,
+      this.launchEnv,
+      getHostInstanceId,
+      this.getHostSettings,
+    );
+  }
+
+  getHostInstanceId(): Promise<string> {
+    if (!this.hostInstanceIdPromise) {
+      this.hostInstanceIdPromise = loadOrCreateHostInstanceId(this.dataDir);
+    }
+    return this.hostInstanceIdPromise;
   }
 
   async init(): Promise<void> {
-    if (this.initialized) return;
-    this.initialized = true;
-    await this.transfers.startupCleanup();
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.getHostInstanceId();
+        await this.journal.ensureLoaded();
+        await this.roots.ensureInitialized();
+        await this.trash.ensureLoaded();
+        await this.transfers.startupCleanup();
+        await this.pairing.ensureLoaded();
+        await this.mappings.ensureLoaded();
+      })();
+    }
+    return this.initPromise;
   }
 
   getResourceLimits(): ResourceLimits {
@@ -89,6 +118,7 @@ export class FilePortService {
   }
 
   async getHostCapabilities(): Promise<HostCapabilities> {
+    const hostInstanceId = await this.getHostInstanceId();
     const platform = this.launchEnv.platform;
     const os: HostOs = platform === "darwin" || platform === "linux" || platform === "win32" ? platform : "other";
     const hasGui = this.launchEnv.hasGuiSession();
@@ -96,6 +126,7 @@ export class FilePortService {
     const fileManagerLabel: HostCapabilities["fileManagerLabel"] =
       os === "darwin" ? "finder" : os === "win32" ? "explorer" : os === "linux" ? "files" : "folder";
     return {
+      hostInstanceId,
       os,
       pathFlavor: os === "win32" ? "win32" : "posix",
       hostname: hostname() || "paseo-host",

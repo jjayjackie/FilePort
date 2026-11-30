@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
-import { chmod, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
+import { createHash, type Hash } from "node:crypto";
+import { chmod, link, lstat, open, realpath, rename, rm, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
+import { z } from "zod";
 import {
   BASE64_RAW_CHUNK_BYTES,
   BINARY_CHUNK_BYTES,
@@ -14,16 +15,25 @@ import type {
   HostSettings,
   MutationConflict,
   OperationReceipt,
+  PreparedDownload,
   TransferPhase,
   TransferStatus,
 } from "../shared/schemas";
 import { buildKeepBothName, type FilesystemService, formatRevision, statOptional } from "./filesystem";
 import type { OperationJournal } from "./journal";
-import { type RootManager, validateOsSegmentName } from "./roots";
-import { ensurePrivateDir, KeyedMutex, randomCap, sha256Hex } from "./storage";
-import { createDirectoryTarArchive } from "./tar";
+import { isPathWithin, type RootManager, validateOsSegmentName } from "./roots";
+import {
+  BACKUP_MARKER,
+  ensurePrivateDir,
+  KeyedMutex,
+  randomCap,
+  readPrivateJson,
+  sha256Hex,
+  STAGING_PREFIX,
+  writePrivateJsonAtomic,
+} from "./storage";
 
-interface ChunkDigest {
+interface LastChunkReceipt {
   offset: number;
   length: number;
   sha256: string;
@@ -34,17 +44,21 @@ interface UploadLease {
   direction: "upload";
   sessionId: string;
   rootId: string;
+  grantGeneration: number;
   parentDir: string;
   targetName: string;
   declaredSize: number;
+  reservedBytes: number;
   policy: ConflictPolicy;
   expectedDestRev?: string;
   op: string;
+  requestHash: string;
   stagingPath: string;
   handle: FileHandle | null;
+  hasher: Hash;
   phase: TransferPhase;
   acknowledgedOffset: number;
-  chunkHistory: Map<number, ChunkDigest>;
+  lastChunk: LastChunkReceipt | null;
   expiresAtMs: number;
   finalReceipt?: OperationReceipt;
   error?: string;
@@ -54,9 +68,13 @@ interface DownloadLease {
   transfer: string;
   direction: "download";
   sessionId: string;
+  rootId: string;
+  sourceCanonicalPath: string;
+  grantGeneration: number;
   fileName: string;
   mimeType: string;
   totalSize: number;
+  reservedBytes: number;
   sha256: string;
   handle: FileHandle | null;
   tempArchivePath: string | null;
@@ -68,13 +86,29 @@ interface DownloadLease {
 
 type AnyLease = UploadLease | DownloadLease;
 
-const STAGING_PREFIX = ".fileport-stage-";
+const StageManifestSchema = z.strictObject({
+  version: z.literal(1),
+  stages: z.array(
+    z.strictObject({
+      transfer: z.string().regex(/^[0-9a-f]{64}$/),
+      path: z.string().min(1).max(4096),
+      pid: z.number().int().positive(),
+    }),
+  ),
+});
+
+const INLINE_HASH_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const ZERO_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 export class TransferManager {
   private readonly stagingFallbackDir: string;
+  private readonly stageManifestPath: string;
   private readonly leases = new Map<string, AnyLease>();
   private readonly mutex = new KeyedMutex();
+  private reservedStagedBytes = 0;
+  private activeSlotCount = 0;
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubscribeRevoke: (() => void) | null = null;
 
   constructor(
     dataDir: string,
@@ -84,31 +118,75 @@ export class TransferManager {
     private readonly getHostSettings: () => HostSettings,
   ) {
     this.stagingFallbackDir = join(dataDir, "staging");
-    this.roots.addProtectedPath(this.stagingFallbackDir);
+    this.stageManifestPath = join(dataDir, "active-stages.json");
+    this.roots.addExcludedDirectory(this.stagingFallbackDir);
   }
 
   async startupCleanup(): Promise<void> {
     await ensurePrivateDir(this.stagingFallbackDir);
-    const names = await readdir(this.stagingFallbackDir).catch(() => []);
-    for (const name of names) {
-      if (name.startsWith(STAGING_PREFIX)) {
-        await rm(join(this.stagingFallbackDir, name), { force: true }).catch(() => {});
+    // Sweep ONLY explicitly recorded owned staging files (both destination-local and fallback) from prior runs.
+    const raw = await readPrivateJson<unknown>(this.stageManifestPath).catch(() => null);
+    const parsed = StageManifestSchema.safeParse(raw);
+    if (parsed.success) {
+      for (const entry of parsed.data.stages) {
+        if (basename(entry.path).startsWith(STAGING_PREFIX)) {
+          await rm(entry.path, { force: true }).catch(() => {});
+        }
       }
+      await writePrivateJsonAtomic(this.stageManifestPath, { version: 1, stages: [] });
     }
+
+    this.unsubscribeRevoke = this.roots.onRevoke(({ canonicalPath }) => {
+      void this.abortLeasesUnderPath(canonicalPath);
+    });
+
     this.reaperTimer = setInterval(() => {
       void this.reapExpiredLeases();
     }, 60_000);
     this.reaperTimer.unref?.();
   }
 
-  private totalActiveStagedBytes(): number {
-    let total = 0;
+  private async persistStageManifest(): Promise<void> {
+    const stages: Array<{ transfer: string; path: string; pid: number }> = [];
     for (const lease of this.leases.values()) {
-      if (lease.phase === "pending" || lease.phase === "transferring") {
-        total += lease.direction === "upload" ? lease.declaredSize : lease.tempArchivePath ? lease.totalSize : 0;
+      if (lease.direction === "upload" && lease.handle) {
+        stages.push({ transfer: lease.transfer, path: lease.stagingPath, pid: process.pid });
+      } else if (lease.direction === "download" && lease.tempArchivePath) {
+        stages.push({ transfer: lease.transfer, path: lease.tempArchivePath, pid: process.pid });
       }
     }
-    return total;
+    await writePrivateJsonAtomic(this.stageManifestPath, { version: 1, stages }).catch(() => {});
+  }
+
+  /** Atomically reserves a transfer slot and byte budget BEFORE opening any OS file handle. */
+  reserveCapacity(bytes: number): { release: () => void } {
+    const settings = this.getHostSettings();
+    const maxSlots = Math.max(settings.maxConcurrentTransfers * 2, 4);
+    if (this.activeSlotCount + 1 > maxSlots) {
+      throw new Error(`Host concurrent transfer limit reached (${maxSlots} active transfers)`);
+    }
+    if (this.reservedStagedBytes + bytes > settings.maxStagedBytes) {
+      throw new Error(`Host staged transfer quota exceeded (${settings.maxStagedBytes} bytes)`);
+    }
+    this.activeSlotCount += 1;
+    this.reservedStagedBytes += bytes;
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeSlotCount = Math.max(0, this.activeSlotCount - 1);
+        this.reservedStagedBytes = Math.max(0, this.reservedStagedBytes - bytes);
+      },
+    };
+  }
+
+  private releaseLeaseReservation(lease: AnyLease): void {
+    if (lease.reservedBytes >= 0) {
+      this.activeSlotCount = Math.max(0, this.activeSlotCount - 1);
+      this.reservedStagedBytes = Math.max(0, this.reservedStagedBytes - lease.reservedBytes);
+      lease.reservedBytes = -1;
+    }
   }
 
   async beginUpload(input: {
@@ -128,9 +206,17 @@ export class TransferManager {
     receipt?: OperationReceipt;
   }> {
     validateOsSegmentName(input.name);
+    if (this.roots.isExcludedInternalPath(input.name, input.name)) {
+      return {
+        status: "conflict",
+        conflict: { code: "protected_path", message: "Reserved internal filename cannot be uploaded" },
+      };
+    }
+
     const { session, handle, root } = this.roots.requireHandle(input.session, input.parent);
-    const parentDir = await realpath(handle.canonicalPath);
-    if (!this.roots.hasWriteAccess(parentDir)) {
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath);
+    const parentDir = await realpath(handle.lexicalPath);
+    if (!this.roots.hasWriteAccess(session, parentDir)) {
       return {
         status: "conflict",
         conflict: {
@@ -140,31 +226,27 @@ export class TransferManager {
       };
     }
 
-    const existingReceipt = await this.journal.lookup(
-      input.op,
-      this.journal.hashRequest("upload.finish", { parentDir, name: input.name, size: input.size }),
-    ).catch(() => null);
+    const requestHash = this.journal.hashRequest("upload", {
+      parentDir,
+      name: input.name,
+      size: input.size,
+      policy: input.policy,
+      expectedDestRev: input.expectedDestRev ?? null,
+    });
+
+    // Do NOT suppress operation-ID mismatch errors — let lookup throw cleanly if op was reused for another payload!
+    const existingReceipt = await this.journal.lookup(input.op, requestHash);
     if (existingReceipt && existingReceipt.status === "committed") {
       return { status: "skipped", receipt: existingReceipt };
     }
 
-    const settings = this.getHostSettings();
-    if (this.totalActiveStagedBytes() + input.size > settings.maxStagedBytes) {
-      throw new Error(`Host staged transfer quota exceeded (${settings.maxStagedBytes} bytes)`);
-    }
-
-    // Pre-check destination conflict so the client can prompt before transferring bytes.
     const targetPath = join(parentDir, input.name);
     const existing = await statOptional(targetPath);
     if (existing) {
       if (input.policy === "skip") {
         return {
           status: "skipped",
-          receipt: {
-            op: input.op,
-            status: "skipped",
-            committedAt: new Date().toISOString(),
-          },
+          receipt: { op: input.op, status: "skipped", committedAt: new Date().toISOString() },
         };
       }
       if (input.policy === "fail") {
@@ -188,7 +270,17 @@ export class TransferManager {
             },
           };
         }
-        if (input.expectedDestRev && formatRevision(existing) !== input.expectedDestRev) {
+        if (!input.expectedDestRev) {
+          return {
+            status: "conflict",
+            conflict: {
+              code: "revision_mismatch",
+              message: "Replace policy requires expectedDestRev from the conflict preview",
+              existingEntry: await this.fsService.buildEntry(session, root.rootId, targetPath, existing),
+            },
+          };
+        }
+        if (formatRevision(existing) !== input.expectedDestRev) {
           return {
             status: "conflict",
             conflict: {
@@ -199,19 +291,34 @@ export class TransferManager {
           };
         }
       }
+    } else if (input.policy === "replace" && input.expectedDestRev) {
+      return {
+        status: "conflict",
+        conflict: {
+          code: "not_found",
+          message: `Expected destination to replace disappeared on disk: ${input.name}`,
+        },
+      };
     }
 
+    // Reserve slot & bytes atomically BEFORE opening staging file!
+    const reservation = this.reserveCapacity(input.size);
+    const settings = this.getHostSettings();
     const transfer = randomCap();
-    const stageName = `${STAGING_PREFIX}${transfer.slice(0, 16)}.tmp`;
-    // Prefer same-filesystem staging beside destination for atomic rename; fall back to private staging dir if needed.
+    const stageName = `${STAGING_PREFIX}${process.pid}-${transfer.slice(0, 16)}.tmp`;
     let stagingPath = join(parentDir, stageName);
     let fd: FileHandle;
     try {
-      fd = await open(stagingPath, "wx+", 0o600);
-    } catch {
-      await ensurePrivateDir(this.stagingFallbackDir);
-      stagingPath = join(this.stagingFallbackDir, stageName);
-      fd = await open(stagingPath, "wx+", 0o600);
+      try {
+        fd = await open(stagingPath, "wx+", 0o600);
+      } catch {
+        await ensurePrivateDir(this.stagingFallbackDir);
+        stagingPath = join(this.stagingFallbackDir, stageName);
+        fd = await open(stagingPath, "wx+", 0o600);
+      }
+    } catch (error) {
+      reservation.release();
+      throw error;
     }
 
     const expiresAtMs = Date.now() + settings.transferLeaseMs;
@@ -220,20 +327,25 @@ export class TransferManager {
       direction: "upload",
       sessionId: input.session,
       rootId: root.rootId,
+      grantGeneration: this.roots.getGrantGeneration(),
       parentDir,
       targetName: input.name,
       declaredSize: input.size,
+      reservedBytes: input.size,
       policy: input.policy,
       expectedDestRev: input.expectedDestRev,
       op: input.op,
+      requestHash,
       stagingPath,
       handle: fd,
+      hasher: createHash("sha256"),
       phase: "pending",
       acknowledgedOffset: 0,
-      chunkHistory: new Map(),
+      lastChunk: null,
       expiresAtMs,
     };
     this.leases.set(transfer, lease);
+    await this.persistStageManifest();
 
     return {
       status: "ready",
@@ -264,7 +376,13 @@ export class TransferManager {
     }
     return this.mutex.run(`transfer:${transfer}`, async () => {
       const lease = this.requireUploadLease(transfer);
-      if (lease.phase === "committed" || lease.phase === "aborted" || lease.phase === "expired" || lease.phase === "failed") {
+      if (
+        lease.phase === "committed" ||
+        lease.phase === "aborted" ||
+        lease.phase === "expired" ||
+        lease.phase === "failed" ||
+        lease.phase === "conflict"
+      ) {
         throw new Error(`Upload transfer is already terminal (${lease.phase})`);
       }
       if (Date.now() > lease.expiresAtMs) {
@@ -272,11 +390,16 @@ export class TransferManager {
         throw new Error("Upload lease expired");
       }
 
+      const session = this.roots.requireSession(lease.sessionId);
+      if (!this.roots.hasWriteAccess(session, lease.parentDir)) {
+        await this.cleanupUploadLease(lease, "aborted", "Write permission revoked during upload");
+        throw new Error("Write permission revoked during upload");
+      }
+
       const chunkHash = sha256Hex(bytes);
-      // Idempotent retry check for previously acknowledged chunk at this exact offset.
-      const prev = lease.chunkHistory.get(offset);
-      if (prev) {
-        if (prev.length === bytes.byteLength && prev.sha256 === chunkHash) {
+      // Bounded idempotent retry check for the most recently acknowledged chunk.
+      if (lease.lastChunk && lease.lastChunk.offset === offset) {
+        if (lease.lastChunk.length === bytes.byteLength && lease.lastChunk.sha256 === chunkHash) {
           lease.expiresAtMs = Date.now() + this.getHostSettings().transferLeaseMs;
           return { nextOffset: lease.acknowledgedOffset };
         }
@@ -293,15 +416,22 @@ export class TransferManager {
         throw new Error("Upload staging handle is closed");
       }
 
-      if (bytes.byteLength > 0) {
-        const res = await lease.handle.write(bytes, 0, bytes.byteLength, offset);
-        if (res.bytesWritten !== bytes.byteLength) {
+      let written = 0;
+      while (written < bytes.byteLength) {
+        const res = await lease.handle.write(bytes, written, bytes.byteLength - written, offset + written);
+        if (res.bytesWritten <= 0) {
           throw new Error("Short write to upload staging file");
         }
+        written += res.bytesWritten;
+      }
+
+      // Hash incrementally as chunks arrive so `upload.finish` is O(1) and never times out!
+      if (bytes.byteLength > 0) {
+        lease.hasher.update(bytes);
       }
       lease.phase = "transferring";
       lease.acknowledgedOffset += bytes.byteLength;
-      lease.chunkHistory.set(offset, { offset, length: bytes.byteLength, sha256: chunkHash });
+      lease.lastChunk = { offset, length: bytes.byteLength, sha256: chunkHash };
       lease.expiresAtMs = Date.now() + this.getHostSettings().transferLeaseMs;
       return { nextOffset: lease.acknowledgedOffset };
     });
@@ -318,7 +448,10 @@ export class TransferManager {
       if (lease.finalReceipt) {
         return lease.finalReceipt;
       }
-      if (lease.phase === "aborted" || lease.phase === "expired") {
+      if (input.op !== lease.op) {
+        throw new Error("upload.finish operation ID must match upload.begin operation ID");
+      }
+      if (lease.phase === "aborted" || lease.phase === "expired" || lease.phase === "failed") {
         throw new Error(`Cannot finish upload in terminal state: ${lease.phase}`);
       }
       if (input.size !== lease.declaredSize || lease.acknowledgedOffset !== lease.declaredSize) {
@@ -331,155 +464,257 @@ export class TransferManager {
       }
 
       const session = this.roots.requireSession(lease.sessionId);
-      const root = this.roots.requireRoot(lease.rootId);
-      await lease.handle.sync();
-
-      // Verify SHA-256 over the staged file directly from the pinned descriptor.
-      const actualHash = await hashFileHandle(lease.handle, lease.declaredSize);
+      const actualHash = lease.hasher.digest("hex");
       if (actualHash !== input.sha256) {
         await this.cleanupUploadLease(lease, "failed", "SHA-256 verification failed");
         throw new Error("Uploaded file SHA-256 digest mismatch");
       }
-      await lease.handle.close();
-      lease.handle = null;
-      if (process.platform !== "win32") {
-        await chmod(lease.stagingPath, 0o644).catch(() => {});
+
+      // Sync while pinned handle is still open; verify staged size matches declared size.
+      await lease.handle.sync();
+      const stageFdStat = await lease.handle.stat({ bigint: true });
+      if (Number(stageFdStat.size) !== lease.declaredSize) {
+        await this.cleanupUploadLease(lease, "failed", "Staged file size mutated before publication");
+        throw new Error("Staged file size mismatch before publication");
       }
 
+      // Record durable intent BEFORE publishing!
+      await this.journal.recordIntent(input.op, "upload", lease.requestHash);
+
       const receipt = await this.fsService.targetMutex.run(`entry:${lease.parentDir}:${lease.targetName}`, async () => {
+        // Recheck write authorization and ancestor confinement IMMEDIATELY before publishing.
+        await this.roots.assertConfinedNoSymlinkAncestors(session, lease.parentDir);
+        const currentRoot = this.roots.findAuthorizingRoot(session, lease.parentDir);
+        if (!currentRoot || !this.roots.hasWriteAccess(session, lease.parentDir)) {
+          await this.cleanupUploadLease(lease, "failed", "Write authority revoked before publication");
+          const denied: OperationReceipt = {
+            op: input.op,
+            status: "conflict",
+            conflict: { code: "boundary_denied", message: "Write permission was revoked before upload commit" },
+            committedAt: new Date().toISOString(),
+          };
+          lease.finalReceipt = denied;
+          return denied;
+        }
+
         const desiredPath = join(lease.parentDir, lease.targetName);
         const existing = await statOptional(desiredPath);
-        let finalPath = desiredPath;
 
         if (existing) {
           if (lease.policy === "skip") {
-            await rm(lease.stagingPath, { force: true }).catch(() => {});
+            await this.cleanupUploadLease(lease, "skipped");
             const skipped: OperationReceipt = {
               op: input.op,
               status: "skipped",
               committedAt: new Date().toISOString(),
             };
-            lease.phase = "committed";
             lease.finalReceipt = skipped;
             return skipped;
           }
           if (lease.policy === "fail") {
-            await rm(lease.stagingPath, { force: true }).catch(() => {});
+            await this.cleanupUploadLease(lease, "conflict");
             const conflictReceipt: OperationReceipt = {
               op: input.op,
               status: "conflict",
               conflict: {
                 code: "exists",
                 message: `Destination already exists: ${lease.targetName}`,
-                existingEntry: await this.fsService.buildEntry(session, root.rootId, desiredPath, existing),
+                existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
               },
               committedAt: new Date().toISOString(),
             };
-            lease.phase = "conflict";
             lease.finalReceipt = conflictReceipt;
             return conflictReceipt;
           }
-          if (lease.policy === "keepBoth") {
-            let candidate: string | null = null;
-            for (let attempt = 1; attempt <= 500; attempt += 1) {
-              const p = join(lease.parentDir, buildKeepBothName(lease.targetName, attempt));
-              if (!(await statOptional(p))) {
-                candidate = p;
-                break;
-              }
-            }
-            if (!candidate) {
-              await rm(lease.stagingPath, { force: true }).catch(() => {});
-              throw new Error(`Unable to allocate unique filename for ${lease.targetName}`);
-            }
-            finalPath = candidate;
-          } else if (lease.policy === "replace") {
+          if (lease.policy === "replace") {
             if (!existing.isFile()) {
-              await rm(lease.stagingPath, { force: true }).catch(() => {});
+              await this.cleanupUploadLease(lease, "conflict");
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
                 conflict: {
                   code: "type_mismatch",
                   message: `Cannot replace non-file entry: ${lease.targetName}`,
-                  existingEntry: await this.fsService.buildEntry(session, root.rootId, desiredPath, existing),
+                  existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
                 },
                 committedAt: new Date().toISOString(),
               };
-              lease.phase = "conflict";
               lease.finalReceipt = conflictReceipt;
               return conflictReceipt;
             }
-            if (lease.expectedDestRev && formatRevision(existing) !== lease.expectedDestRev) {
-              await rm(lease.stagingPath, { force: true }).catch(() => {});
+            if (!lease.expectedDestRev || formatRevision(existing) !== lease.expectedDestRev) {
+              await this.cleanupUploadLease(lease, "conflict");
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
                 conflict: {
                   code: "revision_mismatch",
                   message: `Destination changed on disk before upload commit: ${lease.targetName}`,
-                  existingEntry: await this.fsService.buildEntry(session, root.rootId, desiredPath, existing),
+                  existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
                 },
                 committedAt: new Date().toISOString(),
               };
-              lease.phase = "conflict";
               lease.finalReceipt = conflictReceipt;
               return conflictReceipt;
             }
-            // Safe atomic replace preserving displaced version if publish fails.
-            await publishReplacingSafely(lease.stagingPath, desiredPath);
-            const entry = await this.fsService.buildEntry(session, root.rootId, desiredPath);
+            // Preserve original file mode/permissions (including restrictive 0600 or executable 0755 bits!).
+            const existingMode = Number(existing.mode) & 0o777;
+            if (process.platform !== "win32") {
+              await lease.handle!.chmod(existingMode).catch(() => {});
+            }
+            await lease.handle!.close();
+            lease.handle = null;
+            await publishReplacingSafely(lease.stagingPath, desiredPath, existingMode);
+            this.releaseLeaseReservation(lease);
+            lease.phase = "committed";
+            const entry = await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath);
             const committed: OperationReceipt = {
               op: input.op,
               status: "committed",
               entry,
               committedAt: new Date().toISOString(),
             };
-            lease.phase = "committed";
             lease.finalReceipt = committed;
             return committed;
           }
+        } else if (lease.policy === "replace" && lease.expectedDestRev) {
+          await this.cleanupUploadLease(lease, "conflict");
+          const conflictReceipt: OperationReceipt = {
+            op: input.op,
+            status: "conflict",
+            conflict: {
+              code: "not_found",
+              message: `Expected destination disappeared before replace commit: ${lease.targetName}`,
+            },
+            committedAt: new Date().toISOString(),
+          };
+          lease.finalReceipt = conflictReceipt;
+          return conflictReceipt;
         }
 
-        await publishFreshSafely(lease.stagingPath, finalPath);
-        const entry = await this.fsService.buildEntry(session, root.rootId, finalPath);
+        // Fresh publish or keepBoth publish using atomic no-replace publication!
+        if (process.platform !== "win32") {
+          await lease.handle!.chmod(0o644).catch(() => {});
+        }
+        await lease.handle!.close();
+        lease.handle = null;
+
+        let publishedPath: string;
+        if (lease.policy === "keepBoth" && existing) {
+          publishedPath = await publishKeepBothAtomic(lease.stagingPath, lease.parentDir, lease.targetName);
+        } else {
+          const ok = await publishNoReplaceAtomic(lease.stagingPath, desiredPath);
+          if (!ok) {
+            if (lease.policy === "keepBoth") {
+              publishedPath = await publishKeepBothAtomic(lease.stagingPath, lease.parentDir, lease.targetName);
+            } else {
+              await rm(lease.stagingPath, { force: true }).catch(() => {});
+              this.releaseLeaseReservation(lease);
+              lease.phase = "conflict";
+              const nowExisting = await statOptional(desiredPath);
+              const conflictReceipt: OperationReceipt = {
+                op: input.op,
+                status: "conflict",
+                conflict: {
+                  code: "exists",
+                  message: `Competing file appeared before publish: ${lease.targetName}`,
+                  existingEntry: nowExisting
+                    ? await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, nowExisting)
+                    : undefined,
+                },
+                committedAt: new Date().toISOString(),
+              };
+              lease.finalReceipt = conflictReceipt;
+              return conflictReceipt;
+            }
+          } else {
+            publishedPath = desiredPath;
+          }
+        }
+
+        this.releaseLeaseReservation(lease);
+        lease.phase = "committed";
+        const entry = await this.fsService.buildEntry(session, currentRoot.rootId, publishedPath);
         const committed: OperationReceipt = {
           op: input.op,
           status: "committed",
           entry,
           committedAt: new Date().toISOString(),
         };
-        lease.phase = "committed";
         lease.finalReceipt = committed;
         return committed;
       });
 
-      const reqHash = this.journal.hashRequest("upload.finish", {
-        parentDir: lease.parentDir,
-        name: lease.targetName,
-        size: lease.declaredSize,
-      });
-      await this.journal.record(input.op, reqHash, receipt);
+      await this.journal.recordSettled(input.op, "upload", lease.requestHash, receipt);
+      await this.persistStageManifest();
       return receipt;
     });
   }
 
-  async beginDownload(input: {
-    session: string;
-    entry: string;
-    expectedRev: string;
-    format: "file" | "tar";
-    op: string;
-  }): Promise<{
-    transfer: string;
+  /** Registers an already-prepared tar archive (created asynchronously by JobManager) as a ready download lease. */
+  async registerPreparedTarDownload(input: {
+    sessionId: string;
+    rootId: string;
+    sourceCanonicalPath: string;
+    grantGeneration: number;
+    archivePath: string;
     fileName: string;
-    mimeType: string;
     totalSize: number;
     sha256: string;
-    expiresAt: string;
-  }> {
-    const { handle } = this.roots.requireHandle(input.session, input.entry);
-    const settings = this.getHostSettings();
+  }): Promise<PreparedDownload> {
+    const reservation = this.reserveCapacity(input.totalSize);
+    let fd: FileHandle;
+    try {
+      fd = await open(input.archivePath, "r");
+    } catch (error) {
+      reservation.release();
+      throw error;
+    }
+    const transfer = randomCap();
+    // Lease clock starts NOW, when the prepared archive is actually ready for download!
+    const expiresAtMs = Date.now() + this.getHostSettings().transferLeaseMs;
+    const lease: DownloadLease = {
+      transfer,
+      direction: "download",
+      sessionId: input.sessionId,
+      rootId: input.rootId,
+      sourceCanonicalPath: input.sourceCanonicalPath,
+      grantGeneration: input.grantGeneration,
+      fileName: input.fileName,
+      mimeType: "application/x-tar",
+      totalSize: input.totalSize,
+      reservedBytes: input.totalSize,
+      sha256: input.sha256,
+      handle: fd,
+      tempArchivePath: input.archivePath,
+      phase: "pending",
+      acknowledgedOffset: 0,
+      expiresAtMs,
+    };
+    this.leases.set(transfer, lease);
+    await this.persistStageManifest();
+    return {
+      transfer,
+      fileName: lease.fileName,
+      mimeType: lease.mimeType,
+      totalSize: lease.totalSize,
+      sha256: lease.sha256,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  async beginDownload(
+    input: {
+      session: string;
+      entry: string;
+      expectedRev: string;
+      format: "file" | "tar";
+      op: string;
+    },
+    options: { allowLargeInlineHash?: boolean; signal?: AbortSignal } = {},
+  ): Promise<PreparedDownload> {
+    const { session, handle, root } = this.roots.requireHandle(input.session, input.entry);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
     const st = await statOptional(handle.lexicalPath);
     if (!st) throw new Error("Download entry no longer exists");
     if (st.isSymbolicLink()) {
@@ -488,74 +723,47 @@ export class TransferManager {
     if (formatRevision(st) !== input.expectedRev) {
       throw new Error("Entry changed on disk since it was listed; refresh and retry download");
     }
-
-    const transfer = randomCap();
-    const expiresAtMs = Date.now() + settings.transferLeaseMs;
-
     if (st.isDirectory() || input.format === "tar") {
-      if (!st.isDirectory()) {
-        throw new Error("Tar format download requires a directory entry");
-      }
-      await ensurePrivateDir(this.stagingFallbackDir);
-      const archivePath = join(this.stagingFallbackDir, `${STAGING_PREFIX}dl-${transfer.slice(0, 16)}.tar`);
-      const folderName = basename(handle.canonicalPath) || "archive";
-      try {
-        const tarRes = await createDirectoryTarArchive({
-          sourceDir: handle.canonicalPath,
-          rootFolderName: folderName,
-          outputPath: archivePath,
-          maxEntries: settings.maxRecursiveEntries,
-          maxBytes: settings.maxStagedBytes,
-          maxDepth: settings.maxPathSegments,
-        });
-        const fd = await open(archivePath, "r");
-        const lease: DownloadLease = {
-          transfer,
-          direction: "download",
-          sessionId: input.session,
-          fileName: `${folderName}.tar`,
-          mimeType: "application/x-tar",
-          totalSize: tarRes.totalSize,
-          sha256: tarRes.sha256,
-          handle: fd,
-          tempArchivePath: archivePath,
-          phase: "pending",
-          acknowledgedOffset: 0,
-          expiresAtMs,
-        };
-        this.leases.set(transfer, lease);
-        return {
-          transfer,
-          fileName: lease.fileName,
-          mimeType: lease.mimeType,
-          totalSize: lease.totalSize,
-          sha256: lease.sha256,
-          expiresAt: new Date(expiresAtMs).toISOString(),
-        };
-      } catch (error) {
-        await rm(archivePath, { force: true }).catch(() => {});
-        throw error;
-      }
+      throw new Error("Use download.prepare for directory archive downloads so preparation stays cancellable");
     }
-
     if (!st.isFile()) {
       throw new Error("Only regular files and directories can be downloaded");
     }
-    const fd = await open(handle.lexicalPath, "r");
+    if (!options.allowLargeInlineHash && Number(st.size) > INLINE_HASH_THRESHOLD_BYTES) {
+      throw new Error("File exceeds inline download preparation threshold; use download.prepare job instead");
+    }
+
+    const reservation = this.reserveCapacity(0);
+    let fd: FileHandle;
     try {
-      const fdStat = await fd.stat();
+      fd = await open(handle.lexicalPath, "r");
+    } catch (error) {
+      reservation.release();
+      throw error;
+    }
+
+    try {
+      const fdStat = await fd.stat({ bigint: true });
       if (!fdStat.isFile() || formatRevision(fdStat) !== input.expectedRev) {
         throw new Error("File changed while opening for download");
       }
-      const digest = await hashFileHandle(fd, fdStat.size);
+      const totalSize = Number(fdStat.size);
+      const digest =
+        totalSize === 0 ? ZERO_SHA256 : await hashFileHandle(fd, totalSize, options.signal);
       const fileName = basename(handle.lexicalPath);
+      const transfer = randomCap();
+      const expiresAtMs = Date.now() + this.getHostSettings().transferLeaseMs;
       const lease: DownloadLease = {
         transfer,
         direction: "download",
         sessionId: input.session,
+        rootId: root.rootId,
+        sourceCanonicalPath: handle.canonicalPath,
+        grantGeneration: this.roots.getGrantGeneration(),
         fileName,
         mimeType: guessMimeType(fileName),
-        totalSize: fdStat.size,
+        totalSize,
+        reservedBytes: 0,
         sha256: digest,
         handle: fd,
         tempArchivePath: null,
@@ -568,19 +776,19 @@ export class TransferManager {
         transfer,
         fileName,
         mimeType: lease.mimeType,
-        totalSize: fdStat.size,
+        totalSize,
         sha256: digest,
         expiresAt: new Date(expiresAtMs).toISOString(),
       };
     } catch (error) {
       await fd.close().catch(() => {});
+      reservation.release();
       throw error;
     }
   }
 
   async readDownloadBinary(input: { transfer: string; offset: number; length: number }): Promise<Uint8Array> {
-    const chunk = await this.readDownloadBytes(input.transfer, input.offset, Math.min(input.length, BINARY_CHUNK_BYTES));
-    return chunk;
+    return this.readDownloadBytes(input.transfer, input.offset, Math.min(input.length, BINARY_CHUNK_BYTES));
   }
 
   async readDownloadBase64(input: {
@@ -604,12 +812,18 @@ export class TransferManager {
   private async readDownloadBytes(transfer: string, offset: number, length: number): Promise<Uint8Array> {
     return this.mutex.run(`transfer:${transfer}`, async () => {
       const lease = this.requireDownloadLease(transfer);
-      if (lease.phase === "aborted" || lease.phase === "expired") {
+      if (lease.phase === "aborted" || lease.phase === "expired" || lease.phase === "failed") {
         throw new Error(`Download transfer is closed (${lease.phase})`);
       }
       if (Date.now() > lease.expiresAtMs) {
         await this.expireLease(lease);
         throw new Error("Download lease expired");
+      }
+      // Recheck read authorization on every read in case root grant was revoked mid-download!
+      const session = this.roots.requireSession(lease.sessionId);
+      if (!this.roots.findAuthorizingRoot(session, lease.sourceCanonicalPath)) {
+        await this.cleanupDownloadLease(lease, "aborted");
+        throw new Error("Root authorization revoked during download");
       }
       if (!lease.handle) throw new Error("Download file handle is closed");
       if (offset >= lease.totalSize) {
@@ -635,26 +849,25 @@ export class TransferManager {
       const lease = this.leases.get(transfer);
       if (!lease || lease.direction !== "download") return { closed: false };
       await this.cleanupDownloadLease(lease, lease.phase === "committed" ? "committed" : "aborted");
+      await this.persistStageManifest();
       return { closed: true };
     });
   }
 
   async getStatus(transfer: string): Promise<TransferStatus> {
     const lease = this.leases.get(transfer);
-    if (!lease) {
-      throw new Error("Transfer not found or already cleaned up");
-    }
+    if (!lease) throw new Error("Transfer not found or already cleaned up");
     return this.formatStatus(lease);
   }
 
   async abortTransfer(transfer: string): Promise<TransferStatus> {
     return this.mutex.run(`transfer:${transfer}`, async () => {
       const lease = this.leases.get(transfer);
-      if (!lease) {
-        throw new Error("Transfer not found");
-      }
-      // If commit already won the race, return the committed state and final receipt accurately.
+      if (!lease) throw new Error("Transfer not found");
       if (lease.phase === "committed") {
+        if (lease.direction === "download") {
+          await this.cleanupDownloadLease(lease, "committed");
+        }
         return this.formatStatus(lease);
       }
       if (lease.direction === "upload") {
@@ -662,8 +875,27 @@ export class TransferManager {
       } else {
         await this.cleanupDownloadLease(lease, "aborted");
       }
+      await this.persistStageManifest();
       return this.formatStatus(lease);
     });
+  }
+
+  private async abortLeasesUnderPath(revokedCanonicalPath: string): Promise<void> {
+    for (const lease of this.leases.values()) {
+      const targetPath = lease.direction === "upload" ? lease.parentDir : lease.sourceCanonicalPath;
+      if (isPathWithin(revokedCanonicalPath, targetPath)) {
+        await this.mutex.run(`transfer:${lease.transfer}`, async () => {
+          if (lease.phase === "pending" || lease.phase === "transferring") {
+            if (lease.direction === "upload") {
+              await this.cleanupUploadLease(lease, "aborted", "Root authorization revoked");
+            } else {
+              await this.cleanupDownloadLease(lease, "aborted");
+            }
+          }
+        });
+      }
+    }
+    await this.persistStageManifest();
   }
 
   private formatStatus(lease: AnyLease): TransferStatus {
@@ -707,6 +939,7 @@ export class TransferManager {
       lease.handle = null;
     }
     await rm(lease.stagingPath, { force: true }).catch(() => {});
+    this.releaseLeaseReservation(lease);
   }
 
   private async cleanupDownloadLease(lease: DownloadLease, phase: TransferPhase): Promise<void> {
@@ -719,29 +952,48 @@ export class TransferManager {
       await rm(lease.tempArchivePath, { force: true }).catch(() => {});
       lease.tempArchivePath = null;
     }
+    this.releaseLeaseReservation(lease);
   }
 
   private async reapExpiredLeases(): Promise<void> {
     const now = Date.now();
-    for (const lease of this.leases.values()) {
-      if ((lease.phase === "pending" || lease.phase === "transferring") && now > lease.expiresAtMs) {
-        await this.mutex.run(`transfer:${lease.transfer}`, async () => {
-          if ((lease.phase === "pending" || lease.phase === "transferring") && Date.now() > lease.expiresAtMs) {
-            await this.expireLease(lease);
-          }
-        });
-      }
-      // Evict old terminal leases after 30 minutes.
-      if (
-        (lease.phase === "committed" || lease.phase === "aborted" || lease.phase === "expired" || lease.phase === "failed") &&
-        now > lease.expiresAtMs + 30 * 60 * 1000
-      ) {
-        this.leases.delete(lease.transfer);
-      }
+    let changed = false;
+    for (const lease of [...this.leases.values()]) {
+      await this.mutex.run(`transfer:${lease.transfer}`, async () => {
+        if ((lease.phase === "pending" || lease.phase === "transferring") && now > lease.expiresAtMs) {
+          await this.expireLease(lease);
+          changed = true;
+        }
+        // Close unclosed committed downloads after their lease expires so descriptors and temp tars never leak!
+        if (lease.direction === "download" && lease.phase === "committed" && now > lease.expiresAtMs) {
+          await this.cleanupDownloadLease(lease, "committed");
+          changed = true;
+        }
+        const isTerminal =
+          lease.phase === "committed" ||
+          lease.phase === "skipped" ||
+          lease.phase === "conflict" ||
+          lease.phase === "aborted" ||
+          lease.phase === "expired" ||
+          lease.phase === "failed";
+        if (isTerminal && now > lease.expiresAtMs + 30 * 60 * 1000) {
+          if (lease.direction === "upload") await this.cleanupUploadLease(lease, lease.phase);
+          else await this.cleanupDownloadLease(lease, lease.phase);
+          this.leases.delete(lease.transfer);
+          changed = true;
+        }
+      });
     }
+    if (changed) await this.persistStageManifest();
+  }
+
+  getStagingFallbackDir(): string {
+    return this.stagingFallbackDir;
   }
 
   async dispose(): Promise<void> {
+    this.unsubscribeRevoke?.();
+    this.unsubscribeRevoke = null;
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = null;
@@ -754,14 +1006,22 @@ export class TransferManager {
       }
     }
     this.leases.clear();
+    await this.persistStageManifest();
   }
 }
 
-async function hashFileHandle(fd: FileHandle, expectedSize: number): Promise<string> {
+export async function hashFileHandle(
+  fd: FileHandle,
+  expectedSize: number,
+  signal?: AbortSignal,
+): Promise<string> {
   const hash = createHash("sha256");
   const buf = Buffer.allocUnsafe(64 * 1024);
   let offset = 0;
   while (offset < expectedSize) {
+    if (signal?.aborted) {
+      throw new Error("Download preparation cancelled");
+    }
     const toRead = Math.min(buf.byteLength, expectedSize - offset);
     const { bytesRead } = await fd.read(buf, 0, toRead, offset);
     if (bytesRead === 0) break;
@@ -774,49 +1034,122 @@ async function hashFileHandle(fd: FileHandle, expectedSize: number): Promise<str
   return hash.digest("hex");
 }
 
-async function publishFreshSafely(stagingPath: string, destPath: string): Promise<void> {
+/**
+ * Atomic no-replace publication: uses hardlink + unlink on POSIX (atomically failing with EEXIST
+ * if a competing file appeared!), with cross-volume `wx` creation fallback that NEVER deletes a competing file.
+ */
+async function publishNoReplaceAtomic(stagingPath: string, destPath: string): Promise<boolean> {
   try {
-    await rename(stagingPath, destPath);
+    await link(stagingPath, destPath);
+    await rm(stagingPath, { force: true }).catch(() => {});
+    return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") throw error;
-    const st = await stat(stagingPath);
-    const reader = await open(stagingPath, "r");
-    let writer: FileHandle | null = null;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") return false;
+    if (code !== "EXDEV" && code !== "EPERM" && code !== "ENOTSUP") throw error;
+  }
+
+  // Fallback for EXDEV / filesystems without hardlinks: exclusive open `wx` creates dest ONLY if absent!
+  const st = await stat(stagingPath);
+  const reader = await open(stagingPath, "r");
+  let writer: FileHandle | null = null;
+  let createdDest = false;
+  try {
     try {
       writer = await open(destPath, "wx", st.mode & 0o777);
-      const buf = Buffer.allocUnsafe(64 * 1024);
-      let offset = 0;
-      while (true) {
-        const { bytesRead } = await reader.read(buf, 0, buf.byteLength, offset);
-        if (bytesRead === 0) break;
-        await writer.write(buf, 0, bytesRead, offset);
-        offset += bytesRead;
+      createdDest = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+        return false;
       }
-      await writer.sync();
-      await writer.close();
-      writer = null;
-    } catch (inner) {
-      if (writer) await writer.close().catch(() => {});
-      await rm(destPath, { force: true }).catch(() => {});
-      throw inner;
-    } finally {
-      await reader.close().catch(() => {});
+      throw error;
     }
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await reader.read(buf, 0, buf.byteLength, offset);
+      if (bytesRead === 0) break;
+      let writtenTotal = 0;
+      while (writtenTotal < bytesRead) {
+        const res = await writer.write(buf, writtenTotal, bytesRead - writtenTotal, offset + writtenTotal);
+        if (res.bytesWritten <= 0) throw new Error("Short write during cross-volume publish");
+        writtenTotal += res.bytesWritten;
+      }
+      offset += bytesRead;
+    }
+    await writer.sync();
+    await writer.close();
+    writer = null;
     await rm(stagingPath, { force: true }).catch(() => {});
+    return true;
+  } catch (error) {
+    if (writer) await writer.close().catch(() => {});
+    // ONLY remove destPath if THIS call actually created it!
+    if (createdDest) await rm(destPath, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    await reader.close().catch(() => {});
   }
 }
 
-async function publishReplacingSafely(stagingPath: string, destPath: string): Promise<void> {
-  const backupPath = `${destPath}.fileport-bak-${randomCap().slice(0, 10)}`;
-  await rename(destPath, backupPath);
+async function publishKeepBothAtomic(stagingPath: string, parentDir: string, targetName: string): Promise<string> {
+  for (let attempt = 1; attempt <= 500; attempt += 1) {
+    const candidatePath = join(parentDir, buildKeepBothName(targetName, attempt));
+    const published = await publishNoReplaceAtomic(stagingPath, candidatePath);
+    if (published) return candidatePath;
+  }
+  await rm(stagingPath, { force: true }).catch(() => {});
+  throw new Error(`Unable to allocate unique filename for ${targetName}`);
+}
+
+/**
+ * Atomic replacement preserving displaced file on error and preserving file mode.
+ */
+async function publishReplacingSafely(stagingPath: string, destPath: string, mode: number): Promise<void> {
+  // Fast POSIX same-filesystem atomic rename replaces dest without leaving an absent window!
   try {
-    await publishFreshSafely(stagingPath, destPath);
-    await rm(backupPath, { force: true }).catch(() => {});
+    if (process.platform !== "win32") {
+      await chmod(stagingPath, mode).catch(() => {});
+    }
+    await rename(stagingPath, destPath);
+    return;
   } catch (error) {
-    // Restore displaced original file so failed replace never destroys user data.
-    await rename(backupPath, destPath).catch(() => {});
+    if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") throw error;
+  }
+
+  // Cross-volume replace: copy into a destination-local temp file first, then atomically rename over dest!
+  const localTmp = `${destPath}${BACKUP_MARKER}stage-${randomCap().slice(0, 10)}`;
+  const reader = await open(stagingPath, "r");
+  let writer: FileHandle | null = null;
+  let createdTmp = false;
+  try {
+    writer = await open(localTmp, "wx", mode || 0o600);
+    createdTmp = true;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await reader.read(buf, 0, buf.byteLength, offset);
+      if (bytesRead === 0) break;
+      let writtenTotal = 0;
+      while (writtenTotal < bytesRead) {
+        const res = await writer.write(buf, writtenTotal, bytesRead - writtenTotal, offset + writtenTotal);
+        if (res.bytesWritten <= 0) throw new Error("Short write during cross-volume replace");
+        writtenTotal += res.bytesWritten;
+      }
+      offset += bytesRead;
+    }
+    await writer.sync();
+    await writer.close();
+    writer = null;
+    await rename(localTmp, destPath);
+    await rm(stagingPath, { force: true }).catch(() => {});
+  } catch (error) {
+    if (writer) await writer.close().catch(() => {});
+    if (createdTmp) await rm(localTmp, { force: true }).catch(() => {});
     await rm(stagingPath, { force: true }).catch(() => {});
     throw error;
+  } finally {
+    await reader.close().catch(() => {});
   }
 }
 

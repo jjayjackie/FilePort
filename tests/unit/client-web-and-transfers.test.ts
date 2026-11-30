@@ -1,0 +1,448 @@
+import { build } from "esbuild";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import vm from "node:vm";
+import type { TransferRpcBindings } from "../../client/transfers";
+import type { FileEntry } from "../../shared/schemas";
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+/**
+ * Compiles and evaluates client modules in Node using esbuild CJS output (matching Paseo's compiler)
+ * with a lightweight `react-native` (`Platform.OS = "web"`) shim so we test the EXACT client code
+ * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
+ */
+async function loadClientModules() {
+  const [webBuild, transfersBuild] = await Promise.all([
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["client/web.ts"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      mainFields: ["module", "main"],
+      external: ["react-native"],
+    }),
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["client/transfers.ts"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      mainFields: ["module", "main"],
+      external: ["react", "react-native", "@getpaseo/plugin", "zod"],
+    }),
+  ]);
+
+  const sharedGlobal: Record<string, unknown> = {
+    Uint8Array,
+    DataView,
+    ArrayBuffer,
+    Map,
+    Set,
+    Date,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    crypto: globalThis.crypto,
+  };
+  sharedGlobal.globalThis = sharedGlobal;
+
+  const evalMod = (code: string, filename: string) => {
+    const mod = { exports: {} as Record<string, unknown> };
+    const req = (spec: string) => {
+      if (spec === "react-native") return { Platform: { OS: "web" } };
+      if (spec === "react") return { useSyncExternalStore: () => [] };
+      throw new Error(`Unexpected require in client test: ${spec}`);
+    };
+    vm.runInNewContext(
+      code,
+      { ...sharedGlobal, module: mod, exports: mod.exports, require: req },
+      { filename },
+    );
+    return mod.exports;
+  };
+
+  const web = evalMod(webBuild.outputFiles[0].text, "web.cjs") as typeof import("../../client/web");
+  const transfers = evalMod(
+    transfersBuild.outputFiles[0].text,
+    "transfers.cjs",
+  ) as typeof import("../../client/transfers");
+  return { web, transfers };
+}
+
+function makeFakeFile(name: string, content: string) {
+  const bytes = new TextEncoder().encode(content);
+  return {
+    name,
+    size: bytes.byteLength,
+    slice(start = 0, end = bytes.byteLength) {
+      const sub = bytes.slice(start, end);
+      return {
+        async arrayBuffer() {
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        },
+      };
+    },
+  };
+}
+
+test("resolveCapturedDropItems drains >100 webkit entries and preserves sibling items on per-item handle errors", async () => {
+  const { web } = await loadClientModules();
+
+  // Simulate a directory containing 105 files delivered in batches of 50, 50, 5 (Chromium >100 edge case)
+  const dirChildren = Array.from({ length: 105 }, (_, i) => {
+    const file = makeFakeFile(`f-${String(i + 1).padStart(3, "0")}.txt`, `body-${i + 1}`);
+    return {
+      isFile: true,
+      isDirectory: false,
+      name: file.name,
+      file: (ok: (f: unknown) => void) => ok(file),
+    };
+  });
+  let cursor = 0;
+  const bigDirEntry = {
+    isFile: false,
+    isDirectory: true,
+    name: "big-folder",
+    createReader: () => ({
+      readEntries: (ok: (batch: unknown[]) => void) => {
+        if (cursor >= dirChildren.length) return ok([]);
+        const slice = dirChildren.slice(cursor, cursor + 50);
+        cursor += 50;
+        ok(slice);
+      },
+    }),
+  };
+
+  const siblingFlat = makeFakeFile("sibling.txt", "keep-me");
+  const result = await web.resolveCapturedDropItems([
+    // Item 1: modern handle rejects -> MUST fall back per-item to webkitEntry (all 105 files + dir)
+    {
+      handlePromise: Promise.reject(new Error("Handle denied")),
+      webkitEntry: bigDirEntry as never,
+      flatFile: null,
+    },
+    // Item 2: modern handle resolves null, no webkitEntry -> MUST fall back per-item to flatFile
+    {
+      handlePromise: Promise.resolve(null),
+      webkitEntry: null,
+      flatFile: siblingFlat,
+    },
+    // Item 3: completely unreadable -> MUST increment skippedCount without failing siblings
+    {
+      handlePromise: Promise.resolve(null),
+      webkitEntry: null,
+      flatFile: null,
+    },
+  ]);
+
+  assert.equal(result.skippedCount, 1);
+  // 1 directory + 105 nested files + 1 sibling file = 107 items
+  assert.equal(result.items.length, 107);
+  assert.ok(result.items.some((i) => i.kind === "directory" && i.relativeSegments.join("/") === "big-folder"));
+  assert.ok(result.items.some((i) => i.kind === "file" && i.relativeSegments.join("/") === "big-folder/f-105.txt"));
+  assert.ok(result.items.some((i) => i.kind === "file" && i.relativeSegments.join("/") === "sibling.txt"));
+});
+
+test("same-window handoff bus validates destination host before consumption and never auto-launches", async () => {
+  const { web } = await loadClientModules();
+
+  let promptedReqId: string | null = null;
+  const unregister = web.registerLocalDesktopReceiver("srv_desktop_L", async (req) => {
+    promptedReqId = req.requestId;
+    return { accepted: true, status: "prompted" };
+  });
+
+  try {
+    const req = web.storePendingHandoffRequest({
+      desktopHostId: "srv_desktop_L",
+      remoteHostId: "srv_remote_R",
+      remoteHostName: "build.example.com",
+      remotePath: "/srv/projects/app.ts",
+      remoteFlavor: "posix",
+      entryKind: "file",
+      action: "reveal",
+    });
+
+    const outcome = await web.dispatchDesktopHandoff(req);
+    assert.equal(outcome.accepted, true);
+    assert.equal(outcome.status, "prompted");
+    assert.equal(promptedReqId, req.requestId);
+
+    // Wrong host peeking / attempting consumption MUST NOT delete the pending request!
+    const wrongConsume = web.consumePendingHandoffRequest(req.requestId, "srv_remote_R");
+    assert.equal(wrongConsume.status, "wrong_host");
+    assert.ok(web.peekPendingHandoffRequest(req.requestId));
+
+    // Matching host L consumes it ONCE
+    const rightConsume = web.consumePendingHandoffRequest(req.requestId, "srv_desktop_L");
+    assert.equal(rightConsume.status, "consumed");
+    if (rightConsume.status === "consumed") {
+      assert.equal(rightConsume.request.remotePath, "/srv/projects/app.ts");
+    }
+
+    // Second consume fails (single-use)
+    assert.equal(web.consumePendingHandoffRequest(req.requestId, "srv_desktop_L").status, "missing");
+  } finally {
+    unregister();
+  }
+});
+
+test("TransferQueue blocks colliding subtrees without flattening, unblocks unrelated files on conflict, and reconciles ambiguous commits", async () => {
+  const { transfers } = await loadClientModules();
+  const queue = new transfers.TransferQueue();
+  queue.setMaxConcurrent(1);
+
+  const capA = "a".repeat(64);
+  const capRoot = "0".repeat(64);
+  const uploadedParents: Array<{ parent: string; name: string }> = [];
+  const committedOps = new Map<string, { op: string; status: "committed"; committedAt: string }>();
+
+  const mockRpc: TransferRpcBindings = {
+    wireEcho: async (b) => b,
+    entryCreate: async ({ name }) => {
+      if (name === "blocked-dir") {
+        // Collides with an existing regular file!
+        return {
+          op: randomUUID(),
+          status: "conflict",
+          conflict: {
+            code: "exists",
+            message: "File blocked-dir already exists",
+            existingEntry: {
+              id: "1".repeat(64),
+              name: "blocked-dir",
+              kind: "file",
+              revision: "1:1:1",
+              size: 10,
+              modifiedAt: new Date().toISOString(),
+              permissions: "0644",
+              hidden: false,
+              readable: true,
+              writable: true,
+              displayPath: "/ws/blocked-dir",
+            },
+          },
+          committedAt: new Date().toISOString(),
+        };
+      }
+      return {
+        op: randomUUID(),
+        status: "committed",
+        entry: {
+          id: capA,
+          name,
+          kind: "directory",
+          revision: "1:1:1",
+          size: 0,
+          modifiedAt: new Date().toISOString(),
+          permissions: "0755",
+          hidden: false,
+          readable: true,
+          writable: true,
+          displayPath: `/ws/${name}`,
+        },
+        committedAt: new Date().toISOString(),
+      };
+    },
+    uploadBegin: async ({ parent, name, policy, op }) => {
+      uploadedParents.push({ parent, name });
+      if (name === "collide-ro.txt" && policy === "fail") {
+        return {
+          status: "conflict",
+          conflict: {
+            code: "exists",
+            message: "Read-only file exists",
+            existingEntry: {
+              id: "2".repeat(64),
+              name: "collide-ro.txt",
+              kind: "file",
+              revision: "2:2:2",
+              size: 4,
+              modifiedAt: new Date().toISOString(),
+              permissions: "0444",
+              hidden: false,
+              readable: true,
+              writable: false,
+              displayPath: "/ws/collide-ro.txt",
+            },
+          },
+        };
+      }
+      const transfer = createHash("sha256").update(op).digest("hex");
+      return { status: "ready", transfer, nextOffset: 0 };
+    },
+    uploadPut: async (frame) => {
+      const dataLen = frame.byteLength - 41;
+      return { nextOffset: dataLen };
+    },
+    uploadPut64: async () => ({ nextOffset: 0 }),
+    uploadFinish: async ({ op }) => {
+      // Simulate server committing BEFORE transport drops!
+      committedOps.set(op, { op, status: "committed", committedAt: new Date().toISOString() });
+      throw new Error("Simulated transport disconnect after server commit");
+    },
+    transferStatus: async ({ transfer }) => ({
+      transfer,
+      direction: "upload",
+      phase: "committed",
+      acknowledgedOffset: 5,
+      totalSize: 5,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+    transferAbort: async () => {
+      throw new Error("transferAbort MUST NOT be called after op.status reconciliation confirms commit");
+    },
+    downloadPrepare: async () => ({ jobId: "9".repeat(64) }),
+    downloadRead: async () => new Uint8Array(0),
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+    downloadClose: async () => ({ closed: true }),
+    jobStatus: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "running",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    jobCancel: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "cancelled",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    opStatus: async ({ op }) => {
+      const rec = committedOps.get(op);
+      return rec ? { found: true, receipt: rec } : { found: false };
+    },
+  };
+
+  await queue.enqueueDroppedItems({
+    rpc: mockRpc,
+    session: "3".repeat(64),
+    targetDirCap: capRoot,
+    targetDisplayPath: "/ws",
+    dropped: [
+      { kind: "directory", relativeSegments: ["empty-dir"] },
+      { kind: "directory", relativeSegments: ["blocked-dir"] },
+      { kind: "file", relativeSegments: ["blocked-dir", "never-flatten.txt"], file: makeFakeFile("never-flatten.txt", "no") },
+      { kind: "file", relativeSegments: ["collide-ro.txt"], file: makeFakeFile("collide-ro.txt", "hello") },
+      { kind: "file", relativeSegments: ["reconciled.txt"], file: makeFakeFile("reconciled.txt", "hello") },
+    ],
+  });
+
+  // Wait for async queue pump to settle
+  for (let i = 0; i < 40; i += 1) {
+    const snap = queue.getSnapshot();
+    const rec = snap.find((it) => it.name === "reconciled.txt");
+    const col = snap.find((it) => it.name === "collide-ro.txt");
+    if (rec?.phase === "committed" && col?.phase === "conflict") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  const snap = queue.getSnapshot();
+  // 1. Blocked subtree child MUST fail and NEVER upload into capRoot!
+  assert.equal(uploadedParents.some((u) => u.name === "never-flatten.txt"), false);
+  assert.equal(snap.find((it) => it.name === "never-flatten.txt")?.phase, "failed");
+  assert.equal(snap.find((it) => it.name === "empty-dir")?.phase, "committed");
+
+  // 2. Even with maxConcurrent=1, conflicted file released its worker slot so `reconciled.txt` ran & reconciled!
+  const reconciled = snap.find((it) => it.name === "reconciled.txt");
+  assert.equal(reconciled?.phase, "committed");
+
+  // 3. Read-only conflict MUST set canReplace: false, and skipping marks phase "skipped" (not "committed")!
+  const conflicted = snap.find((it) => it.name === "collide-ro.txt");
+  assert.equal(conflicted?.phase, "conflict");
+  assert.equal(conflicted?.conflict?.canReplace, false);
+  conflicted?.conflict?.resolve("skip");
+  assert.equal(queue.getSnapshot().find((it) => it.name === "collide-ro.txt")?.phase, "skipped");
+
+  // 4. Download with cancelled or unsupported pre-acquired saveTarget makes ZERO RPCs!
+  let prepareCalled = false;
+  const dlRpc: TransferRpcBindings = {
+    ...mockRpc,
+    downloadPrepare: async () => {
+      prepareCalled = true;
+      return { jobId: "9".repeat(64) };
+    },
+  };
+  const fakeEntry: FileEntry = {
+    id: "5".repeat(64),
+    name: "big.bin",
+    kind: "file",
+    revision: "1:1:1",
+    size: 100,
+    modifiedAt: new Date().toISOString(),
+    permissions: "0644",
+    hidden: false,
+    readable: true,
+    writable: true,
+    displayPath: "/ws/big.bin",
+  };
+  const cancelRes = await queue.downloadEntry({
+    rpc: dlRpc,
+    session: "3".repeat(64),
+    entry: fakeEntry,
+    format: "file",
+    saveTarget: { status: "cancelled" },
+  });
+  assert.equal(cancelRes.ok, false);
+  assert.equal(prepareCalled, false);
+
+  // 5. Active download can be cancelled during preparation and triggers jobCancel cleanly!
+  let jobCancelCalled = false;
+  const cancellableDlRpc: TransferRpcBindings = {
+    ...mockRpc,
+    jobCancel: async () => {
+      jobCancelCalled = true;
+      return {
+        jobId: "9".repeat(64),
+        kind: "tar",
+        status: "cancelled",
+        scannedCount: 0,
+        processedCount: 0,
+        totalCount: null,
+        truncated: false,
+      };
+    },
+  };
+  const dlPromise = queue.downloadEntry({
+    rpc: cancellableDlRpc,
+    session: "3".repeat(64),
+    entry: fakeEntry,
+    format: "tar",
+    saveTarget: { status: "blob_fallback" },
+  });
+  for (let i = 0; i < 20; i += 1) {
+    const dlItem = queue.getSnapshot().find((it) => it.direction === "download");
+    if (dlItem) {
+      queue.cancel(dlItem.id);
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const cancelledDl = await dlPromise;
+  assert.equal(cancelledDl.ok, false);
+  assert.equal(cancelledDl.reason, "cancelled");
+  assert.equal(jobCancelCalled, true);
+
+  let notifiedAfterDispose = false;
+  queue.subscribe(() => {
+    notifiedAfterDispose = true;
+  });
+  queue.dispose();
+  queue.clearCompleted();
+  assert.equal(notifiedAfterDispose, false);
+});

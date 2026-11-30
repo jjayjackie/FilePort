@@ -46,8 +46,9 @@ export class MountDiscoveryService {
   }
 
   /**
-   * Revalidates that `localPrefix` currently resides under a live discovered network mount
-   * (or is itself a live mountpoint) so an unmounted empty directory underneath is NEVER opened.
+   * Revalidates live mount status directly from the OS mount table (never cached),
+   * verifying exact `expectedMountId` when bound so replacing a mount at the same path
+   * is detected and rejected immediately.
    */
   async verifyLiveMount(localPrefix: string, expectedMountIdentity?: string | null): Promise<{
     live: boolean;
@@ -58,7 +59,8 @@ export class MountDiscoveryService {
     const normalizedLocal = resolve(localPrefix);
 
     for (const mount of mounts) {
-      if (expectedMountIdentity && mount.mountId !== expectedMountIdentity && mount.localMountpoint !== expectedMountIdentity) {
+      if (!mount.localMountpoint) continue;
+      if (expectedMountIdentity && mount.mountId !== expectedMountIdentity) {
         continue;
       }
       if (!mount.localMountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mount.localMountpoint)) {
@@ -78,7 +80,9 @@ export class MountDiscoveryService {
     return {
       live: false,
       mount: null,
-      reason: "Mapped filesystem mount is not currently mounted on this desktop host",
+      reason: expectedMountIdentity
+        ? "Expected mount instance is offline or was replaced by a different mount"
+        : "Mapped filesystem mount is not currently mounted on this desktop host",
     };
   }
 }

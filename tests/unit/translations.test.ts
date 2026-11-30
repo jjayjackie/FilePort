@@ -24,16 +24,30 @@ function placeholders(value: string): string[] {
   return [...value.matchAll(/\{\{([a-zA-Z0-9_]+)\}\}/g)].map((m) => m[1]).sort();
 }
 
-test("en.json and zh-CN.json have identical keys and interpolation variables", async () => {
+test("en.json and zh-CN.json have identical keys, matching placeholders, and localized Chinese strings", async () => {
   const enRaw = JSON.parse(await readFile(join(root, "client/locales/en.json"), "utf8")) as Record<string, unknown>;
   const zhRaw = JSON.parse(await readFile(join(root, "client/locales/zh-CN.json"), "utf8")) as Record<string, unknown>;
   const en = flatten(enRaw);
   const zh = flatten(zhRaw);
 
-  assert.ok(en.size > 80, "expected rich translation catalog");
+  assert.ok(en.size > 100, "expected rich translation catalog");
   assert.deepEqual([...en.keys()].sort(), [...zh.keys()].sort());
+
+  const brandKeys = new Set(["app.name", "app.panelTitle", "app.settingsTitle", "app.sidebarConnections"]);
   for (const [key, enVal] of en) {
-    assert.deepEqual(placeholders(zh.get(key)!), placeholders(enVal), `placeholder mismatch at ${key}`);
+    const zhVal = zh.get(key)!;
+    assert.deepEqual(placeholders(zhVal), placeholders(enVal), `placeholder mismatch at ${key}`);
+    if (!brandKeys.has(key)) {
+      assert.match(zhVal, /[\u4e00-\u9fff]/, `zh-CN key ${key} must be translated into Chinese (got "${zhVal}")`);
+    }
+  }
+});
+
+test("client UI components do not hardcode untranslated English UI literals", async () => {
+  for (const relPath of ["client/panel.tsx", "client/actions.tsx", "client/connections.tsx"]) {
+    const src = await readFile(join(root, relPath), "utf8");
+    assert.equal(/label="Lock"|label="Load more…"|label="Revoke"/.test(src), false, `Untranslated label in ${relPath}`);
+    assert.equal(/`Paired · \$\{/.test(src), false, `Untranslated Paired string in ${relPath}`);
   }
 });
 

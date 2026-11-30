@@ -1,6 +1,7 @@
 /**
- * Runtime-neutral binary frame codec, canonical base64 codec, path matching,
- * POSIX quoting, and SSH URI helpers. Zero Node or DOM dependencies.
+ * Runtime-neutral binary frame codec, canonical base64 codec, deterministic JSON canonicalizer,
+ * path validation/matching (POSIX + Windows), POSIX quoting, Markdown escaping, and SSH URI helpers.
+ * Zero Node or DOM dependencies.
  */
 
 export const FRAME_VERSION = 1;
@@ -8,7 +9,7 @@ export const TRANSFER_ID_BYTES = 32;
 export const FRAME_OFFSET_BYTES = 8;
 export const FRAME_HEADER_BYTES = 1 + TRANSFER_ID_BYTES + FRAME_OFFSET_BYTES;
 
-/** Conservative chunk sizes that stay comfortably beneath Android (16 MiB) and Relay (32 MiB) limits. */
+/** Conservative chunk sizes well beneath Android (16 MiB) and Relay (32 MiB) frame budgets. */
 export const BINARY_CHUNK_BYTES = 256 * 1024;
 export const BASE64_RAW_CHUNK_BYTES = 192 * 1024;
 export const BASE64_MAX_CHARS = 262_144;
@@ -47,6 +48,21 @@ export function utf8ByteLength(value: string): number {
     }
   }
   return bytes;
+}
+
+/** Deterministic sorted-key JSON serialization for canonical request & journal hashing. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
 }
 
 export function hexToBytes32(hex: string): Uint8Array {
@@ -205,7 +221,7 @@ export function decodeBase64(input: string, maxRawBytes = BASE64_RAW_CHUNK_BYTES
   return out;
 }
 
-/** Validates a single filesystem segment name (portable baseline; server adds OS-specific rules). */
+/** Validates a single filesystem segment name (portable baseline). */
 export function isValidSegmentName(name: string): boolean {
   if (name.length === 0 || name === "." || name === "..") return false;
   if (utf8ByteLength(name) > 255) return false;
@@ -231,6 +247,9 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
   "COM7",
   "COM8",
   "COM9",
+  "COM\u00B9", // COM¹
+  "COM\u00B2", // COM²
+  "COM\u00B3", // COM³
   "LPT1",
   "LPT2",
   "LPT3",
@@ -240,15 +259,61 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
   "LPT7",
   "LPT8",
   "LPT9",
+  "LPT\u00B9", // LPT¹
+  "LPT\u00B2", // LPT²
+  "LPT\u00B3", // LPT³
 ]);
 
-/** Extra Windows-specific filename safety check (ADS, reserved names, trailing dots/spaces). */
+/**
+ * Extra Windows-specific filename safety check per Microsoft naming rules:
+ * rejects reserved names (including COM/LPT superscript variants), ADS colons,
+ * invalid characters, and trailing dots/spaces.
+ */
 export function isValidWindowsSegmentName(name: string): boolean {
   if (!isValidSegmentName(name)) return false;
   if (/[<>:"|?*]/.test(name)) return false;
   if (name.endsWith(".") || name.endsWith(" ")) return false;
-  const stem = (name.split(".")[0] ?? name).toUpperCase();
+  const stem = (name.split(".")[0] ?? name).trim().toUpperCase();
   return !WINDOWS_RESERVED_BASENAMES.has(stem);
+}
+
+/** Rejects Windows device namespaces (`\\.\`, `\\?\`, `//./`, `//?/`) and drive-relative paths (`C:foo`). */
+export function isUnsafeWindowsNamespace(candidate: string): boolean {
+  const normalized = candidate.trim().replaceAll("/", "\\");
+  if (/^\\\\[.?]\\/.test(normalized)) return true;
+  if (/^[a-zA-Z]:(?!\\)/.test(normalized)) return true;
+  return false;
+}
+
+export function isAbsolutePathForFlavor(candidate: string, flavor: "posix" | "win32"): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (flavor === "win32") {
+    if (isUnsafeWindowsNamespace(trimmed)) return false;
+    const back = trimmed.replaceAll("/", "\\");
+    return /^[a-zA-Z]:\\/.test(back) || /^\\\\[^\\]+\\[^\\]+/.test(back);
+  }
+  return trimmed.startsWith("/");
+}
+
+/** Computes the parent directory using the target host's path flavor (NOT the local runner's OS). */
+export function dirnameForFlavor(targetPath: string, flavor: "posix" | "win32"): string {
+  const norm = normalizePrefixPath(targetPath, flavor);
+  if (flavor === "win32") {
+    if (/^[a-zA-Z]:\\$/.test(norm)) return norm;
+    if (norm.startsWith("\\\\")) {
+      const parts = norm.slice(2).split("\\").filter(Boolean);
+      if (parts.length <= 2) return `\\\\${parts.join("\\")}`;
+      return `\\\\${parts.slice(0, -1).join("\\")}`;
+    }
+    const idx = norm.lastIndexOf("\\");
+    if (idx <= 2) return `${norm.slice(0, 2)}\\`;
+    return norm.slice(0, idx);
+  }
+  if (norm === "/") return "/";
+  const idx = norm.lastIndexOf("/");
+  if (idx <= 0) return "/";
+  return norm.slice(0, idx);
 }
 
 /** Normalizes POSIX or Windows path slashes for whole-segment prefix comparison. */
@@ -256,6 +321,7 @@ export function normalizePrefixPath(raw: string, flavor: "posix" | "win32" = "po
   const trimmed = raw.trim();
   if (!trimmed) return "";
   if (flavor === "win32") {
+    if (isUnsafeWindowsNamespace(trimmed)) return "";
     const back = trimmed.replaceAll("/", "\\");
     if (back.startsWith("\\\\")) {
       const cleaned = back.replace(/^\\+/, "\\\\").replace(/\\+$/, "");
@@ -278,23 +344,29 @@ export interface PrefixMatchResult {
 }
 
 /**
- * Matches `targetPath` strictly at whole-segment boundaries beneath `prefixPath`.
- * `/srv/projects` matches `/srv/projects` and `/srv/projects/demo/a.ts`,
- * and NEVER matches `/srv/projects-old`.
+ * Matches `targetPath` strictly at whole-segment boundaries beneath `prefixPath`, validating
+ * every relative segment (including when `prefixPath` is `/`) against target-flavor segment rules.
  */
 export function matchRemotePrefix(
   prefixPath: string,
   targetPath: string,
   flavor: "posix" | "win32" = "posix",
+  destFlavor: "posix" | "win32" = flavor,
 ): PrefixMatchResult {
   const normPrefix = normalizePrefixPath(prefixPath, flavor);
   const normTarget = normalizePrefixPath(targetPath, flavor);
   if (!normPrefix || !normTarget) {
     return { matched: false, relativeSegments: [], prefixDepth: 0 };
   }
+  if (!isAbsolutePathForFlavor(normPrefix, flavor) || !isAbsolutePathForFlavor(normTarget, flavor)) {
+    return { matched: false, relativeSegments: [], prefixDepth: 0 };
+  }
+
   const sep = flavor === "win32" ? "\\" : "/";
   const cmpPrefix = flavor === "win32" ? normPrefix.toLowerCase() : normPrefix;
   const cmpTarget = flavor === "win32" ? normTarget.toLowerCase() : normTarget;
+  const checkSeg = (seg: string) =>
+    isValidSegmentName(seg) && (destFlavor === "win32" ? isValidWindowsSegmentName(seg) : true);
 
   if (cmpTarget === cmpPrefix) {
     const depth = normPrefix === "/" ? 0 : normPrefix.split(sep).filter(Boolean).length;
@@ -303,6 +375,9 @@ export function matchRemotePrefix(
   if (flavor === "posix" && normPrefix === "/") {
     if (!normTarget.startsWith("/")) return { matched: false, relativeSegments: [], prefixDepth: 0 };
     const rest = normTarget.slice(1).split("/").filter(Boolean);
+    if (rest.some((segment) => !checkSeg(segment))) {
+      return { matched: false, relativeSegments: [], prefixDepth: 0 };
+    }
     return { matched: true, relativeSegments: rest, prefixDepth: 0 };
   }
   const expectedPrefix = cmpPrefix.endsWith(sep) ? cmpPrefix : `${cmpPrefix}${sep}`;
@@ -311,7 +386,7 @@ export function matchRemotePrefix(
   }
   const remainder = normTarget.slice(expectedPrefix.length);
   const segments = remainder.split(sep).filter(Boolean);
-  if (segments.some((segment) => !isValidSegmentName(segment))) {
+  if (segments.some((segment) => !checkSeg(segment))) {
     return { matched: false, relativeSegments: [], prefixDepth: 0 };
   }
   const depth = normPrefix.split(sep).filter(Boolean).length;
@@ -321,6 +396,19 @@ export function matchRemotePrefix(
 /** Encodes a string as one literal POSIX shell word, safely escaping embedded apostrophes. */
 export function quotePosixSingleArg(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** Escapes Markdown link label characters so filenames with `[`, `]`, `\`, etc. cannot break links. */
+export function escapeMarkdownLinkLabel(label: string): string {
+  return label.replace(/([\\[\]()*_`])/g, "\\$1");
+}
+
+/** Encodes each path segment individually so `#`, `?`, spaces, and parentheses remain literal in Markdown URLs. */
+export function encodeRelativePathForMarkdown(relPath: string): string {
+  return relPath
+    .split("/")
+    .map((seg) => encodeURIComponent(seg).replaceAll("(", "%28").replaceAll(")", "%29"))
+    .join("/");
 }
 
 /** Validates an SSH hostname or IPv6 literal (without brackets) and rejects leading dashes/control chars. */

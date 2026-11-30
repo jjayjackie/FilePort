@@ -1,12 +1,16 @@
 import { useSyncExternalStore } from "react";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
-  downloadBegin,
   downloadClose,
+  downloadPrepare,
   downloadRead,
   downloadRead64,
   entryCreate,
+  jobCancel,
+  jobStatus,
+  opStatus,
   transferAbort,
+  transferStatus,
   uploadBegin,
   uploadFinish,
   uploadPut,
@@ -21,7 +25,13 @@ import {
 } from "../shared/frames";
 import type { ConflictPolicy, FileEntry, MutationConflict, TransferPhase } from "../shared/schemas";
 import { randomUuidClient, Sha256Hasher } from "./crypto";
-import { createDownloadWriter, type BrowserFileLike, type DroppedUploadItem } from "./web";
+import {
+  openDownloadWriter,
+  type BrowserFileLike,
+  type DownloadWriter,
+  type DroppedUploadItem,
+  type PreAcquiredSaveTarget,
+} from "./web";
 
 export interface TransferRpcBindings {
   wireEcho(bytes: Uint8Array): Promise<Uint8Array>;
@@ -30,11 +40,26 @@ export interface TransferRpcBindings {
   uploadPut(frame: Uint8Array): Promise<RpcOutput<typeof uploadPut>>;
   uploadPut64(input: RpcInput<typeof uploadPut64>): Promise<RpcOutput<typeof uploadPut64>>;
   uploadFinish(input: RpcInput<typeof uploadFinish>): Promise<RpcOutput<typeof uploadFinish>>;
+  transferStatus(input: RpcInput<typeof transferStatus>): Promise<RpcOutput<typeof transferStatus>>;
   transferAbort(input: RpcInput<typeof transferAbort>): Promise<RpcOutput<typeof transferAbort>>;
-  downloadBegin(input: RpcInput<typeof downloadBegin>): Promise<RpcOutput<typeof downloadBegin>>;
+  downloadPrepare(input: RpcInput<typeof downloadPrepare>): Promise<RpcOutput<typeof downloadPrepare>>;
   downloadRead(input: RpcInput<typeof downloadRead>): Promise<Uint8Array>;
   downloadRead64(input: RpcInput<typeof downloadRead64>): Promise<RpcOutput<typeof downloadRead64>>;
   downloadClose(input: RpcInput<typeof downloadClose>): Promise<RpcOutput<typeof downloadClose>>;
+  jobStatus(input: RpcInput<typeof jobStatus>): Promise<RpcOutput<typeof jobStatus>>;
+  jobCancel(input: RpcInput<typeof jobCancel>): Promise<RpcOutput<typeof jobCancel>>;
+  opStatus(input: RpcInput<typeof opStatus>): Promise<RpcOutput<typeof opStatus>>;
+}
+
+export interface TransferConflictPrompt {
+  code: MutationConflict["code"];
+  message: string;
+  canReplace: boolean;
+  existingEntry?: FileEntry;
+  parentCap: string;
+  fileName: string;
+  destDisplayPath: string;
+  resolve(choice: ConflictPolicy): void;
 }
 
 export interface TransferItemState {
@@ -47,39 +72,60 @@ export interface TransferItemState {
   totalBytes: number;
   serverTransferId?: string;
   error?: string;
-  conflict?: {
-    existingEntry?: FileEntry;
-    parentCap: string;
-    fileName: string;
-    destDisplayPath: string;
-    resolve(choice: ConflictPolicy): void;
-  };
+  conflict?: TransferConflictPrompt;
 }
 
 interface UploadTask {
   item: TransferItemState;
+  rpc: TransferRpcBindings;
   session: string;
   parentCap: string;
   destDisplayPath: string;
   file: BrowserFileLike;
   policy: ConflictPolicy;
   expectedDestRev?: string;
+  op: string;
   cancelled: boolean;
+  onDirectoryMutated?: () => void;
+}
+
+interface DownloadTask {
+  item: TransferItemState;
+  rpc: TransferRpcBindings;
+  session: string;
+  cancelled: boolean;
+  jobId?: string;
+  transferId?: string;
+  writer?: DownloadWriter;
+}
+
+function canOfferReplace(conflict?: MutationConflict): boolean {
+  if (!conflict) return false;
+  if (conflict.code !== "exists" && conflict.code !== "revision_mismatch") return false;
+  const existing = conflict.existingEntry;
+  return Boolean(existing && existing.kind === "file" && existing.writable);
 }
 
 /**
  * Installation-lifetime transfer queue preserved across panel remounts.
- * Performs a single-byte binary transport probe (`wire.echo`), schedules up to 2 concurrent
- * transfers, tracks server-acknowledged offsets, and handles conflict prompts & cancellation.
+ * - Probes binary frame transport (`wire.echo`) once per queue instance
+ * - Honors server-advertised `maxConcurrentTransfers`
+ * - Fails blocked subtrees cleanly without ever flattening into a parent directory
+ * - Suspends conflicted uploads outside worker slots so unrelated transfers proceed
+ * - Reconciles ambiguous network failures via `op.status` and `transfer.status`
+ * - Supports full cancellation & clean disposal for both uploads and downloads
  */
 export class TransferQueue {
   private readonly items: TransferItemState[] = [];
   private readonly pendingUploads: UploadTask[] = [];
-  private readonly activeTasks = new Map<string, UploadTask>();
+  private readonly activeUploads = new Map<string, UploadTask>();
+  private readonly conflictUploads = new Map<string, UploadTask>();
+  private readonly activeDownloads = new Map<string, DownloadTask>();
   private readonly listeners = new Set<() => void>();
   private snapshot: readonly TransferItemState[] = [];
   private binarySupported: boolean | null = null;
   private maxConcurrent = 2;
+  private disposed = false;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -88,7 +134,16 @@ export class TransferQueue {
 
   getSnapshot = (): readonly TransferItemState[] => this.snapshot;
 
+  setMaxConcurrent(limit: number): void {
+    const clamped = Math.max(1, Math.min(4, Math.floor(limit)));
+    if (clamped !== this.maxConcurrent) {
+      this.maxConcurrent = clamped;
+      this.pump();
+    }
+  }
+
   private emit(): void {
+    if (this.disposed) return;
     this.snapshot = this.items.map((item) => ({ ...item }));
     for (const listener of this.listeners) listener();
   }
@@ -113,8 +168,12 @@ export class TransferQueue {
     dropped: DroppedUploadItem[];
     onDirectoryMutated?: () => void;
   }): Promise<void> {
+    if (this.disposed || input.dropped.length === 0) return;
+
     const dirCaps = new Map<string, string>();
     dirCaps.set("", input.targetDirCap);
+    const failedDirs = new Map<string, string>();
+    const dirsWithFiles = new Set<string>();
 
     const neededDirs = new Set<string>();
     for (const item of input.dropped) {
@@ -124,7 +183,9 @@ export class TransferQueue {
         }
       } else {
         for (let d = 1; d < item.relativeSegments.length; d += 1) {
-          neededDirs.add(item.relativeSegments.slice(0, d).join("/"));
+          const prefix = item.relativeSegments.slice(0, d).join("/");
+          neededDirs.add(prefix);
+          dirsWithFiles.add(prefix);
         }
       }
     }
@@ -133,29 +194,90 @@ export class TransferQueue {
       (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
     );
     let createdAnyDir = false;
+
     for (const dirRel of sortedDirs) {
+      if (this.disposed) return;
       const parts = dirRel.split("/");
       const parentKey = parts.slice(0, -1).join("/");
       const folderName = parts[parts.length - 1];
-      const parentCap = dirCaps.get(parentKey);
-      if (!parentCap || !folderName) continue;
+      if (!folderName) continue;
 
-      const receipt = await input.rpc.entryCreate({
-        session: input.session,
-        parent: parentCap,
-        kind: "directory",
-        name: folderName,
-        op: randomUuidClient(),
-      });
-      if (receipt.status === "committed" && receipt.entry) {
-        dirCaps.set(dirRel, receipt.entry.id);
-        createdAnyDir = true;
-      } else if (receipt.status === "conflict" && receipt.conflict?.existingEntry?.kind === "directory") {
-        dirCaps.set(dirRel, receipt.conflict.existingEntry.id);
+      const parentFailure = failedDirs.get(parentKey);
+      if (parentFailure) {
+        failedDirs.set(dirRel, parentFailure);
+        continue;
+      }
+
+      const parentCap = dirCaps.get(parentKey);
+      if (!parentCap) {
+        failedDirs.set(dirRel, "Parent directory handle unavailable");
+        continue;
+      }
+
+      try {
+        const receipt = await input.rpc.entryCreate({
+          session: input.session,
+          parent: parentCap,
+          kind: "directory",
+          name: folderName,
+          op: randomUuidClient(),
+        });
+        if (receipt.status === "committed" && receipt.entry) {
+          dirCaps.set(dirRel, receipt.entry.id);
+          createdAnyDir = true;
+        } else if (receipt.status === "conflict" && receipt.conflict?.existingEntry?.kind === "directory") {
+          dirCaps.set(dirRel, receipt.conflict.existingEntry.id);
+        } else {
+          const reason =
+            receipt.conflict?.message ??
+            receipt.message ??
+            `Cannot create directory ${folderName} (collides with existing non-directory entry)`;
+          failedDirs.set(dirRel, reason);
+          this.items.unshift({
+            id: randomUuidClient(),
+            direction: "upload",
+            name: folderName,
+            relativePath: dirRel,
+            phase: "failed",
+            bytesTransferred: 0,
+            totalBytes: 0,
+            error: reason,
+          });
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        failedDirs.set(dirRel, reason);
+        this.items.unshift({
+          id: randomUuidClient(),
+          direction: "upload",
+          name: folderName,
+          relativePath: dirRel,
+          phase: "failed",
+          bytesTransferred: 0,
+          totalBytes: 0,
+          error: reason,
+        });
       }
     }
 
-    if (createdAnyDir) {
+    // Surface explicitly dropped empty directories that were created cleanly.
+    for (const item of input.dropped) {
+      if (item.kind !== "directory") continue;
+      const dirRel = item.relativeSegments.join("/");
+      if (!dirsWithFiles.has(dirRel) && dirCaps.has(dirRel)) {
+        this.items.unshift({
+          id: randomUuidClient(),
+          direction: "upload",
+          name: item.relativeSegments[item.relativeSegments.length - 1] ?? dirRel,
+          relativePath: dirRel,
+          phase: "committed",
+          bytesTransferred: 0,
+          totalBytes: 0,
+        });
+      }
+    }
+
+    if (createdAnyDir && !this.disposed) {
       input.onDirectoryMutated?.();
     }
 
@@ -163,8 +285,25 @@ export class TransferQueue {
       if (item.kind !== "file" || !item.file) continue;
       const parentKey = item.relativeSegments.slice(0, -1).join("/");
       const fileName = item.relativeSegments[item.relativeSegments.length - 1];
-      const parentCap = dirCaps.get(parentKey) ?? input.targetDirCap;
       if (!fileName) continue;
+
+      const blockedReason = failedDirs.get(parentKey);
+      const parentCap = dirCaps.get(parentKey);
+
+      if (blockedReason || !parentCap) {
+        // NEVER fall back to input.targetDirCap — mark the affected file failed explicitly!
+        this.items.unshift({
+          id: randomUuidClient(),
+          direction: "upload",
+          name: fileName,
+          relativePath: item.relativeSegments.join("/"),
+          phase: "failed",
+          bytesTransferred: 0,
+          totalBytes: item.file.size,
+          error: blockedReason ?? `Target directory unavailable: ${parentKey || "/"}`,
+        });
+        continue;
+      }
 
       const stateItem: TransferItemState = {
         id: randomUuidClient(),
@@ -178,227 +317,421 @@ export class TransferQueue {
       this.items.unshift(stateItem);
       this.pendingUploads.push({
         item: stateItem,
+        rpc: input.rpc,
         session: input.session,
         parentCap,
         destDisplayPath: parentKey ? `${input.targetDisplayPath}/${parentKey}` : input.targetDisplayPath,
         file: item.file,
         policy: "fail",
+        op: randomUuidClient(),
         cancelled: false,
+        onDirectoryMutated: input.onDirectoryMutated,
       });
     }
 
     this.emit();
-    this.pump(input.rpc, input.onDirectoryMutated);
+    this.pump();
   }
 
-  private pump(rpc: TransferRpcBindings, onDirectoryMutated?: () => void): void {
-    while (this.activeTasks.size < this.maxConcurrent && this.pendingUploads.length > 0) {
+  private pump(): void {
+    if (this.disposed) return;
+    while (this.activeUploads.size < this.maxConcurrent && this.pendingUploads.length > 0) {
       const task = this.pendingUploads.shift()!;
       if (task.cancelled) continue;
-      this.activeTasks.set(task.item.id, task);
-      void this.runUploadTask(rpc, task, onDirectoryMutated).finally(() => {
-        this.activeTasks.delete(task.item.id);
-        this.pump(rpc, onDirectoryMutated);
+      this.activeUploads.set(task.item.id, task);
+      void this.runUploadTask(task).finally(() => {
+        this.activeUploads.delete(task.item.id);
+        this.pump();
       });
     }
   }
 
-  private async runUploadTask(
-    rpc: TransferRpcBindings,
-    task: UploadTask,
-    onDirectoryMutated?: () => void,
-  ): Promise<void> {
-    const useBinary = await this.probeBinary(rpc);
-    const chunkSize = useBinary ? BINARY_CHUNK_BYTES : BASE64_RAW_CHUNK_BYTES;
-
-    try {
-      while (!task.cancelled) {
-        const op = randomUuidClient();
-        const beginRes = await rpc.uploadBegin({
-          session: task.session,
-          parent: task.parentCap,
-          name: task.item.name,
-          size: task.file.size,
-          policy: task.policy,
-          expectedDestRev: task.expectedDestRev,
-          op,
-        });
-
-        if (beginRes.status === "skipped") {
-          task.item.phase = "committed";
-          task.item.bytesTransferred = task.file.size;
+  private suspendForConflict(task: UploadTask, conflict?: MutationConflict): void {
+    task.item.phase = "conflict";
+    const prompt: TransferConflictPrompt = {
+      code: conflict?.code ?? "exists",
+      message: conflict?.message ?? `Conflict on ${task.item.name}`,
+      canReplace: canOfferReplace(conflict),
+      existingEntry: conflict?.existingEntry,
+      parentCap: task.parentCap,
+      fileName: task.item.name,
+      destDisplayPath: task.destDisplayPath,
+      resolve: (choice) => {
+        if (!this.conflictUploads.has(task.item.id)) return;
+        this.conflictUploads.delete(task.item.id);
+        task.item.conflict = undefined;
+        if (task.cancelled || this.disposed) {
+          task.item.phase = "aborted";
           this.emit();
           return;
         }
-
-        if (beginRes.status === "conflict") {
-          const choice = await this.waitForConflictDecision(task, beginRes.conflict);
-          if (task.cancelled || choice === "skip") {
-            task.item.phase = task.cancelled ? "aborted" : "committed";
-            this.emit();
-            return;
-          }
-          task.policy = choice;
-          task.expectedDestRev = beginRes.conflict?.existingEntry?.revision;
-          continue;
+        if (choice === "skip") {
+          task.item.phase = "skipped";
+          this.emit();
+          return;
         }
-
-        const transferId = beginRes.transfer!;
-        task.item.serverTransferId = transferId;
-        task.item.phase = "transferring";
+        if (choice === "replace" && !prompt.canReplace) {
+          task.item.phase = "failed";
+          task.item.error = "Replacement is not permitted for this conflict target";
+          this.emit();
+          return;
+        }
+        task.policy = choice;
+        task.expectedDestRev = conflict?.existingEntry?.revision;
+        task.op = randomUuidClient();
+        task.item.serverTransferId = undefined;
+        task.item.bytesTransferred = 0;
+        task.item.phase = "pending";
+        task.item.error = undefined;
+        this.pendingUploads.push(task);
         this.emit();
+        this.pump();
+      },
+    };
+    task.item.conflict = prompt;
+    this.conflictUploads.set(task.item.id, task);
+    this.emit();
+  }
 
-        const hasher = new Sha256Hasher();
-        let offset = beginRes.nextOffset ?? 0;
+  private async runUploadTask(task: UploadTask): Promise<void> {
+    const { rpc } = task;
+    const useBinary = await this.probeBinary(rpc);
+    const chunkSize = useBinary ? BINARY_CHUNK_BYTES : BASE64_RAW_CHUNK_BYTES;
 
-        while (offset < task.file.size) {
-          if (task.cancelled) {
-            await rpc.transferAbort({ transfer: transferId }).catch(() => {});
-            task.item.phase = "aborted";
-            this.emit();
-            return;
-          }
-          const end = Math.min(offset + chunkSize, task.file.size);
-          const sliceBuf = await task.file.slice(offset, end).arrayBuffer();
-          const chunk = new Uint8Array(sliceBuf);
-          hasher.update(chunk);
+    let transferId: string | undefined;
 
+    try {
+      if (task.cancelled || this.disposed) {
+        task.item.phase = "aborted";
+        this.emit();
+        return;
+      }
+
+      const beginRes = await rpc.uploadBegin({
+        session: task.session,
+        parent: task.parentCap,
+        name: task.item.name,
+        size: task.file.size,
+        policy: task.policy,
+        expectedDestRev: task.expectedDestRev,
+        op: task.op,
+      });
+
+      if (beginRes.status === "skipped") {
+        task.item.phase = "skipped";
+        this.emit();
+        return;
+      }
+
+      if (beginRes.status === "conflict") {
+        this.suspendForConflict(task, beginRes.conflict);
+        return;
+      }
+
+      transferId = beginRes.transfer!;
+      task.item.serverTransferId = transferId;
+      task.item.phase = "transferring";
+      this.emit();
+
+      const hasher = new Sha256Hasher();
+      let offset = beginRes.nextOffset ?? 0;
+      let hashedOffset = 0;
+      let chunkRetries = 0;
+
+      // If resuming mid-file (idempotent uploadBegin replay), catch hasher up to `offset`.
+      while (hashedOffset < offset) {
+        const end = Math.min(hashedOffset + chunkSize, offset);
+        const buf = await task.file.slice(hashedOffset, end).arrayBuffer();
+        hasher.update(new Uint8Array(buf));
+        hashedOffset = end;
+      }
+
+      while (offset < task.file.size) {
+        if (task.cancelled || this.disposed) {
+          const st = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
+          task.item.phase = st?.phase === "committed" ? "committed" : "aborted";
+          this.emit();
+          return;
+        }
+        const end = Math.min(offset + chunkSize, task.file.size);
+        const sliceBuf = await task.file.slice(offset, end).arrayBuffer();
+        const chunk = new Uint8Array(sliceBuf);
+
+        try {
+          let nextOffset: number;
           if (useBinary) {
             const frame = encodeUploadFrame(transferId, offset, chunk);
             const ack = await rpc.uploadPut(frame);
-            offset = ack.nextOffset;
+            nextOffset = ack.nextOffset;
           } else {
             const ack = await rpc.uploadPut64({
               transfer: transferId,
               offset,
               data: encodeBase64(chunk),
             });
-            offset = ack.nextOffset;
+            nextOffset = ack.nextOffset;
           }
+          if (nextOffset >= end && hashedOffset === offset) {
+            hasher.update(chunk);
+            hashedOffset = end;
+          }
+          offset = nextOffset;
+          chunkRetries = 0;
           task.item.bytesTransferred = offset;
           this.emit();
+        } catch (chunkErr) {
+          if (task.cancelled || this.disposed) throw chunkErr;
+          // Reconcile server state before failing or aborting!
+          const st = await rpc.transferStatus({ transfer: transferId }).catch(() => null);
+          if (st?.phase === "committed") {
+            task.item.phase = "committed";
+            task.item.bytesTransferred = task.file.size;
+            this.emit();
+            if (!this.disposed) task.onDirectoryMutated?.();
+            return;
+          }
+          if (st && (st.phase === "pending" || st.phase === "transferring") && chunkRetries < 2) {
+            chunkRetries += 1;
+            if (st.acknowledgedOffset >= end && hashedOffset === offset) {
+              hasher.update(chunk);
+              hashedOffset = end;
+            }
+            offset = st.acknowledgedOffset;
+            task.item.bytesTransferred = offset;
+            this.emit();
+            continue;
+          }
+          throw chunkErr;
         }
+      }
 
-        if (task.cancelled) {
-          const status = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
-          task.item.phase = status?.phase === "committed" ? "committed" : "aborted";
-          this.emit();
-          return;
-        }
+      if (task.cancelled || this.disposed) {
+        const status = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
+        task.item.phase = status?.phase === "committed" ? "committed" : "aborted";
+        this.emit();
+        return;
+      }
 
-        const finishReceipt = await rpc.uploadFinish({
+      let finishReceipt;
+      try {
+        finishReceipt = await rpc.uploadFinish({
           transfer: transferId,
           size: task.file.size,
           sha256: hasher.digestHex(),
-          op,
+          op: task.op,
         });
-
-        if (finishReceipt.status === "conflict") {
-          const choice = await this.waitForConflictDecision(task, finishReceipt.conflict);
-          if (task.cancelled || choice === "skip") {
-            task.item.phase = task.cancelled ? "aborted" : "committed";
+      } catch (finishErr) {
+        if (task.cancelled || this.disposed) throw finishErr;
+        // Reconcile ambiguous upload.finish outcome via op.status and transfer.status BEFORE aborting!
+        const reconciledOp = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
+        if (reconciledOp?.found && reconciledOp.receipt) {
+          finishReceipt = reconciledOp.receipt;
+        } else {
+          const reconciledTransfer = await rpc.transferStatus({ transfer: transferId }).catch(() => null);
+          if (reconciledTransfer?.finalReceipt) {
+            finishReceipt = reconciledTransfer.finalReceipt;
+          } else if (reconciledTransfer?.phase === "committed") {
+            task.item.phase = "committed";
+            task.item.bytesTransferred = task.file.size;
             this.emit();
+            if (!this.disposed) task.onDirectoryMutated?.();
             return;
+          } else {
+            throw finishErr;
           }
-          task.policy = choice;
-          task.expectedDestRev = finishReceipt.conflict?.existingEntry?.revision;
-          continue;
         }
+      }
 
-        task.item.phase = "committed";
-        task.item.bytesTransferred = task.file.size;
+      if (finishReceipt.status === "skipped") {
+        task.item.phase = "skipped";
         this.emit();
-        onDirectoryMutated?.();
         return;
       }
-    } catch (error) {
-      if (task.item.serverTransferId) {
-        await rpc.transferAbort({ transfer: task.item.serverTransferId }).catch(() => {});
+
+      if (finishReceipt.status === "conflict") {
+        this.suspendForConflict(task, finishReceipt.conflict);
+        return;
       }
-      task.item.phase = task.cancelled ? "aborted" : "failed";
-      task.item.error = error instanceof Error ? error.message : String(error);
+
+      if (finishReceipt.status === "failed") {
+        task.item.phase = "failed";
+        task.item.error = finishReceipt.message ?? "Upload failed";
+        this.emit();
+        return;
+      }
+
+      task.item.phase = "committed";
+      task.item.bytesTransferred = task.file.size;
+      this.emit();
+      if (!this.disposed) task.onDirectoryMutated?.();
+    } catch (error) {
+      // One last check against op.status before aborting in case the server committed right as the transport dropped.
+      if (!task.cancelled && !this.disposed) {
+        const opCheck = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
+        if (opCheck?.found && opCheck.receipt?.status === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          task.onDirectoryMutated?.();
+          return;
+        }
+      }
+      if (transferId) {
+        await rpc.transferAbort({ transfer: transferId }).catch(() => {});
+      }
+      task.item.phase = task.cancelled || this.disposed ? "aborted" : "failed";
+      if (!task.cancelled && !this.disposed) {
+        task.item.error = error instanceof Error ? error.message : String(error);
+      }
       this.emit();
     }
   }
 
-  private waitForConflictDecision(task: UploadTask, conflict?: MutationConflict): Promise<ConflictPolicy> {
-    return new Promise((resolve) => {
-      task.item.phase = "conflict";
-      task.item.conflict = {
-        existingEntry: conflict?.existingEntry,
-        parentCap: task.parentCap,
-        fileName: task.item.name,
-        destDisplayPath: task.destDisplayPath,
-        resolve: (choice) => {
-          task.item.conflict = undefined;
-          resolve(choice);
-        },
-      };
-      this.emit();
-    });
-  }
-
+  /**
+   * Streams a file or directory `.tar` download via asynchronous `download.prepare` job + chunked reads.
+   * Requires a `PreAcquiredSaveTarget` obtained synchronously during the user click gesture BEFORE any RPC.
+   */
   async downloadEntry(input: {
     rpc: TransferRpcBindings;
     session: string;
     entry: FileEntry;
     format: "file" | "tar";
+    saveTarget: PreAcquiredSaveTarget;
   }): Promise<{ ok: true; fileName: string } | { ok: false; reason: string }> {
-    const useBinary = await this.probeBinary(input.rpc);
-    const chunkSize = useBinary ? BINARY_CHUNK_BYTES : BASE64_RAW_CHUNK_BYTES;
-
-    const begun = await input.rpc.downloadBegin({
-      session: input.session,
-      entry: input.entry.id,
-      expectedRev: input.entry.revision,
-      format: input.format,
-      op: randomUuidClient(),
-    });
-
-    const writer = await createDownloadWriter({
-      fileName: begun.fileName,
-      mimeType: begun.mimeType,
-      totalSize: begun.totalSize,
-    });
-    if ("error" in writer) {
-      await input.rpc.downloadClose({ transfer: begun.transfer }).catch(() => {});
-      return {
-        ok: false,
-        reason: writer.error === "blob_limit_exceeded" ? "blob_limit_exceeded" : "unsupported",
-      };
+    if (this.disposed) return { ok: false, reason: "cancelled" };
+    if (input.saveTarget.status === "cancelled") {
+      return { ok: false, reason: "cancelled" };
+    }
+    if (input.saveTarget.status === "unsupported") {
+      return { ok: false, reason: "unsupported" };
     }
 
+    const initialName = input.format === "tar" ? `${input.entry.name}.tar` : input.entry.name;
     const item: TransferItemState = {
       id: randomUuidClient(),
       direction: "download",
-      name: begun.fileName,
-      relativePath: begun.fileName,
-      phase: "transferring",
+      name: initialName,
+      relativePath: initialName,
+      phase: "pending",
       bytesTransferred: 0,
-      totalBytes: begun.totalSize,
-      serverTransferId: begun.transfer,
+      totalBytes: input.format === "file" ? input.entry.size : 0,
+    };
+    const dlTask: DownloadTask = {
+      item,
+      rpc: input.rpc,
+      session: input.session,
+      cancelled: false,
     };
     this.items.unshift(item);
+    this.activeDownloads.set(item.id, dlTask);
     this.emit();
 
+    let transferId: string | null = null;
+
     try {
+      const useBinary = await this.probeBinary(input.rpc);
+      const chunkSize = useBinary ? BINARY_CHUNK_BYTES : BASE64_RAW_CHUNK_BYTES;
+
+      if (dlTask.cancelled || this.disposed) {
+        item.phase = "aborted";
+        this.emit();
+        return { ok: false, reason: "cancelled" };
+      }
+
+      // Prepare download asynchronously as a cancellable job (avoids Paseo's 30s RPC timeout!).
+      const { jobId } = await input.rpc.downloadPrepare({
+        session: input.session,
+        entry: input.entry.id,
+        expectedRev: input.entry.revision,
+        format: input.format,
+        op: randomUuidClient(),
+      });
+      dlTask.jobId = jobId;
+
+      let prepared = null;
+      while (true) {
+        if (dlTask.cancelled || this.disposed) {
+          await input.rpc.jobCancel({ session: input.session, jobId }).catch(() => {});
+          item.phase = "aborted";
+          this.emit();
+          return { ok: false, reason: "cancelled" };
+        }
+        const st = await input.rpc.jobStatus({ session: input.session, jobId, limit: 1 });
+        if (st.status === "completed" && st.preparedDownload) {
+          prepared = st.preparedDownload;
+          break;
+        }
+        if (st.status === "cancelled") {
+          item.phase = "aborted";
+          this.emit();
+          return { ok: false, reason: "cancelled" };
+        }
+        if (st.status === "failed") {
+          throw new Error(st.error ?? "Download preparation failed");
+        }
+        await new Promise<void>((r) => {
+          setTimeout(() => r(), 150);
+        });
+      }
+
+      transferId = prepared.transfer;
+      dlTask.transferId = transferId;
+      item.name = prepared.fileName;
+      item.relativePath = prepared.fileName;
+      item.totalBytes = prepared.totalSize;
+      item.serverTransferId = prepared.transfer;
+      item.phase = "transferring";
+      this.emit();
+
+      if (dlTask.cancelled || this.disposed) {
+        item.phase = "aborted";
+        this.emit();
+        return { ok: false, reason: "cancelled" };
+      }
+
+      const writer = await openDownloadWriter({
+        target: input.saveTarget,
+        fileName: prepared.fileName,
+        mimeType: prepared.mimeType,
+        totalSize: prepared.totalSize,
+      });
+      if ("error" in writer) {
+        item.phase = writer.error === "cancelled" ? "aborted" : "failed";
+        if (writer.error !== "cancelled") item.error = writer.error;
+        this.emit();
+        return { ok: false, reason: writer.error };
+      }
+      dlTask.writer = writer;
+
       const hasher = new Sha256Hasher();
       let offset = 0;
-      while (offset < begun.totalSize) {
+      while (offset < prepared.totalSize) {
+        if (dlTask.cancelled || this.disposed) {
+          await writer.abort().catch(() => {});
+          item.phase = "aborted";
+          this.emit();
+          return { ok: false, reason: "cancelled" };
+        }
         let bytes: Uint8Array;
         if (useBinary) {
           bytes = await input.rpc.downloadRead({
-            transfer: begun.transfer,
+            transfer: prepared.transfer,
             offset,
-            length: Math.min(chunkSize, begun.totalSize - offset),
+            length: Math.min(chunkSize, prepared.totalSize - offset),
           });
         } else {
           const res = await input.rpc.downloadRead64({
-            transfer: begun.transfer,
+            transfer: prepared.transfer,
             offset,
-            length: Math.min(chunkSize, begun.totalSize - offset),
+            length: Math.min(chunkSize, prepared.totalSize - offset),
           });
           bytes = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
+        }
+        if (dlTask.cancelled || this.disposed) {
+          await writer.abort().catch(() => {});
+          item.phase = "aborted";
+          this.emit();
+          return { ok: false, reason: "cancelled" };
         }
         if (bytes.byteLength === 0) break;
         hasher.update(bytes);
@@ -408,35 +741,63 @@ export class TransferQueue {
         this.emit();
       }
 
-      if (hasher.digestHex() !== begun.sha256) {
+      if (hasher.digestHex() !== prepared.sha256) {
         throw new Error("Downloaded file SHA-256 checksum mismatch");
       }
       await writer.finish();
       item.phase = "committed";
+      item.bytesTransferred = prepared.totalSize;
       this.emit();
-      return { ok: true, fileName: begun.fileName };
+      return { ok: true, fileName: prepared.fileName };
     } catch (error) {
-      await writer.abort().catch(() => {});
+      await dlTask.writer?.abort().catch(() => {});
+      if (dlTask.cancelled || this.disposed) {
+        item.phase = "aborted";
+        this.emit();
+        return { ok: false, reason: "cancelled" };
+      }
       item.phase = "failed";
       item.error = error instanceof Error ? error.message : String(error);
       this.emit();
       return { ok: false, reason: item.error };
     } finally {
-      await input.rpc.downloadClose({ transfer: begun.transfer }).catch(() => {});
+      this.activeDownloads.delete(item.id);
+      if (transferId) {
+        await input.rpc.downloadClose({ transfer: transferId }).catch(() => {});
+      }
     }
   }
 
   cancel(id: string): void {
-    const active = this.activeTasks.get(id);
-    if (active) {
-      active.cancelled = true;
-      active.item.conflict?.resolve("skip");
+    const activeUpload = this.activeUploads.get(id);
+    if (activeUpload) {
+      activeUpload.cancelled = true;
+      if (activeUpload.item.serverTransferId) {
+        void activeUpload.rpc.transferAbort({ transfer: activeUpload.item.serverTransferId }).catch(() => {});
+      }
     }
-    const idx = this.pendingUploads.findIndex((t) => t.item.id === id);
-    if (idx >= 0) {
-      this.pendingUploads[idx].cancelled = true;
-      this.pendingUploads[idx].item.phase = "aborted";
-      this.pendingUploads.splice(idx, 1);
+    const conflictUpload = this.conflictUploads.get(id);
+    if (conflictUpload) {
+      conflictUpload.cancelled = true;
+      conflictUpload.item.conflict?.resolve("skip");
+    }
+    const pendingIdx = this.pendingUploads.findIndex((t) => t.item.id === id);
+    if (pendingIdx >= 0) {
+      this.pendingUploads[pendingIdx].cancelled = true;
+      this.pendingUploads[pendingIdx].item.phase = "aborted";
+      this.pendingUploads.splice(pendingIdx, 1);
+    }
+    const activeDownload = this.activeDownloads.get(id);
+    if (activeDownload) {
+      activeDownload.cancelled = true;
+      if (activeDownload.jobId) {
+        void activeDownload.rpc.jobCancel({ session: activeDownload.session, jobId: activeDownload.jobId }).catch(() => {});
+      }
+      if (activeDownload.transferId) {
+        void activeDownload.rpc.downloadClose({ transfer: activeDownload.transferId }).catch(() => {});
+      }
+      void activeDownload.writer?.abort().catch(() => {});
+      activeDownload.item.phase = "aborted";
     }
     this.emit();
   }
@@ -444,11 +805,48 @@ export class TransferQueue {
   clearCompleted(): void {
     for (let i = this.items.length - 1; i >= 0; i -= 1) {
       const phase = this.items[i].phase;
-      if (phase === "committed" || phase === "aborted" || phase === "failed") {
+      if (phase === "committed" || phase === "skipped" || phase === "aborted" || phase === "failed") {
         this.items.splice(i, 1);
       }
     }
     this.emit();
+  }
+
+  /** Aborts all active/pending uploads and downloads, releases writers/leases, and detaches listeners. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    for (const task of this.pendingUploads.splice(0)) {
+      task.cancelled = true;
+      task.item.phase = "aborted";
+      task.onDirectoryMutated = undefined;
+    }
+    for (const task of this.conflictUploads.values()) {
+      task.cancelled = true;
+      task.item.conflict = undefined;
+      task.item.phase = "aborted";
+      task.onDirectoryMutated = undefined;
+    }
+    this.conflictUploads.clear();
+    for (const task of this.activeUploads.values()) {
+      task.cancelled = true;
+      task.onDirectoryMutated = undefined;
+      if (task.item.serverTransferId) {
+        void task.rpc.transferAbort({ transfer: task.item.serverTransferId }).catch(() => {});
+      }
+    }
+    for (const dl of this.activeDownloads.values()) {
+      dl.cancelled = true;
+      if (dl.jobId) {
+        void dl.rpc.jobCancel({ session: dl.session, jobId: dl.jobId }).catch(() => {});
+      }
+      if (dl.transferId) {
+        void dl.rpc.downloadClose({ transfer: dl.transferId }).catch(() => {});
+      }
+      void dl.writer?.abort().catch(() => {});
+    }
+    this.listeners.clear();
   }
 }
 
@@ -464,7 +862,11 @@ export function getHostTransferQueue(hostId: string): TransferQueue {
 }
 
 export function disposeHostTransferQueue(hostId: string): void {
-  queuesByHost.delete(hostId);
+  const existing = queuesByHost.get(hostId);
+  if (existing) {
+    existing.dispose();
+    queuesByHost.delete(hostId);
+  }
 }
 
 export function useTransferQueue(hostId: string): {

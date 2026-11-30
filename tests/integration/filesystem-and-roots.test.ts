@@ -1,30 +1,36 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
 import { FilePortService } from "../../server/service";
 
-async function createIsolatedFixture() {
+async function createIsolatedFixture(initialSettings?: Partial<HostSettings>) {
   const root = await mkdtemp(join(tmpdir(), "fileport-fs-test-"));
   const parentDir = join(root, "projects");
   const wsDir = join(parentDir, "demo");
+  const wsBDir = join(parentDir, "workspace-b");
   const siblingDir = join(parentDir, "shared-assets");
   const outsideDir = join(root, "outside-secret");
-  const dataDir = join(root, "plugin-data");
+  const dataDir = join(parentDir, ".fileport-private-data");
 
   await mkdir(wsDir, { recursive: true });
+  await mkdir(wsBDir, { recursive: true });
   await mkdir(siblingDir, { recursive: true });
   await mkdir(outsideDir, { recursive: true });
   await writeFile(join(wsDir, "README.md"), "# Demo Workspace\n", "utf8");
   await writeFile(join(wsDir, ".hidden.env"), "PORT=3000\n", "utf8");
+  await writeFile(join(wsBDir, "b.txt"), "workspace-b-secret", "utf8");
   await writeFile(join(siblingDir, "logo.txt"), "sibling-asset", "utf8");
   await writeFile(join(outsideDir, "secret.txt"), "do-not-follow", "utf8");
 
+  let settings: HostSettings = HostSettingsSchema.parse(initialSettings ?? {});
   const service = new FilePortService({
     dataDir,
-    resolveWorkspaceDirectory: async () => wsDir,
+    getHostSettings: () => settings,
+    resolveWorkspaceDirectory: async (id) => (id === "wks_b" ? wsBDir : wsDir),
   });
   await service.init();
 
@@ -32,9 +38,15 @@ async function createIsolatedFixture() {
     root,
     parentDir,
     wsDir,
+    wsBDir,
     siblingDir,
     outsideDir,
+    dataDir,
     service,
+    setSettings: async (next: Partial<HostSettings>) => {
+      settings = HostSettingsSchema.parse(next);
+      await service.roots.reconcileConfiguredRoots(settings);
+    },
     cleanup: async () => {
       await service.dispose();
       await rm(root, { recursive: true, force: true });
@@ -42,10 +54,21 @@ async function createIsolatedFixture() {
   };
 }
 
-test("parent directory navigation enforces explicit root grants, write boundaries, and immediate revocation", async () => {
+test("parent directory navigation enforces explicit root grants, write boundaries, session isolation, and immediate revocation", async () => {
   const fx = await createIsolatedFixture();
   try {
     const opened = await fx.service.openSession("wks_demo");
+    const openedB = await fx.service.openSession("wks_b");
+
+    // Workspace B's implicit writable root MUST NOT leak into Workspace A's root list!
+    const canonicalWsB = await realpath(fx.wsBDir);
+    assert.equal(
+      opened.roots.some((r) => r.displayPath === canonicalWsB),
+      false,
+      "Workspace B grant must stay scoped to Workspace B's session",
+    );
+    assert.ok(openedB.roots.some((r) => r.origin === "workspace"));
+
     assert.equal(opened.initialDir.workspaceRelativePath, ".");
     assert.equal(opened.initialDir.canGoUp, false);
     assert.equal(opened.initialDir.upBoundaryReason, "grant_boundary");
@@ -68,13 +91,19 @@ test("parent directory navigation enforces explicit root grants, write boundarie
       session: opened.session,
       dir: up.directory.dir,
       limit: 50,
-      hidden: false,
+      hidden: true,
       sort: "name",
       direction: "asc",
     });
     const names = listedParent.items.map((i) => i.name);
     assert.ok(names.includes("demo"));
     assert.ok(names.includes("shared-assets"));
+    // FilePort's private $DATA_DIR MUST BE EXCLUDED even when browsing a granted ancestor with hidden=true!
+    assert.equal(names.includes(".fileport-private-data"), false, "Private plugin data dir must never be listed");
+
+    // Resolving a path inside $DATA_DIR directly is denied!
+    const resolvePrivate = await fx.service.fs.resolvePath(opened.session, fx.dataDir);
+    assert.equal(resolvePrivate.status, "boundary");
 
     // Creating inside read-only parent is rejected cleanly
     const readOnlyCreate = await fx.service.fs.createEntry({
@@ -108,7 +137,55 @@ test("parent directory navigation enforces explicit root grants, write boundarie
   }
 });
 
-test("create, rename with revision guard, trash put/restore collision keepBoth, and two-step purge", async () => {
+test("most-specific-grant-wins protects narrower read-only configured root & live reconciliation revokes removed roots", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    await fx.setSettings({
+      preconfiguredRoots: [{ path: fx.siblingDir, label: "RO Assets", mode: "read" }],
+    });
+    const opened = await fx.service.openSession("wks_demo");
+    // Grant broader parentDir as WRITABLE
+    await fx.service.roots.grantRoot(opened.session, fx.parentDir, "write");
+
+    // Inside narrower read-only configured root, writes MUST STILL BE DENIED!
+    const roDir = await fx.service.fs.resolvePath(opened.session, fx.siblingDir);
+    assert.equal(roDir.status, "ok");
+    assert.equal(roDir.directory?.mode, "read");
+
+    const blockedWrite = await fx.service.fs.createEntry({
+      session: opened.session,
+      parent: roDir.directory!.dir,
+      kind: "file",
+      name: "nope.txt",
+      op: randomUUID(),
+    });
+    assert.equal(blockedWrite.status, "conflict");
+    assert.equal(blockedWrite.conflict?.code, "boundary_denied");
+
+    // Live reconciliation: remove configured root and revoke parent -> handle becomes unusable
+    const parentGrant = opened.roots.concat(fx.service.roots.listSessionRoots(opened.session)).find((r) => r.origin === "granted");
+    if (parentGrant) {
+      await fx.service.roots.revokeRoot(opened.session, parentGrant.rootId);
+    }
+    await fx.setSettings({ preconfiguredRoots: [] });
+    await assert.rejects(
+      () =>
+        fx.service.fs.listDirectory({
+          session: opened.session,
+          dir: roDir.directory!.dir,
+          limit: 10,
+          hidden: false,
+          sort: "name",
+          direction: "asc",
+        }),
+      /invalid|revoked/i,
+    );
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("create, rename, self-replace safety, protected ancestor check, trash restore, and two-step purge", async () => {
   const fx = await createIsolatedFixture();
   try {
     const opened = await fx.service.openSession("wks_demo");
@@ -134,10 +211,49 @@ test("create, rename with revision guard, trash put/restore collision keepBoth, 
     assert.equal(createdReplay.status, "committed");
     assert.equal(createdReplay.entry?.name, "notes.txt");
 
+    // Self-copy and self-move under `replace` MUST NOT delete the source file!
+    await writeFile(join(fx.wsDir, "notes.txt"), "precious-content", "utf8");
+    const selfCopy = await fx.service.jobs.startCopyOrMove({
+      mode: "copy",
+      session: opened.session,
+      entries: [created1.entry.id],
+      destination: opened.initialDir.dir,
+      policy: "replace",
+      op: randomUUID(),
+    });
+    let st = fx.service.jobs.getStatus({ session: opened.session, jobId: selfCopy.jobId, limit: 50 });
+    for (let i = 0; i < 40 && st.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      st = fx.service.jobs.getStatus({ session: opened.session, jobId: selfCopy.jobId, limit: 50 });
+    }
+    assert.equal(st.status, "completed");
+    assert.equal(await readFile(join(fx.wsDir, "notes.txt"), "utf8"), "precious-content");
+
+    // Ancestor directory containing workspace + $DATA_DIR MUST be protected from trashing!
+    await fx.service.roots.grantRoot(opened.session, fx.root, "write");
+    const rootRes = await fx.service.fs.resolvePath(opened.session, fx.root);
+    const rootList = await fx.service.fs.listDirectory({
+      session: opened.session,
+      dir: rootRes.directory!.dir,
+      limit: 50,
+      hidden: true,
+      sort: "name",
+      direction: "asc",
+    });
+    const projectsEntry = rootList.items.find((i) => i.name === "projects")!;
+    const trashAncestor = await fx.service.trash.put({
+      session: opened.session,
+      entries: [{ entry: projectsEntry.id, expectedRev: projectsEntry.revision }],
+      op: randomUUID(),
+    });
+    assert.equal(trashAncestor.trashed.length, 0);
+    assert.equal(trashAncestor.conflicts[0]?.code, "protected_path");
+
     // Rename rejects stale revision, succeeds with current revision
+    const refreshed = await fx.service.fs.statEntry(opened.session, created1.entry.id);
     const staleRename = await fx.service.fs.renameEntry({
       session: opened.session,
-      entry: created1.entry.id,
+      entry: refreshed.entry.id,
       expectedRev: "0:0:0",
       name: "notes-v2.txt",
       op: randomUUID(),
@@ -147,24 +263,15 @@ test("create, rename with revision guard, trash put/restore collision keepBoth, 
 
     const renamed = await fx.service.fs.renameEntry({
       session: opened.session,
-      entry: created1.entry.id,
-      expectedRev: created1.entry.revision,
+      entry: refreshed.entry.id,
+      expectedRev: refreshed.entry.revision,
       name: "notes-v2.txt",
       op: randomUUID(),
     });
     assert.equal(renamed.status, "committed");
     assert.equal(renamed.entry?.name, "notes-v2.txt");
 
-    // Protected workspace root cannot be trashed
-    const protectTrash = await fx.service.trash.put({
-      session: opened.session,
-      entries: [{ entry: opened.initialDir.dir, expectedRev: "any" }],
-      op: randomUUID(),
-    });
-    assert.equal(protectTrash.trashed.length, 0);
-    assert.equal(protectTrash.conflicts[0]?.code, "protected_path");
-
-    // Move renamed file to trash, create colliding file with same name, restore -> keepBoth preserves both
+    // Move renamed file to trash, create colliding file, restore keepBoth preserves both
     await writeFile(join(fx.wsDir, "notes-v2.txt"), "original-trashed-body", "utf8");
     const refreshedStat = await fx.service.fs.statEntry(opened.session, renamed.entry!.id);
     const trashed = await fx.service.trash.put({
@@ -192,14 +299,13 @@ test("create, rename with revision guard, trash put/restore collision keepBoth, 
       entries: [{ entry: restored.entry!.id, expectedRev: restored.entry!.revision }],
       op: randomUUID(),
     });
-    assert.equal(trashed2.trashed.length, 1);
-
     const preview = await fx.service.trash.previewPurge({
       session: opened.session,
       trashIds: [trashed2.trashed[0].trashId],
       all: false,
     });
     assert.equal(preview.count, 1);
+    assert.equal(preview.hasUnknownSizes, false);
 
     const purged = await fx.service.trash.purge({
       session: opened.session,
@@ -223,12 +329,16 @@ test("create, rename with revision guard, trash put/restore collision keepBoth, 
   }
 });
 
-test("symlinks outside authorized root are marked outside and never followed by recursive search", async () => {
-  if (process.platform === "win32") return; // Symlink creation requires elevated privileges on Windows CI
+test("outside symlinks (and Windows junctions) cannot escape via search.start or listing, and return canonical grantTargetDir", async () => {
   const fx = await createIsolatedFixture();
   try {
-    await symlink(fx.outsideDir, join(fx.wsDir, "escape-link"));
-    await symlink(join(fx.wsDir, "does-not-exist"), join(fx.wsDir, "broken-link"));
+    // On Windows, `junction` requires NO elevated admin privileges so this runs on ALL 4 OS runners!
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(fx.outsideDir, join(fx.wsDir, "escape-link"), linkType);
+
+    if (process.platform !== "win32") {
+      await symlink(join(fx.wsDir, "does-not-exist"), join(fx.wsDir, "broken-link"));
+    }
 
     const opened = await fx.service.openSession("wks_demo");
     const listed = await fx.service.fs.listDirectory({
@@ -241,13 +351,33 @@ test("symlinks outside authorized root are marked outside and never followed by 
     });
 
     const escapeEntry = listed.items.find((i) => i.name === "escape-link");
-    const brokenEntry = listed.items.find((i) => i.name === "broken-link");
     assert.equal(escapeEntry?.kind, "link");
     assert.equal(escapeEntry?.linkTargetKind, "outside");
-    assert.equal(brokenEntry?.kind, "link");
-    assert.equal(brokenEntry?.linkTargetKind, "broken");
 
-    // Recursive search must NOT descend into escape-link to find secret.txt
+    if (process.platform !== "win32") {
+      const brokenEntry = listed.items.find((i) => i.name === "broken-link");
+      assert.equal(brokenEntry?.kind, "link");
+      assert.equal(brokenEntry?.linkTargetKind, "broken");
+    }
+
+    // entry.stat returns the canonical grantTargetDir for the outside directory link
+    const stEntry = await fx.service.fs.statEntry(opened.session, escapeEntry!.id);
+    assert.equal(stEntry.grantTargetDir, await realpath(fx.outsideDir));
+
+    // Starting recursive search DIRECTLY on the outside symlink MUST BE REJECTED!
+    await assert.rejects(
+      () =>
+        fx.service.jobs.startSearch({
+          session: opened.session,
+          dir: escapeEntry!.id,
+          query: "secret",
+          hidden: true,
+          op: randomUUID(),
+        }),
+      /outside|symlink|denied|authorized/i,
+    );
+
+    // Recursive search from workspace root must NOT descend into escape-link to find secret.txt
     const { jobId } = await fx.service.jobs.startSearch({
       session: opened.session,
       dir: opened.initialDir.dir,

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, open, readdir, rm } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { finished } from "node:stream/promises";
 
 const BLOCK_SIZE = 512;
 
@@ -43,7 +44,7 @@ function createUstarHeader(input: {
   writeOctal(header, 116, 8, 0);
   writeOctal(header, 124, 12, input.size);
   writeOctal(header, 136, 12, input.mtimeSec);
-  header.fill(0x20, 148, 156); // checksum placeholder
+  header.fill(0x20, 148, 156);
   header.write(input.typeFlag, 156, 1, "ascii");
   header.write("ustar\0", 257, 6, "ascii");
   header.write("00", 263, 2, "ascii");
@@ -54,8 +55,7 @@ function createUstarHeader(input: {
   for (let i = 0; i < BLOCK_SIZE; i += 1) {
     checksum += header[i];
   }
-  const chk = checksum.toString(8).padStart(6, "0");
-  header.write(chk, 148, 6, "ascii");
+  header.write(checksum.toString(8).padStart(6, "0"), 148, 6, "ascii");
   header[154] = 0;
   header[155] = 0x20;
   return header;
@@ -69,8 +69,9 @@ export interface TarArchiveResult {
 }
 
 /**
- * Streams a directory into a POSIX ustar `.tar` file with relative paths and explicit empty
- * directories. Never follows symbolic links and skips non-regular special files (FIFOs/sockets/devices).
+ * Streams a directory into a POSIX ustar `.tar` file with a single persistent stream-error
+ * lifecycle, zero listener leaks, AbortSignal cancellation, mount-boundary respect,
+ * and private-path exclusion. Never follows symlinks or writes special files.
  */
 export async function createDirectoryTarArchive(input: {
   sourceDir: string;
@@ -79,14 +80,39 @@ export async function createDirectoryTarArchive(input: {
   maxEntries: number;
   maxBytes: number;
   maxDepth: number;
+  shouldExclude?: (absPath: string, name: string) => boolean;
+  signal?: AbortSignal;
 }): Promise<TarArchiveResult> {
   const hash = createHash("sha256");
   const out = createWriteStream(input.outputPath, { flags: "wx", mode: 0o600 });
+
+  let streamError: Error | null = null;
+  let drainReject: ((err: Error) => void) | null = null;
+  const onError = (err: Error) => {
+    streamError = err;
+    if (drainReject) {
+      const reject = drainReject;
+      drainReject = null;
+      reject(err);
+    }
+  };
+  // Attach persistent error handler immediately upon stream creation to prevent unhandled errors.
+  out.on("error", onError);
+  const donePromise = finished(out).catch((err) => {
+    streamError = err instanceof Error ? err : new Error(String(err));
+  });
+
   let totalSize = 0;
   let entryCount = 0;
   let skippedSpecialCount = 0;
 
+  function checkCancelledOrErrored(): void {
+    if (streamError) throw streamError;
+    if (input.signal?.aborted) throw new Error("Archive preparation cancelled");
+  }
+
   async function writeChunk(chunk: Buffer): Promise<void> {
+    checkCancelledOrErrored();
     totalSize += chunk.byteLength;
     if (totalSize > input.maxBytes) {
       throw new Error(`Archive exceeds staged transfer limit (${input.maxBytes} bytes)`);
@@ -94,39 +120,54 @@ export async function createDirectoryTarArchive(input: {
     hash.update(chunk);
     if (!out.write(chunk)) {
       await new Promise<void>((resolve, reject) => {
-        out.once("drain", resolve);
-        out.once("error", reject);
+        if (streamError) {
+          reject(streamError);
+          return;
+        }
+        const onDrain = () => {
+          drainReject = null;
+          resolve();
+        };
+        drainReject = (err) => {
+          out.removeListener("drain", onDrain);
+          reject(err);
+        };
+        out.once("drain", onDrain);
       });
     }
+    checkCancelledOrErrored();
   }
 
   async function writeDirectoryEntry(relPath: string, mtimeSec: number, mode: number): Promise<void> {
     const dirName = relPath.endsWith("/") ? relPath : `${relPath}/`;
-    const header = createUstarHeader({
-      relPath: dirName,
-      size: 0,
-      mtimeSec,
-      mode: mode || 0o755,
-      typeFlag: "5",
-    });
-    await writeChunk(header);
+    await writeChunk(
+      createUstarHeader({
+        relPath: dirName,
+        size: 0,
+        mtimeSec,
+        mode: mode || 0o755,
+        typeFlag: "5",
+      }),
+    );
   }
 
   async function writeFileEntry(absPath: string, relPath: string, size: number, mtimeSec: number, mode: number): Promise<void> {
-    const header = createUstarHeader({
-      relPath,
-      size,
-      mtimeSec,
-      mode: mode || 0o644,
-      typeFlag: "0",
-    });
-    await writeChunk(header);
+    await writeChunk(
+      createUstarHeader({
+        relPath,
+        size,
+        mtimeSec,
+        mode: mode || 0o644,
+        typeFlag: "0",
+      }),
+    );
     const handle = await open(absPath, "r");
     try {
       const buf = Buffer.allocUnsafe(64 * 1024);
       let remaining = size;
       let offset = 0;
       while (remaining > 0) {
+        checkCancelledOrErrored();
         const toRead = Math.min(buf.byteLength, remaining);
         const { bytesRead } = await handle.read(buf, 0, toRead, offset);
         if (bytesRead === 0) {
@@ -141,16 +182,24 @@ export async function createDirectoryTarArchive(input: {
         await writeChunk(Buffer.alloc(pad, 0));
       }
     } finally {
-      await handle.close();
+      await handle.close().catch(() => {});
     }
   }
 
+  const rootStat = await lstat(input.sourceDir);
+  const rootDev = rootStat.dev;
+
   async function walk(absDir: string, relDir: string, depth: number): Promise<void> {
+    checkCancelledOrErrored();
     if (depth > input.maxDepth) {
       throw new Error(`Directory exceeds maximum archive depth (${input.maxDepth})`);
     }
     const dirStat = await lstat(absDir);
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+    if (dirStat.dev !== rootDev) {
+      skippedSpecialCount += 1;
+      return;
+    }
     entryCount += 1;
     if (entryCount > input.maxEntries) {
       throw new Error(`Directory exceeds maximum archive entry limit (${input.maxEntries})`);
@@ -159,7 +208,9 @@ export async function createDirectoryTarArchive(input: {
 
     const names = (await readdir(absDir)).sort((a, b) => a.localeCompare(b));
     for (const name of names) {
+      checkCancelledOrErrored();
       const childAbs = join(absDir, name);
+      if (input.shouldExclude?.(childAbs, name)) continue;
       const childRel = posix.join(relDir, name);
       const st = await lstat(childAbs);
       if (st.isSymbolicLink()) {
@@ -181,13 +232,29 @@ export async function createDirectoryTarArchive(input: {
   }
 
   try {
-    await walk(input.sourceDir, input.rootFolderName, 0);
-    // Two 512-byte zero blocks terminate a POSIX tar archive.
-    await writeChunk(Buffer.alloc(BLOCK_SIZE * 2, 0));
+    // Wait for stream open before walking so unwritable destination paths fail deterministically.
     await new Promise<void>((resolve, reject) => {
-      out.end(() => resolve());
-      out.once("error", reject);
+      if (streamError) {
+        reject(streamError);
+        return;
+      }
+      const onOpen = () => {
+        drainReject = null;
+        resolve();
+      };
+      drainReject = (err) => {
+        out.removeListener("open", onOpen);
+        reject(err);
+      };
+      out.once("open", onOpen);
     });
+
+    await walk(input.sourceDir, input.rootFolderName, 0);
+    await writeChunk(Buffer.alloc(BLOCK_SIZE * 2, 0));
+    out.end();
+    await donePromise;
+    if (streamError) throw streamError;
+
     return {
       totalSize,
       sha256: hash.digest("hex"),
@@ -196,6 +263,10 @@ export async function createDirectoryTarArchive(input: {
     };
   } catch (error) {
     out.destroy();
+    await donePromise;
+    await rm(input.outputPath, { force: true }).catch(() => {});
     throw error;
+  } finally {
+    out.removeListener("error", onError);
   }
 }

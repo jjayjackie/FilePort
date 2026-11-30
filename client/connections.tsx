@@ -10,7 +10,6 @@ import {
   Icon,
   ScrollView,
   SettingsCard,
-  SettingsInput,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
@@ -18,7 +17,7 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   desktopOpen,
@@ -39,23 +38,28 @@ import {
   type DiscoveredMount,
   type HostCapabilities,
   type MountMapping,
+  type MountProtocol,
+  type PlatformFlavor,
 } from "../shared/schemas";
 import { randomHexClient, randomUuidClient } from "./crypto";
 import { messages } from "./messages";
 import { Badge, Banner, Button, Divider, useText } from "./ui";
 import {
-  clearPairedSecret,
+  clearPairedCredential,
   consumePendingHandoffRequest,
   createDesktopProof,
   getOrCreateDeviceId,
-  readPairedSecret,
-  savePairedSecret,
+  peekPendingHandoffRequest,
+  readPairedCredential,
+  savePairedCredential,
+  updatePairedEpoch,
   type DesktopHandoffRequest,
 } from "./web";
 
 /**
- * Global Connections screen: pairs the local desktop host, inspects OS mounts,
- * edits persistent remote-to-local mount mappings, and confirms desktop handoff requests.
+ * Global Connections screen: pairs the local desktop host via an out-of-band local verification
+ * file (`pairing-code.txt`), inspects active OS mounts, manages persistent remote-to-local mount
+ * mappings (including in-place edits), and confirms desktop handoff requests locally on L.
  */
 export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   const { t } = useTranslation(messages);
@@ -78,42 +82,80 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
 
   const deviceId = getOrCreateDeviceId();
   const [paired, setPaired] = useState(false);
+  const [serverPaired, setServerPaired] = useState(false);
   const [pairedAt, setPairedAt] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null);
-  const [challenge, setChallenge] = useState<{ challengeId: string; challengeCode: string } | null>(null);
+  const [challenge, setChallenge] = useState<{
+    challengeId: string;
+    challengeFilePath: string;
+    purpose: "pair" | "revoke";
+  } | null>(null);
   const [codeInput, setCodeInput] = useState("");
   const [mounts, setMounts] = useState<DiscoveredMount[]>([]);
   const [mappings, setMappings] = useState<MountMapping[]>([]);
   const [mappingsRevision, setMappingsRevision] = useState("rev-0-empty");
   const [busy, setBusy] = useState(false);
 
-  // Mapping editor fields
+  // Mapping editor fields (supports both add & in-place edit preserving protocol/flavor/identity)
+  const [editingMappingId, setEditingMappingId] = useState<string | null>(null);
+  const [editingEnabled, setEditingEnabled] = useState(true);
   const [remoteHostId, setRemoteHostId] = useState("");
   const [remoteHostLabel, setRemoteHostLabel] = useState("");
   const [remotePrefix, setRemotePrefix] = useState("/");
+  const [remoteFlavor, setRemoteFlavor] = useState<PlatformFlavor>("posix");
   const [localPrefix, setLocalPrefix] = useState("");
+  const [protocol, setProtocol] = useState<MountProtocol>("sshfs");
+  const [mountIdentity, setMountIdentity] = useState<string | null>(null);
   const [sshHost, setSshHost] = useState("");
   const [sshUser, setSshUser] = useState("");
   const [sshPort, setSshPort] = useState("22");
 
-  // Pending desktop handoff request (via URL param `req` or manual pasteable locator)
+  // Pending desktop handoff request (verified against active host BEFORE consumption!)
+  const [wrongHostTarget, setWrongHostTarget] = useState<string | null>(null);
   const [handoffReq, setHandoffReq] = useState<DesktopHandoffRequest | null>(null);
   const [resolvedHandoff, setResolvedHandoff] = useState<DesktopResolveResult | null>(null);
+  const [resolvingHandoff, setResolvingHandoff] = useState(false);
   const [manualLocator, setManualLocator] = useState("");
+  const resolveGenRef = useRef(0);
+
+  const resetMappingForm = () => {
+    setEditingMappingId(null);
+    setEditingEnabled(true);
+    setRemoteHostId("");
+    setRemoteHostLabel("");
+    setRemotePrefix("/");
+    setRemoteFlavor("posix");
+    setLocalPrefix("");
+    setProtocol("sshfs");
+    setMountIdentity(null);
+    setSshHost("");
+    setSshUser("");
+    setSshPort("22");
+  };
 
   const refreshPairingAndData = useCallback(async () => {
     setBusy(true);
     try {
       const status = await callPairStatus({ deviceId });
-      const hasLocalSecret = Boolean(readPairedSecret(host.id));
-      const isEffectivelyPaired = status.paired && hasLocalSecret;
-      setPaired(isEffectivelyPaired);
+      setServerPaired(status.paired);
       setPairedAt(status.pairedAt);
       setCapabilities(status.capabilities);
 
+      if (status.paired) {
+        updatePairedEpoch(host.id, status.hostInstanceId, status.epoch);
+      }
+
+      const localCred = readPairedCredential(host.id);
+      const isEffectivelyPaired =
+        status.paired &&
+        Boolean(localCred) &&
+        localCred?.hostInstanceId === status.hostInstanceId;
+      setPaired(isEffectivelyPaired);
+
       if (isEffectivelyPaired) {
-        const discoverProof = createDesktopProof(host.id, "mounts.discover");
-        const listProof = createDesktopProof(host.id, "mapping.list");
+        const discoverPayload = { forceRefresh: false };
+        const discoverProof = createDesktopProof(host.id, "mounts.discover", discoverPayload);
+        const listProof = createDesktopProof(host.id, "mapping.list", {});
         if (discoverProof && listProof) {
           const [mRes, mapRes] = await Promise.all([
             callMountsDiscover({ proof: discoverProof, forceRefresh: false }),
@@ -138,36 +180,65 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     void refreshPairingAndData();
   }, [refreshPairingAndData]);
 
-  // Consume expiring handoff request ID passed via screen URL params.
+  // Peek at handoff request FIRST and check destination host BEFORE consuming it!
   useEffect(() => {
     const reqId = params.req;
     if (!reqId) return;
-    const req = consumePendingHandoffRequest(reqId);
-    if (req) setHandoffReq(req);
-  }, [params.req]);
+    const peeked = peekPendingHandoffRequest(reqId);
+    if (!peeked) return;
+    if (peeked.desktopHostId !== host.id) {
+      setWrongHostTarget(peeked.desktopHostId);
+      setHandoffReq(null);
+      setResolvedHandoff(null);
+      return;
+    }
+    const consumed = consumePendingHandoffRequest(reqId, host.id);
+    if (consumed.status === "consumed") {
+      resolveGenRef.current += 1;
+      setWrongHostTarget(null);
+      setResolvedHandoff(null);
+      setHandoffReq(consumed.request);
+    }
+  }, [host.id, params.req]);
 
   const resolveHandoffRequest = useCallback(
-    async (req: DesktopHandoffRequest, preferredLocalPath?: string) => {
-      const proof = createDesktopProof(host.id, "desktop.resolve");
+    async (
+      req: DesktopHandoffRequest,
+      options: { preferredMappingId?: string; preferredLocalPath?: string } = {},
+    ) => {
+      const gen = ++resolveGenRef.current;
+      // Clear any previous token IMMEDIATELY so stale tokens can never be confirmed while loading!
+      setResolvedHandoff(null);
+      setResolvingHandoff(true);
+
+      const payload = {
+        remoteHostId: req.remoteHostId,
+        remoteHostInstanceId: req.remoteHostInstanceId,
+        remoteHostName: req.remoteHostName,
+        remotePath: req.remotePath,
+        remoteFlavor: req.remoteFlavor,
+        action: req.action,
+        preferredMappingId: options.preferredMappingId,
+        preferredLocalPath: options.preferredLocalPath,
+      };
+      const proof = createDesktopProof(host.id, "desktop.resolve", payload);
       if (!proof) {
+        setResolvingHandoff(false);
         toast.error(t("connections.pairMissing"));
         return;
       }
       try {
-        const res = await callDesktopResolve({
-          proof,
-          desktopHostId: host.id,
-          remoteHostId: req.remoteHostId,
-          remoteHostName: req.remoteHostName,
-          remotePath: req.remotePath,
-          remoteFlavor: req.remoteFlavor,
-          entryKind: req.entryKind,
-          action: req.action,
-          preferredLocalPath,
-        });
+        const res = await callDesktopResolve({ proof, ...payload });
+        if (gen !== resolveGenRef.current) return;
         setResolvedHandoff(res);
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
+        if (gen === resolveGenRef.current) {
+          toast.error(error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        if (gen === resolveGenRef.current) {
+          setResolvingHandoff(false);
+        }
       }
     },
     [callDesktopResolve, host.id, t, toast],
@@ -179,12 +250,21 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     }
   }, [handoffReq, paired, resolveHandoffRequest]);
 
-  const handleStartPair = async () => {
+  const handleStartPair = async (purpose: "pair" | "revoke" = "pair") => {
     setBusy(true);
     try {
-      const started = await callPairBegin({ deviceId, deviceLabel: "Paseo Client" });
-      setChallenge({ challengeId: started.challengeId, challengeCode: started.challengeCode });
-      setCodeInput(started.challengeCode);
+      const started = await callPairBegin({
+        deviceId,
+        deviceLabel: "Paseo Client",
+        purpose,
+      });
+      // Code is NEVER returned over RPC; user reads it from started.challengeFilePath on this desktop!
+      setChallenge({
+        challengeId: started.challengeId,
+        challengeFilePath: started.challengeFilePath,
+        purpose,
+      });
+      setCodeInput("");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -192,20 +272,42 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     }
   };
 
-  const handleFinishPair = async () => {
-    if (!challenge) return;
+  const handleFinishChallenge = async () => {
+    if (!challenge || !codeInput.trim()) return;
     setBusy(true);
     try {
+      if (challenge.purpose === "revoke") {
+        await callPairRevoke({
+          deviceId,
+          challengeId: challenge.challengeId,
+          challengeCode: codeInput.trim(),
+        });
+        clearPairedCredential(host.id);
+        setChallenge(null);
+        setCodeInput("");
+        setPaired(false);
+        setServerPaired(false);
+        setMounts([]);
+        setMappings([]);
+        toast.show(t("connections.unpairedBadge"), { variant: "info" });
+        return;
+      }
+
       const secret = randomHexClient(32);
       const res = await callPairFinish({
         challengeId: challenge.challengeId,
-        challengeCode: codeInput,
+        challengeCode: codeInput.trim(),
         deviceId,
         deviceLabel: "Paseo Client",
         deviceSecret: secret,
+        replaceExisting: serverPaired,
       });
       if (res.paired) {
-        savePairedSecret(host.id, secret);
+        savePairedCredential(host.id, {
+          secret,
+          hostInstanceId: res.hostInstanceId,
+          epoch: res.epoch,
+        });
         setChallenge(null);
         setCodeInput("");
         if (deviceSettings.status === "ready" && !deviceSettings.values.preferredDesktopHostId) {
@@ -225,11 +327,18 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const handleRevokePair = async () => {
+    const proof = createDesktopProof(host.id, "desktop.pair.revoke", { deviceId });
+    if (!proof) {
+      // No local secret in this browser session -> initiate local file-verified recovery revoke.
+      await handleStartPair("revoke");
+      return;
+    }
     setBusy(true);
     try {
-      await callPairRevoke({ deviceId });
-      clearPairedSecret(host.id);
+      await callPairRevoke({ deviceId, proof });
+      clearPairedCredential(host.id);
       setPaired(false);
+      setServerPaired(false);
       setMounts([]);
       setMappings([]);
       toast.show(t("connections.unpairedBadge"), { variant: "info" });
@@ -241,7 +350,8 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const handleForceDiscover = async () => {
-    const proof = createDesktopProof(host.id, "mounts.discover");
+    const payload = { forceRefresh: true };
+    const proof = createDesktopProof(host.id, "mounts.discover", payload);
     if (!proof) return;
     setBusy(true);
     try {
@@ -255,47 +365,65 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const prefillFromMount = (mount: DiscoveredMount) => {
-    setLocalPrefix(mount.localMountpoint);
+    // Carry actual discovered protocol, identity, and local mountpoint — NEVER auto-guess remoteHostId!
+    setEditingMappingId(null);
+    setEditingEnabled(true);
+    setLocalPrefix(mount.localMountpoint ?? "");
     setRemotePrefix(mount.remotePrefix || "/");
-    if (mount.remoteHost) setSshHost(mount.remoteHost);
-    if (mount.remoteUser) setSshUser(mount.remoteUser);
-    if (mount.remotePort) setSshPort(String(mount.remotePort));
-    const otherHost = hosts.find((h) => h.serverId !== host.id);
-    if (otherHost && !remoteHostId) {
-      setRemoteHostId(otherHost.serverId);
-      setRemoteHostLabel(otherHost.label);
-    }
+    setProtocol(mount.protocol);
+    setMountIdentity(mount.mountId);
+    setRemoteFlavor("posix");
+    setSshHost(mount.remoteHost ?? "");
+    setSshUser(mount.remoteUser ?? "");
+    setSshPort(mount.remotePort ? String(mount.remotePort) : "22");
+  };
+
+  const loadMappingForEdit = (item: MountMapping) => {
+    setEditingMappingId(item.id);
+    setEditingEnabled(item.enabled);
+    setRemoteHostId(item.remoteHostId);
+    setRemoteHostLabel(item.remoteHostLabel);
+    setRemotePrefix(item.remotePrefix);
+    setRemoteFlavor(item.remoteFlavor);
+    setLocalPrefix(item.localPrefix);
+    setProtocol(item.protocol);
+    setMountIdentity(item.mountIdentity);
+    setSshHost(item.sshHost ?? "");
+    setSshUser(item.sshUser ?? "");
+    setSshPort(item.sshPort ? String(item.sshPort) : "22");
   };
 
   const handleSaveMapping = async () => {
     if (!remoteHostId.trim() || !remotePrefix.trim() || !localPrefix.trim()) return;
-    const proof = createDesktopProof(host.id, "mapping.save");
+    const parsedPort = Number.parseInt(sshPort, 10);
+    const mapping: MountMapping = {
+      id: editingMappingId ?? randomUuidClient(),
+      desktopHostId: host.id,
+      remoteHostId: remoteHostId.trim(),
+      remoteHostLabel: remoteHostLabel.trim() || remoteHostId.trim(),
+      remotePrefix: remotePrefix.trim(),
+      remoteFlavor,
+      localPrefix: localPrefix.trim(),
+      protocol,
+      mountIdentity,
+      sshHost: sshHost.trim() || null,
+      sshUser: sshUser.trim() || null,
+      sshPort: Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : null,
+      enabled: editingMappingId ? editingEnabled : true,
+    };
+    const payload = { expectedRevision: mappingsRevision, mapping };
+    const proof = createDesktopProof(host.id, "mapping.save", payload);
     if (!proof) return;
+
     setBusy(true);
     try {
-      const parsedPort = Number.parseInt(sshPort, 10);
-      const mapping: MountMapping = {
-        id: randomUuidClient(),
-        desktopHostId: host.id,
-        remoteHostId: remoteHostId.trim(),
-        remoteHostLabel: remoteHostLabel.trim() || remoteHostId.trim(),
-        remotePrefix: remotePrefix.trim(),
-        remoteFlavor: "posix",
-        localPrefix: localPrefix.trim(),
-        protocol: "sshfs",
-        mountIdentity: null,
-        sshHost: sshHost.trim() || null,
-        sshUser: sshUser.trim() || null,
-        sshPort: Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : null,
-        enabled: true,
-      };
-      const res = await callMappingSave({ proof, expectedRevision: mappingsRevision, mapping });
+      const res = await callMappingSave({ proof, ...payload });
       setMappings(res.mappings);
       setMappingsRevision(res.revision);
       if (res.status === "conflict") {
         toast.error(res.error ?? "Revision conflict");
       } else {
-        setLocalPrefix("");
+        resetMappingForm();
         toast.show(t("settings.saved"), { variant: "success" });
       }
     } catch (error) {
@@ -306,36 +434,51 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const handleToggleMapping = async (item: MountMapping) => {
-    const proof = createDesktopProof(host.id, "mapping.save");
+    const updated: MountMapping = { ...item, enabled: !item.enabled };
+    const payload = { expectedRevision: mappingsRevision, mapping: updated };
+    const proof = createDesktopProof(host.id, "mapping.save", payload);
     if (!proof) return;
-    const res = await callMappingSave({
-      proof,
-      expectedRevision: mappingsRevision,
-      mapping: { ...item, enabled: !item.enabled },
-    });
-    setMappings(res.mappings);
-    setMappingsRevision(res.revision);
+    try {
+      const res = await callMappingSave({ proof, ...payload });
+      setMappings(res.mappings);
+      setMappingsRevision(res.revision);
+      if (res.status === "conflict" && res.error) toast.error(res.error);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const handleRemoveMapping = async (mappingId: string) => {
-    const proof = createDesktopProof(host.id, "mapping.remove");
+    const payload = { expectedRevision: mappingsRevision, mappingId };
+    const proof = createDesktopProof(host.id, "mapping.remove", payload);
     if (!proof) return;
-    const res = await callMappingRemove({ proof, expectedRevision: mappingsRevision, mappingId });
-    setMappings(res.mappings);
-    setMappingsRevision(res.revision);
+    try {
+      const res = await callMappingRemove({ proof, ...payload });
+      setMappings(res.mappings);
+      setMappingsRevision(res.revision);
+      if (editingMappingId === mappingId) resetMappingForm();
+      if (res.status === "conflict" && res.error) toast.error(res.error);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const handleConfirmDesktopOpen = async () => {
-    if (!resolvedHandoff?.actionToken) return;
-    const proof = createDesktopProof(host.id, "desktop.open");
+    if (resolvingHandoff || !resolvedHandoff?.actionToken) return;
+    const payload = { actionToken: resolvedHandoff.actionToken };
+    const proof = createDesktopProof(host.id, "desktop.open", payload);
     if (!proof) return;
+    setBusy(true);
     try {
       const res = await callDesktopOpen({ proof, actionToken: resolvedHandoff.actionToken });
       toast.show(`${res.targetLabel}: ${res.detail ?? ""}`, { variant: "success" });
+      resolveGenRef.current += 1;
       setHandoffReq(null);
       setResolvedHandoff(null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -349,6 +492,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           requestId: randomUuidClient(),
           desktopHostId: host.id,
           remoteHostId: parsed.remoteHostId,
+          remoteHostInstanceId: parsed.remoteHostInstanceId,
           remoteHostName: parsed.remoteHostName ?? parsed.remoteHostId,
           remotePath: parsed.remotePath,
           remoteFlavor: parsed.remoteFlavor ?? "posix",
@@ -357,12 +501,14 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           createdAtMs: Date.now(),
           expiresAtMs: Date.now() + 60_000,
         };
+        resolveGenRef.current += 1;
+        setWrongHostTarget(null);
+        setResolvedHandoff(null);
         setHandoffReq(req);
         setManualLocator("");
         return;
       }
     } catch {
-      // Allow `remoteHostId:/path/to/file` shorthand.
       const idx = raw.indexOf(":");
       if (idx > 0) {
         const req: DesktopHandoffRequest = {
@@ -377,16 +523,23 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           createdAtMs: Date.now(),
           expiresAtMs: Date.now() + 60_000,
         };
+        resolveGenRef.current += 1;
+        setWrongHostTarget(null);
+        setResolvedHandoff(null);
         setHandoffReq(req);
         setManualLocator("");
       }
     }
   };
 
+  const otherHosts = hosts.filter((h) => h.serverId !== host.id);
+  const wrongHostLabel =
+    wrongHostTarget ? hosts.find((h) => h.serverId === wrongHostTarget)?.label ?? wrongHostTarget : null;
+
   return (
     <ScrollView style={{ flex: 1, backgroundColor: c.surface0 }} contentContainerStyle={{ padding: 16, gap: 16 }}>
       <View style={{ gap: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <Text style={tx.title}>{t("app.connectionsTitle")}</Text>
           <Badge theme={theme} label={host.label} tone="accent" icon="Server" />
           <Badge
@@ -397,6 +550,15 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         </View>
         <Text style={tx.muted}>{t("connections.subtitle")}</Text>
       </View>
+
+      {wrongHostLabel ? (
+        <Banner
+          theme={theme}
+          tone="warning"
+          icon="AlertTriangle"
+          message={t("connections.handoffWrongHost", { targetHost: wrongHostLabel })}
+        />
+      ) : null}
 
       {handoffReq ? (
         <View
@@ -409,7 +571,10 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
             gap: 8,
           }}
         >
-          <Text style={tx.title}>{t("connections.handoffTitle")}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text style={[tx.title, { flex: 1 }]}>{t("connections.handoffTitle")}</Text>
+            <Badge theme={theme} label={handoffReq.action} tone="accent" />
+          </View>
           <Text style={tx.body}>
             {t("connections.handoffBody", {
               desktopHost: host.label,
@@ -417,7 +582,9 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
               remotePath: handoffReq.remotePath,
             })}
           </Text>
-          {resolvedHandoff?.status === "matched" ? (
+          {resolvingHandoff ? (
+            <Text style={tx.muted}>{t("common.loading")}</Text>
+          ) : resolvedHandoff?.status === "matched" ? (
             <>
               {resolvedHandoff.resolvedLocalPath ? (
                 <Text style={tx.mono}>
@@ -435,6 +602,8 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   label={t("connections.handoffConfirm")}
                   icon="ExternalLink"
                   variant="primary"
+                  busy={busy}
+                  disabled={resolvingHandoff || !resolvedHandoff.actionToken}
                   onPress={() => void handleConfirmDesktopOpen()}
                 />
                 <Button
@@ -442,6 +611,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   label={t("dialogs.cancel")}
                   variant="ghost"
                   onPress={() => {
+                    resolveGenRef.current += 1;
                     setHandoffReq(null);
                     setResolvedHandoff(null);
                   }}
@@ -453,11 +623,16 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
               <Text style={tx.muted}>{t("connections.handoffAmbiguous")}</Text>
               {resolvedHandoff.candidates.map((cand) => (
                 <Button
-                  key={cand.localPath}
+                  key={`${cand.mappingId ?? cand.source}:${cand.localPath}`}
                   theme={theme}
                   label={`${cand.label} → ${cand.localPath}`}
                   compact
-                  onPress={() => void resolveHandoffRequest(handoffReq, cand.localPath)}
+                  onPress={() =>
+                    void resolveHandoffRequest(handoffReq, {
+                      preferredMappingId: cand.mappingId ?? undefined,
+                      preferredLocalPath: cand.localPath,
+                    })
+                  }
                 />
               ))}
             </View>
@@ -498,7 +673,9 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         ) : null}
         {paired ? (
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text style={tx.monoMuted}>{pairedAt ? `Paired · ${pairedAt}` : host.id}</Text>
+            <Text style={tx.monoMuted}>
+              {pairedAt ? t("connections.pairedSince", { time: pairedAt }) : host.id}
+            </Text>
             <Button
               theme={theme}
               label={t("connections.pairRevoke")}
@@ -512,7 +689,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         ) : challenge ? (
           <View style={{ gap: 8 }}>
             <Text style={tx.mono}>
-              {t("connections.pairCodeHint", { host: host.label, code: challenge.challengeCode })}
+              {t("connections.pairFileHint", { path: challenge.challengeFilePath })}
             </Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <TextInput
@@ -537,22 +714,43 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                 label={t("connections.pairVerify")}
                 variant="primary"
                 busy={busy}
-                onPress={() => void handleFinishPair()}
+                disabled={!codeInput.trim()}
+                onPress={() => void handleFinishChallenge()}
+              />
+              <Button
+                theme={theme}
+                label={t("dialogs.cancel")}
+                variant="ghost"
+                onPress={() => {
+                  setChallenge(null);
+                  setCodeInput("");
+                }}
               />
             </View>
           </View>
         ) : (
           <View style={{ gap: 8 }}>
             <Text style={tx.muted}>{t("connections.pairMissing")}</Text>
-            <View style={{ flexDirection: "row" }}>
+            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
               <Button
                 theme={theme}
                 label={t("connections.pairStart")}
                 icon="KeyRound"
                 variant="primary"
                 busy={busy}
-                onPress={() => void handleStartPair()}
+                disabled={Boolean(capabilities && !capabilities.supportsNativeDesktopOpen)}
+                onPress={() => void handleStartPair("pair")}
               />
+              {serverPaired ? (
+                <Button
+                  theme={theme}
+                  label={t("connections.pairRevoke")}
+                  icon="Unlink"
+                  variant="danger"
+                  busy={busy}
+                  onPress={() => void handleStartPair("revoke")}
+                />
+              ) : null}
             </View>
           </View>
         )}
@@ -600,14 +798,16 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <Badge theme={theme} label={mount.protocol.toUpperCase()} tone="accent" />
                     <Text numberOfLines={1} style={[tx.mono, { flex: 1 }]}>
-                      {mount.localMountpoint}
+                      {mount.localMountpoint ?? mount.remoteUri ?? mount.mountId}
                     </Text>
-                    <Button
-                      theme={theme}
-                      label={t("connections.bindMount")}
-                      compact
-                      onPress={() => prefillFromMount(mount)}
-                    />
+                    {mount.localMountpoint ? (
+                      <Button
+                        theme={theme}
+                        label={t("connections.bindMount")}
+                        compact
+                        onPress={() => prefillFromMount(mount)}
+                      />
+                    ) : null}
                   </View>
                   {mount.remoteHost || mount.remotePrefix ? (
                     <Text style={tx.monoMuted}>
@@ -627,7 +827,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         </View>
       ) : null}
 
-      {/* Persistent Mappings CRUD */}
+      {/* Persistent Mappings CRUD (add, edit in place, toggle, remove) */}
       {paired ? (
         <View
           style={{
@@ -649,18 +849,26 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   key={item.id}
                   style={{
                     borderWidth: 1,
-                    borderColor: c.border,
+                    borderColor: editingMappingId === item.id ? c.accent : c.border,
                     borderRadius: 5,
                     padding: 8,
                     backgroundColor: c.surface0,
                     gap: 4,
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <Icon name="ArrowLeftRight" size={13} color={c.accent} />
                     <Text numberOfLines={1} style={[tx.body, { flex: 1, fontWeight: "600" }]}>
                       {item.remoteHostLabel}
                     </Text>
+                    <Badge theme={theme} label={item.protocol.toUpperCase()} />
+                    <Button
+                      theme={theme}
+                      label={t("connections.editMapping")}
+                      icon="Pencil"
+                      compact
+                      onPress={() => loadMappingForEdit(item)}
+                    />
                     <Button
                       theme={theme}
                       label={item.enabled ? t("connections.enable") : t("connections.disable")}
@@ -684,7 +892,39 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           )}
 
           <Divider theme={theme} />
-          <Text style={tx.microLabel}>{t("connections.addMapping")}</Text>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+            <Text style={tx.microLabel}>
+              {editingMappingId ? t("connections.editMapping") : t("connections.addMapping")}
+            </Text>
+            {editingMappingId ? (
+              <Button
+                theme={theme}
+                label={t("connections.cancelEdit")}
+                variant="ghost"
+                compact
+                onPress={resetMappingForm}
+              />
+            ) : null}
+          </View>
+
+          {otherHosts.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {otherHosts.map((h) => (
+                <Button
+                  key={h.serverId}
+                  theme={theme}
+                  label={`${h.label} (${h.serverId})`}
+                  compact
+                  variant={remoteHostId === h.serverId ? "primary" : "secondary"}
+                  onPress={() => {
+                    setRemoteHostId(h.serverId);
+                    setRemoteHostLabel(h.label);
+                  }}
+                />
+              ))}
+            </View>
+          ) : null}
+
           <View style={{ gap: 8 }}>
             <TextInput
               value={remoteHostId}
@@ -752,6 +992,28 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                 fontFamily: "monospace",
               }}
             />
+            <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+              {(["posix", "win32"] as const).map((fl) => (
+                <Button
+                  key={fl}
+                  theme={theme}
+                  label={fl.toUpperCase()}
+                  compact
+                  variant={remoteFlavor === fl ? "primary" : "secondary"}
+                  onPress={() => setRemoteFlavor(fl)}
+                />
+              ))}
+              {(["sshfs", "sftp", "smb", "nfs", "fuse-t"] as const).map((proto) => (
+                <Button
+                  key={proto}
+                  theme={theme}
+                  label={proto.toUpperCase()}
+                  compact
+                  variant={protocol === proto ? "primary" : "secondary"}
+                  onPress={() => setProtocol(proto)}
+                />
+              ))}
+            </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <TextInput
                 value={sshHost}
@@ -806,7 +1068,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                 }}
               />
             </View>
-            <View style={{ flexDirection: "row" }}>
+            <View style={{ flexDirection: "row", gap: 8 }}>
               <Button
                 theme={theme}
                 label={t("connections.saveMapping")}
@@ -863,32 +1125,70 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
 
 /**
  * Native Paseo Settings Screen for host policy & device preferences.
+ * Surfaces load/validation/save errors cleanly and saves `preferredDesktopHostId`
+ * explicitly via draft + Save (never issuing revision-checked writes per keystroke).
  */
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const tx = useText(theme);
+  const c = theme.colors;
   const hostPolicy = useSettings(hostSettingsDefinition);
   const devicePrefs = useSettings(deviceSettingsDefinition);
   const hosts = useHosts();
 
+  const [preferredHostDraft, setPreferredHostDraft] = useState("");
+  const initializedDraftRef = useRef(false);
+
+  useEffect(() => {
+    if (devicePrefs.status === "ready" && !initializedDraftRef.current) {
+      initializedDraftRef.current = true;
+      setPreferredHostDraft(devicePrefs.values.preferredDesktopHostId);
+    }
+  }, [devicePrefs]);
+
+  const saveHostPolicy = async (next: Parameters<typeof hostPolicy.save>[0], revision: string) => {
+    const ok = await hostPolicy.save(next, revision);
+    if (ok) {
+      toast.show(t("settings.saved"), { variant: "success" });
+    } else if (hostPolicy.saveError) {
+      toast.error(hostPolicy.saveError);
+    }
+  };
+
+  const saveDevicePrefs = async (next: Parameters<typeof devicePrefs.save>[0], revision: string) => {
+    const ok = await devicePrefs.save(next, revision);
+    if (ok) {
+      toast.show(t("settings.saved"), { variant: "success" });
+    } else if (devicePrefs.saveError) {
+      toast.error(devicePrefs.saveError);
+    }
+  };
+
   return (
     <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+      style={{ flex: 1, backgroundColor: c.surface0 }}
       contentContainerStyle={{ padding: 16, gap: 16 }}
     >
       <SettingsSection title={t("settings.hostPolicySection")}>
         <SettingsCard>
           {hostPolicy.status === "ready" ? (
             <>
+              {hostPolicy.saveError ? (
+                <View style={{ padding: 8 }}>
+                  <Banner theme={theme} tone="danger" icon="AlertCircle" message={hostPolicy.saveError} />
+                </View>
+              ) : null}
               <SettingsSwitch
                 label={t("settings.allowWiderGrants")}
                 hint={t("settings.allowWiderGrantsHint")}
                 value={hostPolicy.values.allowWiderRootGrants}
                 disabled={hostPolicy.saving}
                 onValueChange={(next) => {
-                  void hostPolicy
-                    .save({ ...hostPolicy.values, allowWiderRootGrants: next }, hostPolicy.revision)
-                    .then((ok) => ok && toast.show(t("settings.saved"), { variant: "success" }));
+                  void saveHostPolicy(
+                    { ...hostPolicy.values, allowWiderRootGrants: next },
+                    hostPolicy.revision,
+                  );
                 }}
               />
               <SettingsSelect
@@ -906,12 +1206,22 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
                   { value: "wezterm", label: "WezTerm" },
                 ]}
                 onValueChange={(val) => {
-                  void hostPolicy
-                    .save({ ...hostPolicy.values, preferredTerminal: val }, hostPolicy.revision)
-                    .then((ok) => ok && toast.show(t("settings.saved"), { variant: "success" }));
+                  void saveHostPolicy(
+                    { ...hostPolicy.values, preferredTerminal: val },
+                    hostPolicy.revision,
+                  );
                 }}
               />
             </>
+          ) : hostPolicy.status === "error" || hostPolicy.status === "invalid" ? (
+            <View style={{ padding: 10 }}>
+              <Banner
+                theme={theme}
+                tone="danger"
+                icon="AlertCircle"
+                message={t("settings.loadError", { error: hostPolicy.error })}
+              />
+            </View>
           ) : (
             <SettingsRow label={t("common.loading")} />
           )}
@@ -922,12 +1232,20 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           {devicePrefs.status === "ready" ? (
             <>
+              {devicePrefs.saveError ? (
+                <View style={{ padding: 8 }}>
+                  <Banner theme={theme} tone="danger" icon="AlertCircle" message={devicePrefs.saveError} />
+                </View>
+              ) : null}
               <SettingsSwitch
                 label={t("settings.showHiddenDefault")}
                 value={devicePrefs.values.showHiddenFiles}
                 disabled={devicePrefs.saving}
                 onValueChange={(next) => {
-                  void devicePrefs.save({ ...devicePrefs.values, showHiddenFiles: next }, devicePrefs.revision);
+                  void saveDevicePrefs(
+                    { ...devicePrefs.values, showHiddenFiles: next },
+                    devicePrefs.revision,
+                  );
                 }}
               />
               <SettingsSwitch
@@ -935,7 +1253,10 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
                 value={devicePrefs.values.rememberRecentPaths}
                 disabled={devicePrefs.saving}
                 onValueChange={(next) => {
-                  void devicePrefs.save({ ...devicePrefs.values, rememberRecentPaths: next }, devicePrefs.revision);
+                  void saveDevicePrefs(
+                    { ...devicePrefs.values, rememberRecentPaths: next },
+                    devicePrefs.revision,
+                  );
                 }}
               />
               <SettingsSwitch
@@ -944,7 +1265,7 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
                 value={devicePrefs.values.enableSameWindowHandoff}
                 disabled={devicePrefs.saving}
                 onValueChange={(next) => {
-                  void devicePrefs.save(
+                  void saveDevicePrefs(
                     { ...devicePrefs.values, enableSameWindowHandoff: next },
                     devicePrefs.revision,
                   );
@@ -955,25 +1276,71 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
                 value={devicePrefs.values.showPreviewPaneOnWide}
                 disabled={devicePrefs.saving}
                 onValueChange={(next) => {
-                  void devicePrefs.save(
+                  void saveDevicePrefs(
                     { ...devicePrefs.values, showPreviewPaneOnWide: next },
                     devicePrefs.revision,
                   );
                 }}
               />
-              <SettingsInput
-                label={t("settings.preferredDesktopHost")}
-                initialValue={devicePrefs.values.preferredDesktopHostId}
-                placeholder={hosts[0]?.serverId ?? "srv_local"}
-                disabled={devicePrefs.saving}
-                onChangeText={(next) => {
-                  void devicePrefs.save(
-                    { ...devicePrefs.values, preferredDesktopHostId: next.trim() },
-                    devicePrefs.revision,
-                  );
-                }}
-              />
+              <View style={{ padding: 12, gap: 8 }}>
+                <Text style={tx.body}>{t("settings.preferredDesktopHost")}</Text>
+                {hosts.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {hosts.map((h) => (
+                      <Button
+                        key={h.serverId}
+                        theme={theme}
+                        label={`${h.label} (${h.serverId})`}
+                        compact
+                        variant={preferredHostDraft === h.serverId ? "primary" : "secondary"}
+                        onPress={() => setPreferredHostDraft(h.serverId)}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <TextInput
+                    value={preferredHostDraft}
+                    onChangeText={setPreferredHostDraft}
+                    placeholder={hosts[0]?.serverId ?? "srv_local"}
+                    placeholderTextColor={c.foregroundMuted}
+                    style={{
+                      flex: 1,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                      borderRadius: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      color: c.foreground,
+                      backgroundColor: c.surface0,
+                      fontSize: 12,
+                      fontFamily: "monospace",
+                    }}
+                  />
+                  <Button
+                    theme={theme}
+                    label={t("settings.saveHostId")}
+                    variant="primary"
+                    busy={devicePrefs.saving}
+                    onPress={() => {
+                      void saveDevicePrefs(
+                        { ...devicePrefs.values, preferredDesktopHostId: preferredHostDraft.trim() },
+                        devicePrefs.revision,
+                      );
+                    }}
+                  />
+                </View>
+              </View>
             </>
+          ) : devicePrefs.status === "error" || devicePrefs.status === "invalid" ? (
+            <View style={{ padding: 10 }}>
+              <Banner
+                theme={theme}
+                tone="danger"
+                icon="AlertCircle"
+                message={t("settings.loadError", { error: devicePrefs.error })}
+              />
+            </View>
           ) : (
             <SettingsRow label={t("common.loading")} />
           )}

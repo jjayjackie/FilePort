@@ -1,7 +1,8 @@
+import { canonicalJson } from "../shared/frames";
+
 /**
- * Pure runtime-neutral SHA-256, HMAC-SHA256, UTF-8 encoding, UUID v4, and random hex helpers.
- * Works identically across Electron, browsers (including non-HTTPS local origins), and Hermes mobile
- * without requiring DOM `crypto.subtle` or Node `node:crypto`.
+ * Pure runtime-neutral SHA-256, HMAC-SHA256, canonical request hashing, UTF-8 encoding,
+ * and fail-closed CSPRNG helpers. Never falls back to `Math.random()`.
  */
 
 const K = new Uint32Array([
@@ -173,6 +174,10 @@ export function sha256HexClient(data: Uint8Array | string): string {
   return bytesToHex(sha256Bytes(bytes));
 }
 
+export function canonicalRequestHashClient(scope: string, payload: unknown): string {
+  return sha256HexClient(`${scope}:${canonicalJson(payload)}`);
+}
+
 export function hmacSha256HexClient(secretHex: string, message: string): string {
   const rawKey = hexToBytes(secretHex);
   const keyBlock = new Uint8Array(64);
@@ -196,16 +201,14 @@ interface CryptoLike {
   getRandomValues?(array: Uint8Array): Uint8Array;
 }
 
+/** Fail-closed CSPRNG: throws if no cryptographically secure random source is available. */
 export function randomBytesClient(length: number): Uint8Array {
-  const buf = new Uint8Array(length);
   const gCrypto = (globalThis as { crypto?: CryptoLike }).crypto;
-  if (gCrypto && typeof gCrypto.getRandomValues === "function") {
-    gCrypto.getRandomValues(buf);
-    return buf;
+  if (!gCrypto || typeof gCrypto.getRandomValues !== "function") {
+    throw new Error("Cryptographically secure random generator (crypto.getRandomValues) is unavailable");
   }
-  for (let i = 0; i < length; i += 1) {
-    buf[i] = Math.floor(Math.random() * 256);
-  }
+  const buf = new Uint8Array(length);
+  gCrypto.getRandomValues(buf);
   return buf;
 }
 

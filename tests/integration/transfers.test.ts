@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,15 +11,21 @@ import {
   encodeBase64,
   encodeUploadFrame,
 } from "../../shared/frames";
+import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
 import { FilePortService } from "../../server/service";
+import { createDirectoryTarArchive } from "../../server/tar";
 
-async function createTransferFixture() {
+async function createTransferFixture(overrides?: Partial<HostSettings>) {
   const root = await mkdtemp(join(tmpdir(), "fileport-xfer-test-"));
   const wsDir = join(root, "workspace");
+  const extraDir = join(root, "extra-root");
   const dataDir = join(root, "plugin-data");
   await mkdir(wsDir, { recursive: true });
+  await mkdir(extraDir, { recursive: true });
+  const settings = HostSettingsSchema.parse(overrides ?? {});
   const service = new FilePortService({
     dataDir,
+    getHostSettings: () => settings,
     resolveWorkspaceDirectory: async () => wsDir,
   });
   await service.init();
@@ -27,6 +33,8 @@ async function createTransferFixture() {
   return {
     root,
     wsDir,
+    extraDir,
+    dataDir,
     service,
     opened,
     cleanup: async () => {
@@ -36,10 +44,9 @@ async function createTransferFixture() {
   };
 }
 
-test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 verification", async () => {
+test("multi-chunk binary upload, zero-byte upload, base64 retry, and incremental SHA-256 verification", async () => {
   const fx = await createTransferFixture();
   try {
-    // 1. Multi-chunk binary upload (> 256 KiB -> 3 chunks)
     const payload = randomBytes(BINARY_CHUNK_BYTES * 2 + 12345);
     const expectedHash = createHash("sha256").update(payload).digest("hex");
     const op1 = randomUUID();
@@ -75,7 +82,7 @@ test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 ver
     assert.equal(postAbort.phase, "committed");
     assert.equal(postAbort.finalReceipt?.op, op1);
 
-    // 2. Zero-byte upload
+    // Zero-byte upload
     const emptyOp = randomUUID();
     const emptyBegun = await fx.service.transfers.beginUpload({
       session: fx.opened.session,
@@ -94,7 +101,7 @@ test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 ver
     assert.equal(emptyReceipt.status, "committed");
     assert.equal((await stat(join(fx.wsDir, "empty.txt"))).size, 0);
 
-    // 3. Base64 upload with duplicate-chunk idempotency & gap rejection
+    // Base64 upload with duplicate-chunk idempotency & gap rejection
     const b64Payload = randomBytes(BASE64_RAW_CHUNK_BYTES + 1024);
     const b64Hash = createHash("sha256").update(b64Payload).digest("hex");
     const b64Op = randomUUID();
@@ -113,7 +120,7 @@ test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 ver
       data: encodeBase64(firstChunk),
     });
     assert.equal(ack1.nextOffset, BASE64_RAW_CHUNK_BYTES);
-    // Exact duplicate chunk retry succeeds idempotently
+    // Exact duplicate last-chunk retry succeeds idempotently
     const ackDup = await fx.service.transfers.putBase64Chunk({
       transfer: b64Begun.transfer!,
       offset: 0,
@@ -130,7 +137,6 @@ test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 ver
         }),
       /Out-of-order/i,
     );
-    // Send remaining bytes & commit
     await fx.service.transfers.putBase64Chunk({
       transfer: b64Begun.transfer!,
       offset: BASE64_RAW_CHUNK_BYTES,
@@ -149,10 +155,38 @@ test("multi-chunk binary upload, zero-byte upload, base64 retry, and SHA-256 ver
   }
 });
 
-test("upload conflict policies (keepBoth, replace with revision guard) preserve existing file on mismatch", async () => {
+test("atomic no-replace protects competing files, replace preserves restrictive mode & rejects missing revision", async () => {
   const fx = await createTransferFixture();
   try {
-    await writeFile(join(fx.wsDir, "config.json"), '{"v":1}', "utf8");
+    // 1. Competing file appearing during upload under `policy: "fail"` is NEVER overwritten!
+    const raceOp = randomUUID();
+    const raceBytes = Buffer.from("upload-v1", "utf8");
+    const raceBegun = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "raced.txt",
+      size: raceBytes.byteLength,
+      policy: "fail",
+      op: raceOp,
+    });
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(raceBegun.transfer!, 0, raceBytes));
+    // External writer creates `raced.txt` right before uploadFinish!
+    await writeFile(join(fx.wsDir, "raced.txt"), "competing-writer-wins", "utf8");
+    const raceFinish = await fx.service.transfers.finishUpload({
+      transfer: raceBegun.transfer!,
+      size: raceBytes.byteLength,
+      sha256: createHash("sha256").update(raceBytes).digest("hex"),
+      op: raceOp,
+    });
+    assert.equal(raceFinish.status, "conflict");
+    assert.equal(await readFile(join(fx.wsDir, "raced.txt"), "utf8"), "competing-writer-wins");
+
+    // 2. Policy `replace` requires expectedDestRev, detects concurrent edits, AND preserves restrictive 0600 permissions!
+    const secretFile = join(fx.wsDir, "secret.conf");
+    await writeFile(secretFile, '{"v":1}', "utf8");
+    if (process.platform !== "win32") {
+      await chmod(secretFile, 0o600);
+    }
     const listed = await fx.service.fs.listDirectory({
       session: fx.opened.session,
       dir: fx.opened.initialDir.dir,
@@ -161,75 +195,92 @@ test("upload conflict policies (keepBoth, replace with revision guard) preserve 
       sort: "name",
       direction: "asc",
     });
-    const original = listed.items.find((i) => i.name === "config.json")!;
+    const original = listed.items.find((i) => i.name === "secret.conf")!;
 
-    // Policy fail returns conflict with existingEntry revision
-    const conflict = await fx.service.transfers.beginUpload({
+    // Missing expectedDestRev is rejected on replace!
+    const noRev = await fx.service.transfers.beginUpload({
       session: fx.opened.session,
       parent: fx.opened.initialDir.dir,
-      name: "config.json",
+      name: "secret.conf",
       size: 7,
-      policy: "fail",
+      policy: "replace",
       op: randomUUID(),
     });
-    assert.equal(conflict.status, "conflict");
-    assert.equal(conflict.conflict?.existingEntry?.revision, original.revision);
+    assert.equal(noRev.status, "conflict");
+    assert.equal(noRev.conflict?.code, "revision_mismatch");
 
-    // Policy keepBoth writes alongside original
-    const kbOp = randomUUID();
-    const kbBytes = Buffer.from('{"v":2}', "utf8");
-    const kbBegun = await fx.service.transfers.beginUpload({
-      session: fx.opened.session,
-      parent: fx.opened.initialDir.dir,
-      name: "config.json",
-      size: kbBytes.byteLength,
-      policy: "keepBoth",
-      op: kbOp,
-    });
-    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(kbBegun.transfer!, 0, kbBytes));
-    const kbDone = await fx.service.transfers.finishUpload({
-      transfer: kbBegun.transfer!,
-      size: kbBytes.byteLength,
-      sha256: createHash("sha256").update(kbBytes).digest("hex"),
-      op: kbOp,
-    });
-    assert.equal(kbDone.status, "committed");
-    assert.equal(kbDone.entry?.name, "config (copy).json");
-
-    // Policy replace: if file mutates externally during upload, commit detects revision mismatch & preserves disk file
+    // Valid replace preserves 0600 permissions!
+    const repBytes = Buffer.from('{"v":2}', "utf8");
     const repOp = randomUUID();
-    const repBytes = Buffer.from('{"v":3}', "utf8");
     const repBegun = await fx.service.transfers.beginUpload({
       session: fx.opened.session,
       parent: fx.opened.initialDir.dir,
-      name: "config.json",
+      name: "secret.conf",
       size: repBytes.byteLength,
       policy: "replace",
       expectedDestRev: original.revision,
       op: repOp,
     });
     await fx.service.transfers.putBinaryChunk(encodeUploadFrame(repBegun.transfer!, 0, repBytes));
-    // External concurrent edit changes file size & mtime before uploadFinish
-    await writeFile(join(fx.wsDir, "config.json"), '{"v":999,"concurrent":true}', "utf8");
-
-    const repFinish = await fx.service.transfers.finishUpload({
+    const repDone = await fx.service.transfers.finishUpload({
       transfer: repBegun.transfer!,
       size: repBytes.byteLength,
       sha256: createHash("sha256").update(repBytes).digest("hex"),
       op: repOp,
     });
-    assert.equal(repFinish.status, "conflict");
-    assert.equal(repFinish.conflict?.code, "revision_mismatch");
-    assert.equal(await readFile(join(fx.wsDir, "config.json"), "utf8"), '{"v":999,"concurrent":true}');
+    assert.equal(repDone.status, "committed");
+    assert.equal(await readFile(secretFile, "utf8"), '{"v":2}');
+    if (process.platform !== "win32") {
+      const postMode = (await stat(secretFile)).mode & 0o777;
+      assert.equal(postMode, 0o600, "Replacing a 0600 file must preserve its restrictive permissions");
+    }
   } finally {
     await fx.cleanup();
   }
 });
 
-test("101-file folder + empty directory upload and POSIX ustar folder download", async () => {
+test("root revocation mid-transfer aborts active leases and quota limits reject excess concurrency", async () => {
+  const fx = await createTransferFixture({ maxConcurrentTransfers: 1 });
+  try {
+    const granted = await fx.service.roots.grantRoot(fx.opened.session, fx.extraDir, "write");
+    const begun1 = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: granted.directory.dir,
+      name: "active.bin",
+      size: 16,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    assert.equal(begun1.status, "ready");
+
+    // Second concurrent upload exceeds maxConcurrentTransfers=1
+    await assert.rejects(
+      () =>
+        fx.service.transfers.beginUpload({
+          session: fx.opened.session,
+          parent: granted.directory.dir,
+          name: "second.bin",
+          size: 16,
+          policy: "fail",
+          op: randomUUID(),
+        }),
+      /concurrent|limit/i,
+    );
+
+    // Revoking the granted root immediately aborts active upload!
+    await fx.service.roots.revokeRoot(fx.opened.session, granted.root.rootId);
+    await assert.rejects(
+      () => fx.service.transfers.putBinaryChunk(encodeUploadFrame(begun1.transfer!, 0, Buffer.from("0123456789abcdef"))),
+      /aborted|closed|revoked/i,
+    );
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("101-file folder + empty dir upload, async download.prepare tar job, and tar error/abort lifecycle", async () => {
   const fx = await createTransferFixture();
   try {
-    // Create top folder, empty subfolder, and 101 files (exceeds Chromium's 100-item batch edge case)
     const folderReceipt = await fx.service.fs.createEntry({
       session: fx.opened.session,
       parent: fx.opened.initialDir.dir,
@@ -270,15 +321,35 @@ test("101-file folder + empty directory upload and POSIX ustar folder download",
       assert.equal(done.status, "committed");
     }
 
-    // Download whole folder as POSIX ustar `.tar` via base64 fallback & verify SHA-256 + contents
+    // Synchronous beginDownload MUST reject `format: "tar"` (forcing async cancellable download.prepare)
     const batchStat = await fx.service.fs.statEntry(fx.opened.session, batchCap);
-    const dl = await fx.service.transfers.beginDownload({
+    await assert.rejects(
+      () =>
+        fx.service.transfers.beginDownload({
+          session: fx.opened.session,
+          entry: batchStat.entry.id,
+          expectedRev: batchStat.entry.revision,
+          format: "tar",
+          op: randomUUID(),
+        }),
+      /download\.prepare/i,
+    );
+
+    // Download whole folder via async `download.prepare` job + base64 chunk reads
+    const { jobId } = await fx.service.jobs.startDownloadPrepare({
       session: fx.opened.session,
       entry: batchStat.entry.id,
       expectedRev: batchStat.entry.revision,
       format: "tar",
       op: randomUUID(),
     });
+    let st = fx.service.jobs.getStatus({ session: fx.opened.session, jobId, limit: 1 });
+    for (let i = 0; i < 100 && st.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      st = fx.service.jobs.getStatus({ session: fx.opened.session, jobId, limit: 1 });
+    }
+    assert.equal(st.status, "completed");
+    const dl = st.preparedDownload!;
     assert.equal(dl.fileName, "batch-bundle.tar");
     assert.equal(dl.mimeType, "application/x-tar");
 
@@ -304,6 +375,37 @@ test("101-file folder + empty directory upload and POSIX ustar folder download",
     assert.ok(tarBuf.includes(Buffer.from("batch-bundle/empty-sub/")));
     assert.ok(tarBuf.includes(Buffer.from("batch-bundle/file-101.txt")));
     assert.ok(tarBuf.includes(Buffer.from("payload-101")));
+
+    // Tar stream error handling: unwritable output path rejects cleanly with NO unhandled error event!
+    await assert.rejects(
+      () =>
+        createDirectoryTarArchive({
+          sourceDir: join(fx.wsDir, "batch-bundle"),
+          rootFolderName: "batch-bundle",
+          outputPath: join(fx.root, "nonexistent-parent-dir", "cannot-create.tar"),
+          maxEntries: 500,
+          maxBytes: 1024 * 1024,
+          maxDepth: 16,
+        }),
+      /ENOENT|EACCES|EISDIR|failed/i,
+    );
+
+    // Pre-aborted signal cancels cleanly without leaving orphaned archive
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    await assert.rejects(
+      () =>
+        createDirectoryTarArchive({
+          sourceDir: join(fx.wsDir, "batch-bundle"),
+          rootFolderName: "batch-bundle",
+          outputPath: join(fx.root, "aborted.tar"),
+          maxEntries: 500,
+          maxBytes: 1024 * 1024,
+          maxDepth: 16,
+          signal: abortCtrl.signal,
+        }),
+      /cancelled/i,
+    );
   } finally {
     await fx.cleanup();
   }

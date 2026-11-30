@@ -12,6 +12,7 @@ import {
   dirResolvePath,
   downloadBegin,
   downloadClose,
+  downloadPrepare,
   downloadRead,
   downloadRead64,
   entryCopy,
@@ -50,146 +51,266 @@ import { FilePortService } from "./server/service";
 
 /**
  * Runs in the daemon subprocess of the host where FilePort is installed.
- * Each Paseo host runs its own isolated filesystem grants, transfer staging, trash, and desktop adapters.
+ * Awaits initial host policy load (failing closed on invalid policy) and reconciles
+ * preconfigured root changes live.
  */
 export default function contribute(server: PluginServerContext) {
   let currentSettings: HostSettings = HostSettingsSchema.parse({});
   const hostSettings = server.registerSettings(hostSettingsDefinition);
 
-  const unsubscribeSettings = hostSettings.subscribe((state) => {
-    if (state.status === "ready") {
-      currentSettings = state.values;
-    }
-  });
-  void hostSettings.read().then((state) => {
-    if (state.status === "ready") {
-      currentSettings = state.values;
-    }
-  });
-
-  const serviceByContext = new FilePortService({
+  const service = new FilePortService({
     getHostSettings: () => currentSettings,
     resolveWorkspaceDirectory: async () => {
       throw new Error("Workspace directory must be resolved via session.open handler");
     },
   });
 
+  const applySettingsState = async (
+    state: Awaited<ReturnType<typeof hostSettings.read>>,
+  ): Promise<void> => {
+    if (state.status === "ready") {
+      currentSettings = state.values;
+      service.roots.setPolicyError(null);
+      await service.roots.reconcileConfiguredRoots(currentSettings);
+    } else {
+      service.roots.setPolicyError(state.error);
+    }
+  };
+
+  const initialPolicyPromise = hostSettings.read().then(applySettingsState);
+  const unsubscribeSettings = hostSettings.subscribe((state) => {
+    void applySettingsState(state);
+  });
+
+  const ensureReady = async () => {
+    await initialPolicyPromise;
+    await service.init();
+  };
+
   server.handle(wireEcho, (bytes) => bytes);
 
   server.handle(sessionOpen, async ({ workspaceId }, { paseo }) => {
-    await serviceByContext.init();
+    await ensureReady();
     const ws = await paseo.workspaces.ref(workspaceId).refresh();
     const directory = ws?.workspaceDirectory;
     if (!directory) {
       throw new Error(`Workspace ${workspaceId} is unavailable or has no directory`);
     }
-    const opened = await serviceByContext.roots.openSession(workspaceId, directory);
-    const capabilities = await serviceByContext.getHostCapabilities();
+    const opened = await service.roots.openSession(workspaceId, directory);
+    const capabilities = await service.getHostCapabilities();
     return {
       session: opened.session.sessionId,
       workspaceRoot: opened.workspaceRoot,
       initialDir: opened.initialDir,
       roots: opened.roots,
       capabilities,
-      limits: serviceByContext.getResourceLimits(),
+      limits: service.getResourceLimits(),
     };
   });
 
-  server.handle(rootsOpen, ({ session, rootId }) => serviceByContext.fs.openRoot(session, rootId));
-  server.handle(rootsGrant, ({ session, path, mode, label }) =>
-    serviceByContext.roots.grantRoot(session, path, mode, label),
-  );
-  server.handle(rootsRevoke, ({ session, rootId }) => serviceByContext.roots.revokeRoot(session, rootId));
+  server.handle(rootsOpen, async ({ session, rootId }) => {
+    await ensureReady();
+    return service.fs.openRoot(session, rootId);
+  });
+  server.handle(rootsGrant, async ({ session, path, mode, label }) => {
+    await ensureReady();
+    return service.roots.grantRoot(session, path, mode, label);
+  });
+  server.handle(rootsRevoke, async ({ session, rootId }) => {
+    await ensureReady();
+    return service.roots.revokeRoot(session, rootId);
+  });
 
-  server.handle(dirParent, ({ session, dir }) => serviceByContext.fs.parentDir(session, dir));
-  server.handle(dirResolve, ({ session, rootId, segments }) =>
-    serviceByContext.fs.resolveSegments(session, rootId, segments),
-  );
-  server.handle(dirResolvePath, ({ session, path }) => serviceByContext.fs.resolvePath(session, path));
-  server.handle(dirList, (input) => serviceByContext.fs.listDirectory(input));
-  server.handle(entryStat, ({ session, entry }) => serviceByContext.fs.statEntry(session, entry));
-  server.handle(entryPreview, ({ session, entry }) => serviceByContext.fs.previewEntry(session, entry));
+  server.handle(dirParent, async ({ session, dir }) => {
+    await ensureReady();
+    return service.fs.parentDir(session, dir);
+  });
+  server.handle(dirResolve, async ({ session, rootId, segments }) => {
+    await ensureReady();
+    return service.fs.resolveSegments(session, rootId, segments);
+  });
+  server.handle(dirResolvePath, async ({ session, path }) => {
+    await ensureReady();
+    return service.fs.resolvePath(session, path);
+  });
+  server.handle(dirList, async (input) => {
+    await ensureReady();
+    return service.fs.listDirectory(input);
+  });
+  server.handle(entryStat, async ({ session, entry }) => {
+    await ensureReady();
+    return service.fs.statEntry(session, entry);
+  });
+  server.handle(entryPreview, async ({ session, entry }) => {
+    await ensureReady();
+    return service.fs.previewEntry(session, entry);
+  });
 
-  server.handle(searchStart, (input) => serviceByContext.jobs.startSearch(input));
-  server.handle(jobStatus, (input) => serviceByContext.jobs.getStatus(input));
-  server.handle(jobCancel, (input) => serviceByContext.jobs.cancel(input));
+  server.handle(searchStart, async (input) => {
+    await ensureReady();
+    return service.jobs.startSearch(input);
+  });
+  server.handle(jobStatus, async (input) => {
+    await ensureReady();
+    return service.jobs.getStatus(input);
+  });
+  server.handle(jobCancel, async (input) => {
+    await ensureReady();
+    return service.jobs.cancel(input);
+  });
   server.handle(opStatus, async ({ session, op }) => {
-    serviceByContext.roots.requireSession(session);
-    const receipt = await serviceByContext.journal.lookup(op);
+    await ensureReady();
+    service.roots.requireSession(session);
+    const receipt = await service.journal.lookup(op);
     return receipt ? { found: true, receipt } : { found: false };
   });
 
-  server.handle(entryCreate, (input) => serviceByContext.fs.createEntry(input));
-  server.handle(entryRename, (input) => serviceByContext.fs.renameEntry(input));
-  server.handle(entryCopy, (input) => serviceByContext.jobs.startCopyOrMove({ ...input, mode: "copy" }));
-  server.handle(entryMove, (input) => serviceByContext.jobs.startCopyOrMove({ ...input, mode: "move" }));
+  server.handle(entryCreate, async (input) => {
+    await ensureReady();
+    return service.fs.createEntry(input);
+  });
+  server.handle(entryRename, async (input) => {
+    await ensureReady();
+    return service.fs.renameEntry(input);
+  });
+  server.handle(entryCopy, async (input) => {
+    await ensureReady();
+    return service.jobs.startCopyOrMove({ ...input, mode: "copy" });
+  });
+  server.handle(entryMove, async (input) => {
+    await ensureReady();
+    return service.jobs.startCopyOrMove({ ...input, mode: "move" });
+  });
 
-  server.handle(trashPut, (input) => serviceByContext.trash.put(input));
-  server.handle(trashList, (input) => serviceByContext.trash.list(input));
-  server.handle(trashRestore, (input) => serviceByContext.trash.restore(input));
-  server.handle(trashPreviewPurge, (input) => serviceByContext.trash.previewPurge(input));
-  server.handle(trashPurge, (input) => serviceByContext.trash.purge(input));
+  server.handle(trashPut, async (input) => {
+    await ensureReady();
+    return service.trash.put(input);
+  });
+  server.handle(trashList, async (input) => {
+    await ensureReady();
+    return service.trash.list(input);
+  });
+  server.handle(trashRestore, async (input) => {
+    await ensureReady();
+    return service.trash.restore(input);
+  });
+  server.handle(trashPreviewPurge, async (input) => {
+    await ensureReady();
+    return service.trash.previewPurge(input);
+  });
+  server.handle(trashPurge, async (input) => {
+    await ensureReady();
+    return service.trash.purge(input);
+  });
 
-  server.handle(uploadBegin, (input) => serviceByContext.transfers.beginUpload(input));
-  server.handle(uploadPut, (frame) => serviceByContext.transfers.putBinaryChunk(frame));
-  server.handle(uploadPut64, (input) => serviceByContext.transfers.putBase64Chunk(input));
-  server.handle(uploadFinish, (input) => serviceByContext.transfers.finishUpload(input));
-  server.handle(transferStatus, ({ transfer }) => serviceByContext.transfers.getStatus(transfer));
-  server.handle(transferAbort, ({ transfer }) => serviceByContext.transfers.abortTransfer(transfer));
+  server.handle(uploadBegin, async (input) => {
+    await ensureReady();
+    return service.transfers.beginUpload(input);
+  });
+  server.handle(uploadPut, async (frame) => {
+    await ensureReady();
+    return service.transfers.putBinaryChunk(frame);
+  });
+  server.handle(uploadPut64, async (input) => {
+    await ensureReady();
+    return service.transfers.putBase64Chunk(input);
+  });
+  server.handle(uploadFinish, async (input) => {
+    await ensureReady();
+    return service.transfers.finishUpload(input);
+  });
+  server.handle(transferStatus, async ({ transfer }) => {
+    await ensureReady();
+    return service.transfers.getStatus(transfer);
+  });
+  server.handle(transferAbort, async ({ transfer }) => {
+    await ensureReady();
+    return service.transfers.abortTransfer(transfer);
+  });
 
-  server.handle(downloadBegin, (input) => serviceByContext.transfers.beginDownload(input));
-  server.handle(downloadRead, (input) => serviceByContext.transfers.readDownloadBinary(input));
-  server.handle(downloadRead64, (input) => serviceByContext.transfers.readDownloadBase64(input));
-  server.handle(downloadClose, ({ transfer }) => serviceByContext.transfers.closeDownload(transfer));
+  server.handle(downloadPrepare, async (input) => {
+    await ensureReady();
+    return service.jobs.startDownloadPrepare(input);
+  });
+  server.handle(downloadBegin, async (input) => {
+    await ensureReady();
+    return service.transfers.beginDownload(input);
+  });
+  server.handle(downloadRead, async (input) => {
+    await ensureReady();
+    return service.transfers.readDownloadBinary(input);
+  });
+  server.handle(downloadRead64, async (input) => {
+    await ensureReady();
+    return service.transfers.readDownloadBase64(input);
+  });
+  server.handle(downloadClose, async ({ transfer }) => {
+    await ensureReady();
+    return service.transfers.closeDownload(transfer);
+  });
 
   // Desktop pairing, mount discovery, mappings, and authenticated OS launchers
   server.handle(desktopPairStatus, async ({ deviceId }) => {
-    const status = await serviceByContext.pairing.getStatus(deviceId);
-    const capabilities = await serviceByContext.getHostCapabilities();
+    await ensureReady();
+    const status = await service.pairing.getStatus(deviceId);
+    const capabilities = await service.getHostCapabilities();
     return { ...status, capabilities };
   });
-  server.handle(desktopPairBegin, ({ deviceId, deviceLabel }) =>
-    serviceByContext.pairing.begin(deviceId, deviceLabel),
-  );
-  server.handle(desktopPairFinish, (input) => serviceByContext.pairing.finish(input));
-  server.handle(desktopPairRevoke, ({ deviceId }) => serviceByContext.pairing.revoke(deviceId));
+  server.handle(desktopPairBegin, async ({ deviceId, deviceLabel, purpose }) => {
+    await ensureReady();
+    return service.pairing.begin(deviceId, deviceLabel, purpose);
+  });
+  server.handle(desktopPairFinish, async (input) => {
+    await ensureReady();
+    return service.pairing.finish(input);
+  });
+  server.handle(desktopPairRevoke, async (input) => {
+    await ensureReady();
+    return service.pairing.revoke(input);
+  });
 
   server.handle(mountsDiscover, async ({ proof, forceRefresh }) => {
-    await serviceByContext.pairing.verifyProof(proof, "mounts.discover");
-    const result = await serviceByContext.mountDiscovery.discover(forceRefresh);
-    const capabilities = await serviceByContext.getHostCapabilities();
+    await ensureReady();
+    await service.pairing.verifyProof(proof, "mounts.discover", { forceRefresh });
+    const result = await service.mountDiscovery.discover(forceRefresh);
+    const capabilities = await service.getHostCapabilities();
     return { ...result, capabilities };
   });
   server.handle(mappingList, async ({ proof }) => {
-    await serviceByContext.pairing.verifyProof(proof, "mapping.list");
-    return serviceByContext.mappings.list();
+    await ensureReady();
+    await service.pairing.verifyProof(proof, "mapping.list", {});
+    return service.mappings.list();
   });
   server.handle(mappingSave, async ({ proof, expectedRevision, mapping }) => {
-    await serviceByContext.pairing.verifyProof(proof, "mapping.save");
-    return serviceByContext.mappings.save(expectedRevision, mapping);
+    await ensureReady();
+    await service.pairing.verifyProof(proof, "mapping.save", { expectedRevision, mapping });
+    return service.mappings.save(expectedRevision, mapping);
   });
   server.handle(mappingRemove, async ({ proof, expectedRevision, mappingId }) => {
-    await serviceByContext.pairing.verifyProof(proof, "mapping.remove");
-    return serviceByContext.mappings.remove(expectedRevision, mappingId);
+    await ensureReady();
+    await service.pairing.verifyProof(proof, "mapping.remove", { expectedRevision, mappingId });
+    return service.mappings.remove(expectedRevision, mappingId);
   });
   server.handle(desktopResolve, async (input) => {
-    await serviceByContext.pairing.verifyProof(input.proof, "desktop.resolve");
-    return serviceByContext.desktopResolver.resolveAction({
-      deviceId: input.proof.deviceId,
-      desktopHostId: input.desktopHostId,
+    await ensureReady();
+    const { proof, ...payload } = input;
+    await service.pairing.verifyProof(proof, "desktop.resolve", payload);
+    return service.desktopResolver.resolveAction({
+      deviceId: proof.deviceId,
       remoteHostId: input.remoteHostId,
+      remoteHostInstanceId: input.remoteHostInstanceId,
       remoteHostName: input.remoteHostName,
       remotePath: input.remotePath,
       remoteFlavor: input.remoteFlavor,
-      entryKind: input.entryKind,
       action: input.action,
       preferredMappingId: input.preferredMappingId,
       preferredLocalPath: input.preferredLocalPath,
     });
   });
   server.handle(desktopOpen, async ({ proof, actionToken, terminalId }) => {
-    await serviceByContext.pairing.verifyProof(proof, "desktop.open");
-    return serviceByContext.desktopResolver.openAction({
+    await ensureReady();
+    await service.pairing.verifyProof(proof, "desktop.open", { actionToken, terminalId });
+    return service.desktopResolver.openAction({
       deviceId: proof.deviceId,
       actionToken,
       terminalId,
@@ -198,6 +319,6 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     unsubscribeSettings();
-    await serviceByContext.dispose();
+    await service.dispose();
   };
 }
