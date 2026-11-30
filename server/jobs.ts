@@ -981,15 +981,15 @@ export class JobManager {
                             publishedPath: decision.destPath,
                           });
                         },
-                        onBeforeIsolateSourceFile: async (isoPath, fileId) => {
+                        onBeforeIsolateSourceFile: async (info) => {
                           await this.journal
                             .upsertBatchItemEvidence(input.op, {
                               itemKey,
                               phase: "cleanup",
-                              sourcePath,
+                              sourcePath: info.sourcePath,
                               targetPath: decision.destPath,
-                              stagePath: isoPath,
-                              stageIdentity: fileId,
+                              stagePath: info.isolatedPath,
+                              stageIdentity: info.sourceIdentity,
                               stageDisposable: false,
                             })
                             .catch(() => {});
@@ -1104,14 +1104,14 @@ export class JobManager {
                     preserveSymlinks: true,
                     policyDestRoot: decision.destPath,
                     deferRootDirMode: srcStat.isDirectory(),
-                    onStageRootCreated: async (stageId) => {
+                    onStageRootCreated: async (createdStagePath, stageId) => {
                       stageIdentity = stageId;
                       await this.journal.upsertBatchItemEvidence(input.op, {
                         itemKey,
                         phase: "staging",
                         sourcePath,
                         targetPath: decision.destPath,
-                        stagePath: stageDest!,
+                        stagePath: createdStagePath,
                         stageIdentity: stageId,
                         stageDisposable: true,
                       });
@@ -1289,20 +1289,18 @@ export class JobManager {
                     const cleanup = await removeVerifiedManifestSource(
                       copyRes.manifest,
                       () => controller.signal.aborted || !this.roots.hasWriteAccess(session, sourceParentDir),
-                      {
-                        onBeforeIsolateFile: async (isoPath, fileId) => {
-                          await this.journal
-                            .upsertBatchItemEvidence(input.op, {
-                              itemKey,
-                              phase: "cleanup",
-                              sourcePath,
-                              targetPath: decision.destPath,
-                              stagePath: isoPath,
-                              stageIdentity: fileId,
-                              stageDisposable: false,
-                            })
-                            .catch(() => {});
-                        },
+                      async (info) => {
+                        await this.journal
+                          .upsertBatchItemEvidence(input.op, {
+                            itemKey,
+                            phase: "cleanup",
+                            sourcePath: info.sourcePath,
+                            targetPath: decision.destPath,
+                            stagePath: info.isolatedPath,
+                            stageIdentity: info.sourceIdentity,
+                            stageDisposable: false,
+                          })
+                          .catch(() => {});
                       },
                     );
                     if (!cleanup.fullyCleaned) {
@@ -1363,14 +1361,14 @@ export class JobManager {
                   shouldCancel: () => controller.signal.aborted || !this.roots.hasWriteAccess(session, destDir),
                   policyDestRoot: decision.destPath,
                   deferRootDirMode: srcStat.isDirectory(),
-                  onStageRootCreated: async (stageId) => {
+                  onStageRootCreated: async (createdStagePath, stageId) => {
                     stageIdentity = stageId;
                     await this.journal.upsertBatchItemEvidence(input.op, {
                       itemKey,
                       phase: "staging",
                       sourcePath,
                       targetPath: decision.destPath,
-                      stagePath: stageDest!,
+                      stagePath: createdStagePath,
                       stageIdentity: stageId,
                       stageDisposable: true,
                     });

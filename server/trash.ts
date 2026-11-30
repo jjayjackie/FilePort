@@ -1459,7 +1459,7 @@ export class TrashService {
         policyDestRoot: input.exclusivePrivateDestParent ? undefined : input.destPath,
         allowSourcePrefix: input.allowSourcePrefix,
         deferRootDirMode: srcStat.isDirectory(),
-        onStageRootCreated: async (stageId) => {
+        onStageRootCreated: async (_createdStagePath, stageId) => {
           stageState.identity = stageId;
         },
       });
