@@ -5,6 +5,7 @@ import {
   type HostCapabilities,
   type HostOs,
   type HostSettings,
+  type OperationReceipt,
   type ResourceLimits,
 } from "../shared/schemas";
 import {
@@ -16,7 +17,7 @@ import { MountMappingStore } from "./desktop/mappings";
 import { MountDiscoveryService, type MountDiscoveryFn, type OsTopologyFn } from "./desktop/mounts/index";
 import { DesktopPairingService } from "./desktop/pairing";
 import { DesktopActionResolver } from "./desktop/resolve";
-import { FilesystemService } from "./filesystem";
+import { FilesystemService, statOptional } from "./filesystem";
 import { JobManager } from "./jobs";
 import { OperationJournal } from "./journal";
 import { RootManager } from "./roots";
@@ -36,7 +37,11 @@ export interface FilePortServiceOptions {
   mountDiscover?: MountDiscoveryFn;
   mountTopology?: OsTopologyFn;
   launchEnv?: DesktopLaunchEnvironment;
+  /** Soft RPC deadline (ms) before long mutations hand off to background + `op.status` polling (default 20s < Paseo 30s). */
+  rpcMutationDeadlineMs?: number;
 }
+
+const DEFAULT_RPC_MUTATION_DEADLINE_MS = 20_000;
 
 export class FilePortService {
   readonly dataDir: string;
@@ -53,6 +58,8 @@ export class FilePortService {
   private readonly getHostSettings: () => HostSettings;
   private readonly resolveWorkspaceDirectory: (workspaceId: string) => Promise<string>;
   private readonly launchEnv: DesktopLaunchEnvironment;
+  private readonly rpcMutationDeadlineMs: number;
+  private readonly inFlightRpcOps = new Map<string, { promise: Promise<unknown>; ownerWorkspaceRoot?: string }>();
   private initPromise: Promise<void> | null = null;
   private hostInstanceIdPromise: Promise<string> | null = null;
 
@@ -62,6 +69,7 @@ export class FilePortService {
     this.getHostSettings = options.getHostSettings ?? (() => defaultSettings);
     this.resolveWorkspaceDirectory = options.resolveWorkspaceDirectory;
     this.launchEnv = options.launchEnv ?? createDefaultLaunchEnv();
+    this.rpcMutationDeadlineMs = options.rpcMutationDeadlineMs ?? DEFAULT_RPC_MUTATION_DEADLINE_MS;
 
     const getHostInstanceId = () => this.getHostInstanceId();
 
@@ -170,6 +178,135 @@ export class FilePortService {
       capabilities,
       limits: this.getResourceLimits(),
     };
+  }
+
+  /**
+   * Workspace-scoped `op.status` lookup that prevents cross-workspace leakage and rebuilds (or omits)
+   * entry capabilities strictly according to the requesting session's CURRENT root grants!
+   */
+  async getOperationStatus(
+    sessionId: string,
+    op: string,
+  ): Promise<{ found: boolean; receipt?: OperationReceipt }> {
+    await this.init();
+    const session = this.roots.requireSession(sessionId);
+    const looked = await this.journal.lookupStatusForWorkspace(op, session.workspaceGrant.canonicalPath);
+    if (!looked) {
+      const active = this.inFlightRpcOps.get(op);
+      if (active && active.ownerWorkspaceRoot === session.workspaceGrant.canonicalPath) {
+        return {
+          found: true,
+          receipt: {
+            op,
+            status: "pending",
+            message: "Operation is still in progress on host",
+            committedAt: new Date().toISOString(),
+          },
+        };
+      }
+      return { found: false };
+    }
+    if (looked.inProgress) {
+      return { found: true, receipt: looked.receipt };
+    }
+
+    const baseReceipt: OperationReceipt = { ...looked.receipt };
+    // Never return persisted stale entry capabilities verbatim — authorize & rebuild for THIS session!
+    const targetPath = baseReceipt.entry?.displayPath ?? looked.targetPath;
+    if (baseReceipt.entry) {
+      delete baseReceipt.entry;
+    }
+    if (targetPath && baseReceipt.status === "committed") {
+      const authRoot = this.roots.findAuthorizingRoot(session, targetPath);
+      if (authRoot) {
+        const st = await statOptional(targetPath).catch(() => null);
+        if (st) {
+          baseReceipt.entry = await this.fs.buildEntry(session, authRoot.rootId, targetPath, st);
+        }
+      }
+    }
+    if (baseReceipt.conflict?.existingEntry) {
+      const conflictPath = baseReceipt.conflict.existingEntry.displayPath;
+      const authRoot = this.roots.findAuthorizingRoot(session, conflictPath);
+      const st = authRoot ? await statOptional(conflictPath).catch(() => null) : null;
+      if (authRoot && st) {
+        baseReceipt.conflict = {
+          ...baseReceipt.conflict,
+          existingEntry: await this.fs.buildEntry(session, authRoot.rootId, conflictPath, st),
+        };
+      } else {
+        const { existingEntry: _omit, ...restConflict } = baseReceipt.conflict;
+        baseReceipt.conflict = restConflict;
+      }
+    }
+    return { found: true, receipt: baseReceipt };
+  }
+
+  /**
+   * Executes a potentially long host mutation with a soft RPC deadline (default 20s < Paseo's 30s timeout).
+   * Fast operations return synchronously; slow operations return a `"pending"` handoff before the RPC
+   * deadline while completing cleanly on the host so the client can reconcile via `op.status`!
+   */
+  async runWithRpcDeadline<T>(
+    op: string,
+    task: () => Promise<T>,
+    onDeadline: () => T,
+    deadlineMs = this.rpcMutationDeadlineMs,
+    sessionId?: string,
+  ): Promise<T> {
+    let ownerWorkspaceRoot: string | undefined;
+    if (sessionId) {
+      try {
+        ownerWorkspaceRoot = this.roots.requireSession(sessionId).workspaceGrant.canonicalPath;
+      } catch {
+        ownerWorkspaceRoot = undefined;
+      }
+    }
+    const taskPromise = task();
+    const record = { promise: taskPromise, ownerWorkspaceRoot };
+    this.inFlightRpcOps.set(op, record);
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (this.inFlightRpcOps.get(op) === record) {
+        this.inFlightRpcOps.delete(op);
+      }
+    };
+    // Prevent unhandled rejection if the operation handed off to background after deadlineMs.
+    taskPromise.then(
+      () => cleanup(),
+      () => cleanup(),
+    );
+
+    try {
+      return await Promise.race([
+        taskPromise.finally(() => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }),
+        new Promise<T>((resolveDeadline) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolveDeadline(onDeadline());
+          }, Math.max(1, deadlineMs));
+        }),
+      ]);
+    } catch (error) {
+      if (timedOut) {
+        return onDeadline();
+      }
+      throw error;
+    }
+  }
+
+  async waitForInFlightOp(op: string): Promise<void> {
+    const active = this.inFlightRpcOps.get(op);
+    if (active) {
+      await active.promise.catch(() => {});
+    }
   }
 
   async dispose(): Promise<void> {

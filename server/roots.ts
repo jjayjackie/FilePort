@@ -111,9 +111,24 @@ export function isPathWithin(
 }
 
 /**
+ * Returns true only when a filesystem object identity carries a usable non-zero inode/file-ID.
+ * Prevents filesystems reporting `ino === 0` (e.g. FAT32/exFAT or synthetic fixtures) from
+ * falsely matching unrelated entries on the same device.
+ */
+export function hasUsableFileIdentity(
+  id: { dev: string | number | bigint; ino: string | number | bigint } | null | undefined,
+): boolean {
+  if (!id) return false;
+  const ino = String(id.ino);
+  const dev = String(id.dev);
+  return ino.length > 0 && ino !== "0" && dev.length > 0;
+}
+
+/**
  * Verifies actual filesystem object ancestry from `targetCanonical` up to `rootCanonical` using
  * kernel `(dev, ino)` identities. Prevents Windows case-sensitive NTFS sibling collisions
  * (where `C:\ws\Dir` and `C:\ws\dir` are distinct directories whose lowercased strings match).
+ * Fails closed when `expectedRootIdentity` is explicitly requested with an unusable zero inode.
  */
 export async function verifyPathDescendsFromRoot(
   rootCanonical: string,
@@ -122,18 +137,25 @@ export async function verifyPathDescendsFromRoot(
 ): Promise<boolean> {
   const normRoot = resolve(rootCanonical);
   const normTarget = resolve(targetCanonical);
+  if (expectedRootIdentity !== undefined && expectedRootIdentity !== null && !hasUsableFileIdentity(expectedRootIdentity)) {
+    return false;
+  }
   const rootIdentity = expectedRootIdentity ?? (await readDirIdentity(normRoot));
-  const hasUsableIdentity = Boolean(rootIdentity && !(rootIdentity.dev === "0" && rootIdentity.ino === "0"));
+  const useIdentity = hasUsableFileIdentity(rootIdentity);
 
   let cursor = normTarget;
   for (let depth = 0; depth < 256; depth += 1) {
     const st = await lstat(cursor, { bigint: true }).catch(() => null);
     if (st && !st.isSymbolicLink()) {
-      if (hasUsableIdentity && rootIdentity) {
-        if (String(st.dev) === rootIdentity.dev && String(st.ino) === rootIdentity.ino) {
+      if (useIdentity && rootIdentity) {
+        if (
+          hasUsableFileIdentity(st) &&
+          String(st.dev) === rootIdentity.dev &&
+          String(st.ino) === rootIdentity.ino
+        ) {
           return true;
         }
-      } else if (cursor === normRoot && st.isDirectory()) {
+      } else if (!expectedRootIdentity && cursor === normRoot && st.isDirectory()) {
         return true;
       }
     }
@@ -198,6 +220,11 @@ export class RootManager {
   private readonly caps = new Map<string, HandleTarget>();
   private readonly excludedDirs = new Set<string>();
   private readonly revokeListeners = new Set<RevocationListener>();
+  /**
+   * Grants already revoked in-memory whose durable removal from `root-grants.json` failed and
+   * must be retried before acknowledging revocation as settled (prevents resurrection on restart).
+   */
+  private readonly pendingRevocations = new Map<string, { rootId: string; canonicalPath: string }>();
   private initPromise: Promise<void> | null = null;
   private generation = 1;
   private policyInvalidError: string | null = null;
@@ -531,16 +558,19 @@ export class RootManager {
   }
 
   /**
-   * Checks whether creating or publishing a non-directory entry at `proposedPath` would collide
-   * with a configured or temporarily unavailable read-only policy prefix at or below `proposedPath`.
+   * Checks whether creating or publishing an entry at `proposedPath` would collide with a
+   * configured or temporarily unavailable read-only policy prefix at or below `proposedPath`.
    */
-  isBlockedByReadPolicyForCreate(proposedPath: string, kind: "file" | "directory" = "file"): boolean {
+  isBlockedByReadPolicyForCreate(
+    proposedPath: string,
+    kind: "file" | "directory" | "symlink" = "file",
+  ): boolean {
     const resolvedTarget = resolve(proposedPath);
     const directPolicy = this.findMostSpecificConfiguredPolicy(resolvedTarget);
     if (directPolicy && directPolicy.mode === "read") {
       return true;
     }
-    if (kind === "file") {
+    if (kind !== "directory") {
       for (const prefix of this.unavailableReadPolicies.keys()) {
         if (isPathWithin(resolvedTarget, prefix)) {
           return true;
@@ -553,6 +583,32 @@ export class RootManager {
       }
     }
     return false;
+  }
+
+  /**
+   * Validates that publishing a directory tree at `destRootCanonical` will not populate or block
+   * any configured or temporarily unavailable read-only policy path at `destRootCanonical` or any
+   * of its descendant paths. Re-call right before publication to catch live policy updates!
+   */
+  assertTreePathsNotBlockedByReadPolicy(
+    destRootCanonical: string,
+    descendants: ReadonlyArray<{ relPath: string; kind: "file" | "directory" | "symlink" }>,
+  ): void {
+    if (this.policyInvalidError) {
+      throw new Error(`Host policy configuration is invalid: ${this.policyInvalidError}`);
+    }
+    const normRoot = resolve(destRootCanonical);
+    if (this.isBlockedByReadPolicyForCreate(normRoot, "directory")) {
+      throw new Error("Destination path is blocked by a configured read-only host policy");
+    }
+    for (const entry of descendants) {
+      const candidatePath = join(normRoot, entry.relPath);
+      if (this.isBlockedByReadPolicyForCreate(candidatePath, entry.kind)) {
+        throw new Error(
+          `Tree publication path "${entry.relPath}" is blocked by a configured read-only host policy`,
+        );
+      }
+    }
   }
 
   /** Verifies that an authorized root directory still exists, is not a symlink, and retains its recorded `(dev, ino)`. */
@@ -682,13 +738,17 @@ export class RootManager {
 
   /**
    * Opens and pins a verified confined directory handle.
-   * On Linux, returns a `/proc/self/fd/<dirFd>/<childName>` resolver so subsequent child syscalls
-   * (`open`, `mkdir`, `lstat`, `unlink`) operate strictly relative to the pinned directory inode
-   * without re-resolving ancestor paths (closing ancestor-swap TOCTOU races).
+   * - Optionally validates `expectedDirIdentity` so background workers (such as tar archive jobs)
+   *   verify they opened the exact directory object originally authorized by the caller.
+   * - On Linux, returns a `/proc/self/fd/<dirFd>/<childName>` resolver so subsequent child syscalls
+   *   (`open`, `mkdir`, `lstat`, `unlink`) operate strictly relative to the pinned directory inode
+   *   without re-resolving ancestor paths (closing ancestor-swap TOCTOU races).
+   * - Provides `verifyStillPinned()` so all platforms re-verify root/ancestor/dir identity before mutation.
    */
   async openPinnedDirectory(
     session: SessionRecord,
     dirLexicalPath: string,
+    expectedDirIdentity?: { dev: string; ino: string } | null,
   ): Promise<{
     dirFd: FileHandle | null;
     canonicalDir: string;
@@ -696,6 +756,7 @@ export class RootManager {
     ancestorIdentities: AncestorIdentity[];
     dirIdentity: { dev: string; ino: string };
     childPath: (childName: string) => string;
+    verifyStillPinned: () => Promise<void>;
     close: () => Promise<void>;
   }> {
     const resolvedDir = resolve(dirLexicalPath);
@@ -712,6 +773,16 @@ export class RootManager {
     if (preBig.isSymbolicLink() || !preBig.isDirectory()) {
       throw new Error("Target directory changed concurrently into a non-directory");
     }
+    if (expectedDirIdentity) {
+      if (
+        !hasUsableFileIdentity(expectedDirIdentity) ||
+        !hasUsableFileIdentity(preBig) ||
+        String(preBig.dev) !== expectedDirIdentity.dev ||
+        String(preBig.ino) !== expectedDirIdentity.ino
+      ) {
+        throw new Error("Target directory object identity no longer matches the originally authorized directory");
+      }
+    }
 
     let dirFd: FileHandle | null = null;
     if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
@@ -722,6 +793,12 @@ export class RootManager {
         const fdStat = await dirFd.stat({ bigint: true });
         if (!fdStat.isDirectory() || fdStat.dev !== preBig.dev || fdStat.ino !== preBig.ino) {
           throw new Error("Directory identity changed concurrently while pinning handle");
+        }
+        if (
+          expectedDirIdentity &&
+          (String(fdStat.dev) !== expectedDirIdentity.dev || String(fdStat.ino) !== expectedDirIdentity.ino)
+        ) {
+          throw new Error("Pinned directory descriptor identity diverged from authorized directory");
         }
         await this.verifyAncestorChainUnchanged(root, ancestorIdentities);
         if (process.platform === "linux" && typeof dirFd.fd === "number" && dirFd.fd >= 0) {
@@ -738,14 +815,38 @@ export class RootManager {
 
     const useProcFd = process.platform === "linux" && dirFd !== null && typeof dirFd.fd === "number" && dirFd.fd >= 0;
     const pinnedFdNum = useProcFd ? dirFd!.fd : -1;
+    const dirIdentity = { dev: String(preBig.dev), ino: String(preBig.ino) };
+    const verifyStillPinned = async () => {
+      if (this.policyInvalidError) {
+        throw new Error(`Host policy configuration is invalid: ${this.policyInvalidError}`);
+      }
+      await this.verifyAncestorChainUnchanged(root, ancestorIdentities);
+      const curBig = await lstat(canonicalDir, { bigint: true }).catch(() => null);
+      if (
+        !curBig ||
+        curBig.isSymbolicLink() ||
+        !curBig.isDirectory() ||
+        String(curBig.dev) !== dirIdentity.dev ||
+        String(curBig.ino) !== dirIdentity.ino
+      ) {
+        throw new Error("Pinned directory was replaced or removed concurrently");
+      }
+      if (useProcFd && dirFd) {
+        const procPath = await readlink(`/proc/self/fd/${pinnedFdNum}`).catch(() => null);
+        if (procPath !== null && (procPath.endsWith(" (deleted)") || procPath !== canonicalDir)) {
+          throw new Error("Pinned directory kernel path changed concurrently");
+        }
+      }
+    };
     return {
       dirFd,
       canonicalDir,
       root,
       ancestorIdentities,
-      dirIdentity: { dev: String(preBig.dev), ino: String(preBig.ino) },
+      dirIdentity,
       childPath: (childName: string) =>
         useProcFd ? `/proc/self/fd/${pinnedFdNum}/${childName}` : join(canonicalDir, childName),
+      verifyStillPinned,
       close: async () => {
         if (dirFd) {
           await dirFd.close().catch(() => {});
@@ -1146,6 +1247,8 @@ export class RootManager {
       // Persist FIRST: if disk write fails, live `this.sharedRoots` remains completely unchanged!
       await this.saveGrantsSnapshot(candidateMap);
       this.sharedRoots.set(nextGrant.rootId, nextGrant);
+      // Saving succeeded cleanly, so any prior pending revocations are now also durably excluded.
+      this.pendingRevocations.clear();
       if (downgradedWriteToRead) {
         this.notifyRevoked(nextGrant.rootId, nextGrant.canonicalPath);
       }
@@ -1168,18 +1271,23 @@ export class RootManager {
     }
     return this.mutex.run("grants", async () => {
       const grant = this.sharedRoots.get(rootId);
-      if (!grant) {
+      const pending = this.pendingRevocations.get(rootId);
+      if (!grant && !pending) {
         return { revoked: false, roots: this.listPublicGrants(session) };
       }
-      if (!grant.removable) {
+      if (grant && !grant.removable) {
         throw new Error("Preconfigured host policy roots cannot be revoked from client");
       }
-      // Fail-closed: immediately revoke in memory and notify listeners, THEN persist to disk.
-      // If persistence fails, access remains denied in memory and the persistence error propagates.
-      this.sharedRoots.delete(rootId);
-      this.notifyRevoked(rootId, grant.canonicalPath);
-      this.pruneInvalidCaps();
+      // Fail-closed: immediately deny in memory and track as a pending durable revocation until
+      // `root-grants.json` excludes the grant. Retries repair disk state instead of returning false!
+      if (grant) {
+        this.sharedRoots.delete(rootId);
+        this.pendingRevocations.set(rootId, { rootId, canonicalPath: grant.canonicalPath });
+        this.notifyRevoked(rootId, grant.canonicalPath);
+        this.pruneInvalidCaps();
+      }
       await this.saveGrantsSnapshot(this.sharedRoots);
+      this.pendingRevocations.clear();
       return { revoked: true, roots: this.listPublicGrants(session) };
     });
   }

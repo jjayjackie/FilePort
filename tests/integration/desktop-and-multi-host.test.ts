@@ -18,7 +18,12 @@ import {
 } from "../../server/desktop/launch";
 import { desktopOpen } from "../../shared/contracts";
 import { FilePortService } from "../../server/service";
-import { parseWindowsIcaclsPrincipals, parseWindowsWhoamiCsv } from "../../server/storage";
+import {
+  parseWindowsIcaclsPrincipals,
+  parseWindowsWhoamiCsv,
+  writePrivateJsonAtomic,
+  writePrivateTextAtomic,
+} from "../../server/storage";
 
 function makeBoundProof(input: {
   deviceId: string;
@@ -729,23 +734,19 @@ test("pairing v2 serializes concurrent verifyProof + revoke across restart and i
     // 1. Legacy v1 desktop-pairing.json is explicitly invalidated with legacyRePairRequired: true!
     const legacyDeviceId = "dev-legacy-v1-001";
     const legacySecret = randomBytes(32).toString("hex");
-    await writeFile(
-      join(dataDir, "desktop-pairing.json"),
-      JSON.stringify({
-        version: 1,
-        epoch: 3,
-        devices: [
-          {
-            deviceId: legacyDeviceId,
-            deviceLabel: "Old Client",
-            deviceSecret: legacySecret,
-            pairedAt: new Date().toISOString(),
-          },
-        ],
-        recentNonces: [],
-      }),
-      "utf8",
-    );
+    await writePrivateJsonAtomic(join(dataDir, "desktop-pairing.json"), {
+      version: 1,
+      epoch: 3,
+      devices: [
+        {
+          deviceId: legacyDeviceId,
+          deviceLabel: "Old Client",
+          deviceSecret: legacySecret,
+          pairedAt: new Date().toISOString(),
+        },
+      ],
+      recentNonces: [],
+    });
 
     const guiEnv: DesktopLaunchEnvironment = {
       platform: "darwin",
@@ -1004,7 +1005,7 @@ test("Round 3 desktop hardening: mapping controls SSH shell, nested mount detect
 
     // 7. MEDIUM #22: Corrupted mount-mappings.json fails closed instead of silently loading an empty store!
     await svc.dispose();
-    await writeFile(join(dataDir, "mount-mappings.json"), "{corrupt-json", "utf8");
+    await writePrivateTextAtomic(join(dataDir, "mount-mappings.json"), "{corrupt-json");
     const brokenSvc = new FilePortService({
       dataDir,
       resolveWorkspaceDirectory: async () => mountRoot,
@@ -1028,49 +1029,45 @@ test("Round 4 desktop: full OS mount topology detects nested local mount beneath
 
   // 1. MEDIUM #21: Write a legacy v1 `mount-mappings.json` where v1 client had prefilled `remoteShellFlavor: "posix"`.
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(dataDir, "mount-mappings.json"),
-    JSON.stringify({
-      version: 1,
-      counter: 1,
-      revision: "rev-1-legacy",
-      mappings: [
-        {
-          id: "map-legacy-v1",
-          desktopHostId: "srv_L",
-          remoteHostId: "srv_R",
-          remoteHostLabel: "Remote R",
-          remotePrefix: "/srv",
-          remoteFlavor: "posix",
-          remoteShellFlavor: "posix",
-          localPrefix: mountRoot,
-          protocol: "sshfs",
-          mountIdentity: "mnt_outer",
-          sshHost: "srv.example.com",
-          sshUser: "alice",
-          sshPort: 22,
-          enabled: true,
-        },
-        {
-          id: "map-manual-unbound",
-          desktopHostId: "srv_L",
-          remoteHostId: "srv_R2",
-          remoteHostLabel: "Manual R2",
-          remotePrefix: "/srv",
-          remoteFlavor: "posix",
-          remoteShellFlavor: "unknown",
-          localPrefix: mountRoot,
-          protocol: "sshfs",
-          mountIdentity: null,
-          sshHost: "other-host.example.com",
-          sshUser: null,
-          sshPort: null,
-          enabled: true,
-        },
-      ],
-    }),
-    { mode: 0o600 },
-  );
+  await writePrivateJsonAtomic(join(dataDir, "mount-mappings.json"), {
+    version: 1,
+    counter: 1,
+    revision: "rev-1-legacy",
+    mappings: [
+      {
+        id: "map-legacy-v1",
+        desktopHostId: "srv_L",
+        remoteHostId: "srv_R",
+        remoteHostLabel: "Remote R",
+        remotePrefix: "/srv",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+        localPrefix: mountRoot,
+        protocol: "sshfs",
+        mountIdentity: "mnt_outer",
+        sshHost: "srv.example.com",
+        sshUser: "alice",
+        sshPort: 22,
+        enabled: true,
+      },
+      {
+        id: "map-manual-unbound",
+        desktopHostId: "srv_L",
+        remoteHostId: "srv_R2",
+        remoteHostLabel: "Manual R2",
+        remotePrefix: "/srv",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "unknown",
+        localPrefix: mountRoot,
+        protocol: "sshfs",
+        mountIdentity: null,
+        sshHost: "other-host.example.com",
+        sshUser: null,
+        sshPort: null,
+        enabled: true,
+      },
+    ],
+  });
 
   const svc = new FilePortService({
     dataDir,
@@ -1145,6 +1142,185 @@ test("Round 4 desktop: full OS mount topology detects nested local mount beneath
       action: "reveal",
     });
     assert.equal(unboundRes.status, "unavailable");
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 5 desktop: unbound manual mapping verifies protocol/host/port/user/export AND Darwin same-mountpoint overmount fails closed", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r5-desktop-")));
+  const dataDir = join(root, "data");
+  const mountRoot = join(root, "Volumes-devbox");
+  await mkdir(mountRoot, { recursive: true });
+  await writeFile(join(mountRoot, "app.ts"), "export const ok = true;\n", "utf8");
+
+  let simulateOvermount = false;
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => mountRoot,
+    mountDiscover: async () => [
+      {
+        mountId: "mnt_devbox",
+        liveInstanceId: undefined,
+        protocol: "sshfs",
+        localMountpoint: mountRoot,
+        remoteUri: null,
+        remoteHost: "srv.example.com",
+        remoteUser: "alice",
+        remotePort: 22,
+        remotePrefix: "/srv/app",
+        mountRoot: "/",
+        fsType: "osxfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ],
+    mountTopology: async () =>
+      simulateOvermount
+        ? [
+            { mountpoint: mountRoot, fsType: "osxfuse" },
+            { mountpoint: mountRoot, fsType: "apfs" },
+          ]
+        : [{ mountpoint: mountRoot, fsType: "osxfuse" }],
+    launchEnv: {
+      platform: "darwin",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    },
+  });
+
+  try {
+    await svc.init();
+    const saveMapping = async (
+      overrides: Partial<{
+        id: string;
+        remoteHostId: string;
+        remotePrefix: string;
+        protocol: "sshfs" | "unknown";
+        mountIdentity: string | null;
+        sshHost: string | null;
+        sshUser: string | null;
+        sshPort: number | null;
+      }>,
+    ) => {
+      const cur = await svc.mappings.list();
+      await svc.mappings.save(cur.revision, {
+        id: overrides.id ?? "map-test",
+        desktopHostId: "srv_L",
+        remoteHostId: overrides.remoteHostId ?? "srv_R",
+        remoteHostLabel: "Devbox",
+        remotePrefix: overrides.remotePrefix ?? "/srv/app",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "unknown",
+        localPrefix: mountRoot,
+        protocol: overrides.protocol ?? "sshfs",
+        mountIdentity: overrides.mountIdentity !== undefined ? overrides.mountIdentity : null,
+        sshHost: overrides.sshHost !== undefined ? overrides.sshHost : "srv.example.com",
+        sshUser: overrides.sshUser !== undefined ? overrides.sshUser : "alice",
+        sshPort: overrides.sshPort !== undefined ? overrides.sshPort : 22,
+        enabled: true,
+      });
+    };
+
+    // 1. protocol: "unknown" unbound mapping -> MUST be rejected!
+    await saveMapping({ id: "m-proto", remoteHostId: "srv_proto", protocol: "unknown" });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_proto",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/app/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "unavailable",
+    );
+
+    // 2. Mismatched port (2222 vs 22) -> MUST be rejected!
+    await saveMapping({ id: "m-port", remoteHostId: "srv_port", sshPort: 2222 });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_port",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/app/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "unavailable",
+    );
+
+    // 3. Mismatched user (bob vs alice) -> MUST be rejected!
+    await saveMapping({ id: "m-user", remoteHostId: "srv_user", sshUser: "bob" });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_user",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/app/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "unavailable",
+    );
+
+    // 4. Mismatched remotePrefix export (/srv/other vs /srv/app) -> MUST be rejected!
+    await saveMapping({ id: "m-export", remoteHostId: "srv_export", remotePrefix: "/srv/other" });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_export",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/other/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "unavailable",
+    );
+
+    // 5. Exact matching unbound manual mapping -> SUCCEEDS!
+    await saveMapping({ id: "m-exact", remoteHostId: "srv_exact" });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_exact",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/app/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "matched",
+    );
+
+    // 6. Darwin same-mountpoint overmount (2 mounts stacked at exact same mountpoint) -> MUST reject as mount_offline!
+    simulateOvermount = true;
+    await saveMapping({ id: "m-bound", remoteHostId: "srv_overmount", mountIdentity: "mnt_devbox" });
+    assert.equal(
+      (
+        await svc.desktopResolver.resolveAction({
+          deviceId: "dev-r5",
+          remoteHostId: "srv_overmount",
+          remoteHostName: "srv.example.com",
+          remotePath: "/srv/app/app.ts",
+          remoteFlavor: "posix",
+          action: "reveal",
+        })
+      ).status,
+      "mount_offline",
+    );
   } finally {
     await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });

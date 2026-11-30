@@ -142,10 +142,21 @@ export class MountDiscoveryService {
       };
     }
 
+    // Fail closed if multiple discovered mounts occupy the exact same winning mountpoint (same-path overmount)!
+    const tiedWinners = covering.filter((c) => c.canonicalMountpoint === winner.canonicalMountpoint);
+    if (tiedWinners.length > 1) {
+      return {
+        live: false,
+        mount: best,
+        reason: "Multiple mounts occupy the same mountpoint; ambiguous overmount rejected",
+      };
+    }
+
     // Check the FULL unfiltered OS mount topology (including local/bind/tmpfs/mount #129+) to detect
-    // any nested local or unrecognized mount shadowing the matched network mount on `localTargetPath`!
+    // any nested local mount OR same-mountpoint overmount (even on Darwin where liveInstanceId is absent)!
     const fullTopology = await this.discoverFullTopology();
     if (fullTopology) {
+      let samePathTopologyCount = 0;
       for (const entry of fullTopology) {
         const topoCanonical = await resolveValidMountpoint(entry.mountpoint);
         if (!topoCanonical) continue;
@@ -159,18 +170,33 @@ export class MountDiscoveryService {
             reason: `Target path is shadowed by a nested OS mountpoint (${entry.fsType}) beneath the expected share`,
           };
         }
-        // If another mount sits at the exact same canonical mountpoint with a different kernel mount ID, reject!
-        if (
-          topoCanonical === winner.canonicalMountpoint &&
-          best.liveInstanceId &&
-          entry.liveInstanceId &&
-          entry.liveInstanceId !== best.liveInstanceId
-        ) {
-          return {
-            live: false,
-            mount: best,
-            reason: "Expected mountpoint is overmounted by another OS filesystem instance",
-          };
+        if (topoCanonical === winner.canonicalMountpoint) {
+          samePathTopologyCount += 1;
+          if (samePathTopologyCount > 1) {
+            return {
+              live: false,
+              mount: best,
+              reason: "Expected mountpoint is overmounted by another OS filesystem at the exact same path",
+            };
+          }
+          if (
+            best.liveInstanceId &&
+            entry.liveInstanceId &&
+            entry.liveInstanceId !== best.liveInstanceId
+          ) {
+            return {
+              live: false,
+              mount: best,
+              reason: "Expected mountpoint is overmounted by another OS filesystem instance",
+            };
+          }
+          if (entry.fsType && best.fsType && entry.fsType.toLowerCase() !== best.fsType.toLowerCase()) {
+            return {
+              live: false,
+              mount: best,
+              reason: `Expected mountpoint filesystem type changed (${entry.fsType} !== ${best.fsType})`,
+            };
+          }
         }
       }
     }

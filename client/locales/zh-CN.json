@@ -132,7 +132,8 @@
       "skipped": "已跳过",
       "aborted": "已取消",
       "expired": "已过期",
-      "failed": "失败"
+      "failed": "失败",
+      "indeterminate": "结果未确认"
     },
     "error": {
       "keepBothDenied": "当前冲突目标不允许保留副本。",

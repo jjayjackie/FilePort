@@ -58,6 +58,78 @@ import {
   type DesktopHandoffRequest,
 } from "./web";
 
+export type ParsedManualLocator =
+  | {
+      kind: "bind";
+      remoteHostId: string;
+      remoteHostName: string;
+      remotePrefix: string;
+      remoteFlavor: PlatformFlavor;
+    }
+  | {
+      kind: "handoff";
+      remoteHostId: string;
+      remoteHostName: string;
+      remotePath: string;
+      remoteParentDir?: string;
+      remoteFlavor: PlatformFlavor;
+      remoteShellFlavor?: RemoteShellFlavor;
+      entryKind: DesktopHandoffRequest["entryKind"];
+      action: DesktopActionKind;
+    };
+
+/**
+ * Parses either a JSON desktop handoff locator or a `host:/path` text locator WITHOUT trimming
+ * leading/trailing whitespace from valid filesystem paths (so `host:/srv/name ` preserves `name `).
+ */
+export function parseManualLocatorInput(rawInput: string): ParsedManualLocator | null {
+  if (!rawInput || rawInput.replace(/[\r\n]/g, "").length === 0) return null;
+  if (/^\s*\{/.test(rawInput)) {
+    try {
+      const parsed = JSON.parse(rawInput.trim()) as Partial<DesktopHandoffRequest>;
+      if (parsed.remoteHostId && parsed.remotePath) {
+        if (parsed.bindOnly) {
+          return {
+            kind: "bind",
+            remoteHostId: parsed.remoteHostId,
+            remoteHostName: parsed.remoteHostName ?? parsed.remoteHostId,
+            remotePrefix: parsed.remoteParentDir ?? parsed.remotePath,
+            remoteFlavor: parsed.remoteFlavor === "win32" ? "win32" : "posix",
+          };
+        }
+        return {
+          kind: "handoff",
+          remoteHostId: parsed.remoteHostId,
+          remoteHostName: parsed.remoteHostName ?? parsed.remoteHostId,
+          remotePath: parsed.remotePath,
+          remoteParentDir: parsed.remoteParentDir,
+          remoteFlavor: parsed.remoteFlavor ?? "posix",
+          remoteShellFlavor: parsed.remoteShellFlavor,
+          entryKind: parsed.entryKind ?? "file",
+          action: parsed.action ?? "reveal",
+        };
+      }
+    } catch {
+      // Fall through to host:path text parser below.
+    }
+  }
+  const withoutNewlines = rawInput.replace(/^[\r\n]+|[\r\n]+$/g, "");
+  const idx = withoutNewlines.indexOf(":");
+  if (idx <= 0) return null;
+  const hostPart = withoutNewlines.slice(0, idx).trim();
+  const pathPart = withoutNewlines.slice(idx + 1);
+  if (!hostPart || pathPart.length === 0) return null;
+  return {
+    kind: "handoff",
+    remoteHostId: hostPart,
+    remoteHostName: hostPart,
+    remotePath: pathPart,
+    remoteFlavor: "posix",
+    entryKind: "file",
+    action: "reveal",
+  };
+}
+
 /**
  * Global Connections screen: pairs the local desktop host via an out-of-band local verification
  * file (`pairing-code.txt`), inspects active OS mounts, manages persistent remote-to-local mount
@@ -555,66 +627,39 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const handleParseManualLocator = () => {
-    const raw = manualLocator.trim();
-    if (!raw) return;
-    try {
-      const parsed = JSON.parse(raw) as Partial<DesktopHandoffRequest>;
-      if (parsed.remoteHostId && parsed.remotePath) {
-        resolveGenRef.current += 1;
-        setWrongHostTarget(null);
-        setResolvedHandoff(null);
-        if (parsed.bindOnly) {
-          // Preserve bind-only intent from manual locator -> prefill mapping editor directly!
-          setHandoffReq(null);
-          setEditingMappingId(null);
-          setRemoteHostId(parsed.remoteHostId);
-          setRemoteHostLabel(parsed.remoteHostName ?? parsed.remoteHostId);
-          setRemotePrefix(parsed.remoteParentDir ?? parsed.remotePath);
-          setRemoteFlavor(parsed.remoteFlavor === "win32" ? "win32" : "posix");
-          setRemoteShellFlavor("unknown");
-          setManualLocator("");
-          return;
-        }
-        const req: DesktopHandoffRequest = {
-          requestId: randomUuidClient(),
-          desktopHostId: host.id,
-          remoteHostId: parsed.remoteHostId,
-          remoteHostName: parsed.remoteHostName ?? parsed.remoteHostId,
-          remotePath: parsed.remotePath,
-          remoteParentDir: parsed.remoteParentDir,
-          remoteFlavor: parsed.remoteFlavor ?? "posix",
-          remoteShellFlavor: parsed.remoteShellFlavor,
-          entryKind: parsed.entryKind ?? "file",
-          action: parsed.action ?? "reveal",
-          createdAtMs: Date.now(),
-          expiresAtMs: Date.now() + 60_000,
-        };
-        setHandoffReq(req);
-        setManualLocator("");
-        return;
-      }
-    } catch {
-      const idx = raw.indexOf(":");
-      if (idx > 0) {
-        const req: DesktopHandoffRequest = {
-          requestId: randomUuidClient(),
-          desktopHostId: host.id,
-          remoteHostId: raw.slice(0, idx).trim(),
-          remoteHostName: raw.slice(0, idx).trim(),
-          remotePath: raw.slice(idx + 1).trim(),
-          remoteFlavor: "posix",
-          entryKind: "file",
-          action: "reveal",
-          createdAtMs: Date.now(),
-          expiresAtMs: Date.now() + 60_000,
-        };
-        resolveGenRef.current += 1;
-        setWrongHostTarget(null);
-        setResolvedHandoff(null);
-        setHandoffReq(req);
-        setManualLocator("");
-      }
+    const parsedLocator = parseManualLocatorInput(manualLocator);
+    if (!parsedLocator) return;
+    resolveGenRef.current += 1;
+    setWrongHostTarget(null);
+    setResolvedHandoff(null);
+    if (parsedLocator.kind === "bind") {
+      // Preserve bind-only intent from manual locator -> prefill mapping editor directly!
+      setHandoffReq(null);
+      setEditingMappingId(null);
+      setRemoteHostId(parsedLocator.remoteHostId);
+      setRemoteHostLabel(parsedLocator.remoteHostName);
+      setRemotePrefix(parsedLocator.remotePrefix);
+      setRemoteFlavor(parsedLocator.remoteFlavor);
+      setRemoteShellFlavor("unknown");
+      setManualLocator("");
+      return;
     }
+    const req: DesktopHandoffRequest = {
+      requestId: randomUuidClient(),
+      desktopHostId: host.id,
+      remoteHostId: parsedLocator.remoteHostId,
+      remoteHostName: parsedLocator.remoteHostName,
+      remotePath: parsedLocator.remotePath,
+      remoteParentDir: parsedLocator.remoteParentDir,
+      remoteFlavor: parsedLocator.remoteFlavor,
+      remoteShellFlavor: parsedLocator.remoteShellFlavor,
+      entryKind: parsedLocator.entryKind,
+      action: parsedLocator.action,
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    };
+    setHandoffReq(req);
+    setManualLocator("");
   };
 
   const desktopActionLabelKey = (action: DesktopActionKind): `desktopAction.${DesktopActionKind}` =>

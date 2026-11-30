@@ -16,7 +16,7 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
 async function loadClientModules() {
-  const [webBuild, transfersBuild, actionsBuild] = await Promise.all([
+  const [webBuild, transfersBuild, actionsBuild, connectionsBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
       entryPoints: ["client/web.ts"],
@@ -42,6 +42,26 @@ async function loadClientModules() {
     build({
       absWorkingDir: repoRoot,
       entryPoints: ["client/actions.tsx"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      jsx: "automatic",
+      mainFields: ["module", "main"],
+      external: [
+        "react",
+        "react/jsx-runtime",
+        "react-native",
+        "@getpaseo/plugin",
+        "@getpaseo/plugin/client",
+        "@getpaseo/plugin/client/ui",
+        "zod",
+      ],
+    }),
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["client/connections.tsx"],
       bundle: true,
       write: false,
       format: "cjs",
@@ -103,6 +123,13 @@ async function loadClientModules() {
           useTerminals: () => [],
           useTranslation: () => ({ t: (k: string) => k }),
           useToast: () => ({ show: () => {}, error: () => {} }),
+          useHosts: () => [],
+          useSettings: () => ({ status: "loading" }),
+          SettingsCard: () => null,
+          SettingsRow: () => null,
+          SettingsSection: () => null,
+          SettingsSelect: () => null,
+          SettingsSwitch: () => null,
           Icon: () => null,
           Modal: Object.assign(() => null, { Content: () => null }),
           ScrollView: () => null,
@@ -131,7 +158,11 @@ async function loadClientModules() {
     actionsBuild.outputFiles[0].text,
     "actions.cjs",
   ) as typeof import("../../client/actions");
-  return { web, transfers, actions };
+  const connections = evalMod(
+    connectionsBuild.outputFiles[0].text,
+    "connections.cjs",
+  ) as typeof import("../../client/connections");
+  return { web, transfers, actions, connections };
 }
 
 function makeFakeFile(name: string, content: string) {
@@ -891,4 +922,150 @@ test("Round 4 client resilience: transient commit disconnect reconciles with bac
     "Fallback",
   );
   assert.equal(formatted, "Partial cleanup (keep-a.txt, keep-b.txt (+2))");
+
+  // 4. Round 5 LOW #27: 6 affected names with affectedCount: 6 displays 3 names AND (+3) hidden!
+  const formattedSix = actions.formatConflictForDisplay(
+    {
+      code: "skipped_entry",
+      message: "raw",
+      affectedNames: ["a", "b", "c", "d", "e", "f"],
+      affectedCount: 6,
+    },
+    (key, params) => {
+      if (key === "conflict.skipped_entry") return "Skipped";
+      if (key === "conflict.withDetails") return `${params?.summary} (${params?.details})`;
+      return key;
+    },
+    "Fallback",
+  );
+  assert.equal(formattedSix, "Skipped (a, b, c (+3))");
+});
+
+test("Round 5 client (#24, #28): lost upload.finish retried when lease is transferring, unknown post-restart outcome releases queue slot, and manual locator preserves trailing spaces", async () => {
+  const { transfers, connections } = await loadClientModules();
+
+  // 1. LOW #28: Manual text locator preserves leading & trailing spaces in valid filenames!
+  const parsedSpace = connections.parseManualLocatorInput("devbox:/srv/app/trailing ");
+  assert.ok(parsedSpace && parsedSpace.kind === "handoff");
+  assert.equal(parsedSpace.remoteHostId, "devbox");
+  assert.equal(parsedSpace.remotePath, "/srv/app/trailing ");
+
+  // 2. MEDIUM #24a: Lost upload.finish request (transfer.status returns `transferring` with all bytes acked) -> retries upload.finish and commits!
+  const qLostFinish = new transfers.TransferQueue({ pollBaseMs: 5, pollMaxMs: 20 });
+  let finishAttempts = 0;
+  let lostAbortCalls = 0;
+  const lostFinishRpc: TransferRpcBindings = {
+    wireEcho: async (b) => b,
+    entryCreate: async ({ op }) => ({ op, status: "committed", committedAt: new Date().toISOString() }),
+    uploadBegin: async () => ({ status: "ready", transfer: "1".repeat(64), nextOffset: 0 }),
+    uploadPut: async (frame) => ({ nextOffset: frame.byteLength - 41 }),
+    uploadPut64: async () => ({ nextOffset: 0 }),
+    uploadFinish: async ({ op }) => {
+      finishAttempts += 1;
+      if (finishAttempts === 1) throw new Error("Request dropped before reaching host");
+      return { op, status: "committed", committedAt: new Date().toISOString() };
+    },
+    transferStatus: async ({ transfer }) => ({
+      transfer,
+      direction: "upload",
+      phase: "transferring",
+      acknowledgedOffset: 5,
+      totalSize: 5,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+    transferAbort: async ({ transfer }) => {
+      lostAbortCalls += 1;
+      return {
+        transfer,
+        direction: "upload",
+        phase: "aborted",
+        acknowledgedOffset: 0,
+        totalSize: 5,
+        expiresAt: new Date().toISOString(),
+      };
+    },
+    downloadPrepare: async () => ({ jobId: "0".repeat(64) }),
+    downloadRead: async () => new Uint8Array(),
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+    downloadClose: async () => ({ closed: true }),
+    jobStatus: async ({ jobId }) => ({
+      jobId,
+      kind: "tar",
+      status: "completed",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: 0,
+      truncated: false,
+    }),
+    jobCancel: async ({ jobId }) => ({
+      jobId,
+      kind: "tar",
+      status: "cancelled",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: 0,
+      truncated: false,
+    }),
+    opStatus: async () => ({ found: false }),
+  };
+
+  await qLostFinish.enqueueDroppedItems({
+    rpc: lostFinishRpc,
+    session: "4".repeat(64),
+    targetDirCap: "0".repeat(64),
+    targetDisplayPath: "/ws",
+    dropped: [{ kind: "file", relativeSegments: ["retry-finish.txt"], file: makeFakeFile("retry-finish.txt", "hello") }],
+  });
+  for (let i = 0; i < 60; i += 1) {
+    if (qLostFinish.getSnapshot()[0]?.phase === "committed") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(qLostFinish.getSnapshot()[0]?.phase, "committed");
+  assert.equal(finishAttempts, 2, "Must retry upload.finish when host reports transferring with full bytes acknowledged");
+  assert.equal(lostAbortCalls, 0);
+  qLostFinish.dispose();
+
+  // 3. MEDIUM #24b: Unknown lease + invalid session after daemon restart settles to `"indeterminate"` and RELEASES queue slot so next upload proceeds!
+  const qSlotRelease = new transfers.TransferQueue({ pollBaseMs: 5, pollMaxMs: 10, maxUnknownPolls: 2 });
+  qSlotRelease.setMaxConcurrent(1);
+  let nextTransferIdx = 0;
+  const slotRpc: TransferRpcBindings = {
+    ...lostFinishRpc,
+    uploadBegin: async () => {
+      nextTransferIdx += 1;
+      return { status: "ready", transfer: String(nextTransferIdx).repeat(64), nextOffset: 0 };
+    },
+    uploadFinish: async ({ transfer, op }) => {
+      if (transfer === "1".repeat(64)) throw new Error("Daemon restarted mid-commit");
+      return { op, status: "committed", committedAt: new Date().toISOString() };
+    },
+    transferStatus: async () => {
+      throw new Error("Transfer not found");
+    },
+    opStatus: async () => {
+      throw new Error("Invalid session");
+    },
+  };
+
+  await qSlotRelease.enqueueDroppedItems({
+    rpc: slotRpc,
+    session: "5".repeat(64),
+    targetDirCap: "0".repeat(64),
+    targetDisplayPath: "/ws",
+    dropped: [
+      { kind: "file", relativeSegments: ["first-unknown.txt"], file: makeFakeFile("first-unknown.txt", "alpha") },
+      { kind: "file", relativeSegments: ["second-queued.txt"], file: makeFakeFile("second-queued.txt", "bravo") },
+    ],
+  });
+  for (let i = 0; i < 80; i += 1) {
+    const snap = qSlotRelease.getSnapshot();
+    const first = snap.find((it) => it.name === "first-unknown.txt");
+    const second = snap.find((it) => it.name === "second-queued.txt");
+    if (first?.phase === "indeterminate" && second?.phase === "committed") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const finalSnap = qSlotRelease.getSnapshot();
+  assert.equal(finalSnap.find((it) => it.name === "first-unknown.txt")?.phase, "indeterminate");
+  assert.equal(finalSnap.find((it) => it.name === "second-queued.txt")?.phase, "committed");
+  qSlotRelease.dispose();
 });

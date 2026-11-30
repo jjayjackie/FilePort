@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HostSettingsSchema, makeConflict, MutationConflictSchema, type HostSettings } from "../../shared/schemas";
+import { promisify } from "node:util";
+import { HostSettingsSchema, makeConflict, MutationConflictSchema, OperationReceiptSchema, type HostSettings } from "../../shared/schemas";
 import {
   createDisplacedBackupVerified,
   disposeVerifiedBackup,
   formatRevision,
+  moveFileSameVolumeIsolated,
   publishDirectoryNoReplace,
+  removeOwnedStageTree,
   removeVerifiedManifestSource,
   rollbackBackupSafe,
   verifyCopiedTreeManifestOnSource,
@@ -23,7 +27,11 @@ import {
   OwnerOnlyPermissionError,
   parseWindowsOwnerPair,
   parseWindowsOwnerSid,
+  readPrivateJson,
+  writePrivateJsonAtomic,
 } from "../../server/storage";
+
+const execFileAsync = promisify(execFile);
 
 async function createIsolatedFixture(initialSettings?: Partial<HostSettings>) {
   const root = await mkdtemp(join(tmpdir(), "fileport-fs-test-"));
@@ -873,33 +881,29 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
     const crashOp = randomUUID();
     await fx.service.dispose();
 
-    await writeFile(
-      join(fx.dataDir, "operation-journal.json"),
-      JSON.stringify({
-        version: 2,
-        records: [
-          {
-            op: crashOp,
-            scope: "trash.restore",
-            requestHash: "d".repeat(64),
-            state: "in_flight",
-            evidence: {
-              phase: "publishing",
-              targetPath: preciousPath,
-              priorTargetRev: formatRevision(bakSt),
-              priorTargetIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
-              backupPath,
-              backupIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
-              stagePath: payloadPath,
-              stageIdentity: { dev: String(payloadSt.dev), ino: String(payloadSt.ino) },
-              stageDisposable: false,
-            },
-            recordedAtMs: Date.now(),
+    await writePrivateJsonAtomic(join(fx.dataDir, "operation-journal.json"), {
+      version: 2,
+      records: [
+        {
+          op: crashOp,
+          scope: "trash.restore",
+          requestHash: "d".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "publishing",
+            targetPath: preciousPath,
+            priorTargetRev: formatRevision(bakSt),
+            priorTargetIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
+            backupPath,
+            backupIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
+            stagePath: payloadPath,
+            stageIdentity: { dev: String(payloadSt.dev), ino: String(payloadSt.ino) },
+            stageDisposable: false,
           },
-        ],
-      }),
-      "utf8",
-    );
+          recordedAtMs: Date.now(),
+        },
+      ],
+    });
 
     const restarted = new FilePortService({
       dataDir: fx.dataDir,
@@ -1077,11 +1081,10 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
         const legacy1 = join(migRoot, "file-port-0123456789ab");
         const activeNew = join(migRoot, "file-port");
         await mkdir(legacy1, { recursive: true, mode: 0o700 });
-        await writeFile(
-          join(legacy1, "host-instance-id.json"),
-          JSON.stringify({ version: 1, hostInstanceId: "f".repeat(64) }),
-          { mode: 0o600 },
-        );
+        await writePrivateJsonAtomic(join(legacy1, "host-instance-id.json"), {
+          version: 1,
+          hostInstanceId: "f".repeat(64),
+        });
         const mig1 = await migrateLegacyPluginDataIfNeeded(activeNew, migRoot);
         assert.equal(mig1.status, "migrated");
         assert.ok(await stat(join(activeNew, "host-instance-id.json")).then(() => true, () => false));
@@ -1097,8 +1100,8 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
           const actMulti = join(migRootMulti, "file-port");
           await mkdir(legA, { recursive: true, mode: 0o700 });
           await mkdir(legB, { recursive: true, mode: 0o700 });
-          await writeFile(join(legA, "host-instance-id.json"), JSON.stringify({ version: 1, hostInstanceId: "a".repeat(64) }), { mode: 0o600 });
-          await writeFile(join(legB, "host-instance-id.json"), JSON.stringify({ version: 1, hostInstanceId: "b".repeat(64) }), { mode: 0o600 });
+          await writePrivateJsonAtomic(join(legA, "host-instance-id.json"), { version: 1, hostInstanceId: "a".repeat(64) });
+          await writePrivateJsonAtomic(join(legB, "host-instance-id.json"), { version: 1, hostInstanceId: "b".repeat(64) });
           const migMulti = await migrateLegacyPluginDataIfNeeded(actMulti, migRootMulti);
           assert.equal(migMulti.status, "multiple_preserved");
           assert.equal(migMulti.candidates?.length, 2);
@@ -1111,6 +1114,733 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
       }
     } finally {
       await restarted.dispose();
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, leaf permissions, migration & op.status", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const sessA = await fx.service.openSession("wks_demo");
+
+    // 1. BLOCKER #1: Upgrading from pre-Round-4 `in_flight` `trash.restore` record WITHOUT `stageDisposable`
+    //    MUST preserve BOTH restored destination AND Trash payload (strict opt-in disposable stage!).
+    const legPrecious = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: sessA.initialDir.dir,
+      kind: "file",
+      name: "upgrade-precious.txt",
+      op: randomUUID(),
+    });
+    const legPreciousPath = join(fx.wsDir, "upgrade-precious.txt");
+    await writeFile(legPreciousPath, "UPGRADE-TRASH-PAYLOAD", "utf8");
+    const stLegPrecious = await lstat(legPreciousPath, { bigint: true });
+    const legTrashed = await fx.service.trash.put({
+      session: sessA.session,
+      entries: [{ entry: legPrecious.entry!.id, expectedRev: formatRevision(stLegPrecious) }],
+      op: randomUUID(),
+    });
+    const legTrashId = legTrashed.trashed[0].trashId;
+    const legPayloadPath = join(fx.dataDir, "trash", legTrashId, "payload");
+    const legPayloadSt = await lstat(legPayloadPath, { bigint: true });
+    await writeFile(legPreciousPath, "UPGRADE-DISPLACED-DEST", "utf8");
+    const legBackupPath = join(fx.wsDir, ".upgrade-precious.txt.fileport-bak-r5-1");
+    await rename(legPreciousPath, legBackupPath);
+    const legBakSt = await lstat(legBackupPath, { bigint: true });
+
+    // 2. BLOCKER #2: Write-ahead `backup_planned` crash on BOTH sides of rename:
+    //    (a) Crash BEFORE rename (target intact, backup absent) -> settles failed, target untouched.
+    const preRenameTarget = join(fx.wsDir, "planned-before-rename.txt");
+    await writeFile(preRenameTarget, "INTACT-BEFORE-RENAME", "utf8");
+    const preRenameSt = await lstat(preRenameTarget, { bigint: true });
+    const preRenameBak = join(fx.wsDir, ".planned-before-rename.txt.fileport-bak-r5-a");
+    //    (b) Crash AFTER rename before backup_created (backup present, target absent) -> restores target!
+    const postRenameTarget = join(fx.wsDir, "planned-after-rename.txt");
+    await writeFile(postRenameTarget, "RESTORE-AFTER-RENAME", "utf8");
+    const postRenameBak = join(fx.wsDir, ".planned-after-rename.txt.fileport-bak-r5-b");
+    await rename(postRenameTarget, postRenameBak);
+    const postRenameBakSt = await lstat(postRenameBak, { bigint: true });
+
+    // 3. BLOCKER #4: Restart recovery backup disposal refuses to delete a dir backup that acquired a child
+    //    AND refuses to delete a file backup modified in place under the same inode, surfacing warnings + indeterminate!
+    const livePublishedDir = join(fx.wsDir, "published-target-dir");
+    await mkdir(livePublishedDir);
+    const livePublishedDirSt = await lstat(livePublishedDir, { bigint: true });
+    const dirBakWithChild = join(fx.wsDir, ".published-target-dir.fileport-bak-r5-dir");
+    await mkdir(dirBakWithChild);
+    const dirBakStInitial = await lstat(dirBakWithChild, { bigint: true });
+    await writeFile(join(dirBakWithChild, "late-file.txt"), "KEEP-ME", "utf8");
+
+    const livePublishedFile = join(fx.wsDir, "published-target-file.txt");
+    await writeFile(livePublishedFile, "NEW-UPLOADED-CONTENT", "utf8");
+    const livePublishedHash = createHash("sha256").update("NEW-UPLOADED-CONTENT").digest("hex");
+    const editedFileBak = join(fx.wsDir, ".published-target-file.txt.fileport-bak-r5-file");
+    await writeFile(editedFileBak, "BAK-V1", "utf8");
+    const editedFileBakSt1 = await lstat(editedFileBak, { bigint: true });
+    const editedFileBakRev1 = formatRevision(editedFileBakSt1);
+    await writeFile(editedFileBak, "BAK-V2-EDITED-IN-PLACE", "utf8");
+
+    const opUpgradeNoFlag = randomUUID();
+    const opPlannedPre = randomUUID();
+    const opPlannedPost = randomUUID();
+    const opDirtyDirBak = randomUUID();
+    const opDirtyFileBak = randomUUID();
+
+    await fx.service.dispose();
+    await writePrivateJsonAtomic(join(fx.dataDir, "operation-journal.json"), {
+      version: 2,
+      records: [
+        {
+          op: opUpgradeNoFlag,
+          scope: "trash.restore",
+          requestHash: "1".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "publishing",
+            targetPath: legPreciousPath,
+            priorTargetRev: formatRevision(legBakSt),
+            priorTargetIdentity: { dev: String(legBakSt.dev), ino: String(legBakSt.ino) },
+            backupPath: legBackupPath,
+            backupIdentity: { dev: String(legBakSt.dev), ino: String(legBakSt.ino) },
+            backupKind: "file",
+            backupExpectedRev: formatRevision(legBakSt),
+            stagePath: legPayloadPath,
+            stageIdentity: { dev: String(legPayloadSt.dev), ino: String(legPayloadSt.ino) },
+            // Intentionally OMIT `stageDisposable` (1eb3491 shape)!
+          },
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opPlannedPre,
+          scope: "upload",
+          requestHash: "2".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "backup_planned",
+            backupPlanned: true,
+            targetPath: preRenameTarget,
+            priorTargetRev: formatRevision(preRenameSt),
+            priorTargetIdentity: { dev: String(preRenameSt.dev), ino: String(preRenameSt.ino) },
+            backupPath: preRenameBak,
+            backupIdentity: { dev: String(preRenameSt.dev), ino: String(preRenameSt.ino) },
+            backupKind: "file",
+            backupExpectedRev: formatRevision(preRenameSt),
+          },
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opPlannedPost,
+          scope: "upload",
+          requestHash: "3".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "backup_planned",
+            backupPlanned: true,
+            targetPath: postRenameTarget,
+            priorTargetRev: formatRevision(postRenameBakSt),
+            priorTargetIdentity: { dev: String(postRenameBakSt.dev), ino: String(postRenameBakSt.ino) },
+            backupPath: postRenameBak,
+            backupIdentity: { dev: String(postRenameBakSt.dev), ino: String(postRenameBakSt.ino) },
+            backupKind: "file",
+            backupExpectedRev: formatRevision(postRenameBakSt),
+          },
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opDirtyDirBak,
+          scope: "entry.rename",
+          requestHash: "4".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "publishing",
+            targetPath: livePublishedDir,
+            stageIdentity: { dev: String(livePublishedDirSt.dev), ino: String(livePublishedDirSt.ino) },
+            priorTargetRev: formatRevision(dirBakStInitial),
+            priorTargetIdentity: { dev: String(dirBakStInitial.dev), ino: String(dirBakStInitial.ino) },
+            backupPath: dirBakWithChild,
+            backupIdentity: { dev: String(dirBakStInitial.dev), ino: String(dirBakStInitial.ino) },
+            backupKind: "dir",
+            backupExpectedRev: formatRevision(dirBakStInitial),
+          },
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opDirtyFileBak,
+          scope: "upload",
+          requestHash: "5".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "publishing",
+            targetPath: livePublishedFile,
+            expectedSha256: livePublishedHash,
+            priorTargetRev: editedFileBakRev1,
+            priorTargetIdentity: { dev: String(editedFileBakSt1.dev), ino: String(editedFileBakSt1.ino) },
+            backupPath: editedFileBak,
+            backupIdentity: { dev: String(editedFileBakSt1.dev), ino: String(editedFileBakSt1.ino) },
+            backupKind: "file",
+            backupExpectedRev: editedFileBakRev1,
+          },
+          recordedAtMs: Date.now(),
+        },
+      ],
+    });
+
+    const svc = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async (id) => (id === "wks_b" ? fx.wsBDir : fx.wsDir),
+    });
+    try {
+      await svc.init();
+
+      // Verify #1: BOTH restored target and trash payload survived without `stageDisposable`!
+      assert.equal(await readFile(legPreciousPath, "utf8"), "UPGRADE-DISPLACED-DEST");
+      assert.equal(await readFile(legPayloadPath, "utf8"), "UPGRADE-TRASH-PAYLOAD");
+
+      // Verify #2: Both sides of write-ahead backup_planned crash recovered accurately!
+      assert.equal(await readFile(preRenameTarget, "utf8"), "INTACT-BEFORE-RENAME");
+      assert.equal((await svc.journal.lookup(opPlannedPre))?.status, "failed");
+      assert.equal(await readFile(postRenameTarget, "utf8"), "RESTORE-AFTER-RENAME");
+      assert.equal(await stat(postRenameBak).then(() => true, () => false), false);
+      assert.equal((await svc.journal.lookup(opPlannedPost))?.status, "failed");
+
+      // Verify #4: Both dirty backups preserved on disk with explicit warnings + indeterminate!
+      assert.equal(await readFile(join(dirBakWithChild, "late-file.txt"), "utf8"), "KEEP-ME");
+      const recDirBak = await svc.journal.lookup(opDirtyDirBak);
+      assert.equal(recDirBak?.status, "indeterminate");
+      assert.ok((recDirBak?.warnings?.length ?? 0) >= 1);
+
+      assert.equal(await readFile(editedFileBak, "utf8"), "BAK-V2-EDITED-IN-PLACE");
+      const recFileBak = await svc.journal.lookup(opDirtyFileBak);
+      assert.equal(recFileBak?.status, "indeterminate");
+      assert.ok((recFileBak?.warnings?.length ?? 0) >= 1);
+
+      // 4. BLOCKER #5: Timestamp-preserving SAME-SIZE edit defeated by SHA-256 isolation in removeVerifiedManifestSource,
+      //    and moveFileSameVolumeIsolated isolates + rejects EEXIST without touching competing target!
+      const shaSrcDir = join(fx.wsDir, "r5-ts-src");
+      const shaDstDir = join(fx.wsDir, "r5-ts-dst");
+      await mkdir(shaSrcDir, { recursive: true });
+      const tsFile = join(shaSrcDir, "secret.bin");
+      await writeFile(tsFile, "AAAA1234", "utf8");
+      const origTsStat = await lstat(tsFile);
+      const copiedTs = await svc.fs.copyTreeSafe({
+        sourcePath: shaSrcDir,
+        destPath: shaDstDir,
+        maxDepth: 8,
+        maxEntries: 100,
+        counter: { count: 0 },
+        shouldCancel: () => false,
+        strictComplete: true,
+      });
+      // Overwrite with SAME size and restore EXACT original timestamps!
+      await writeFile(tsFile, "BBBB5678", "utf8");
+      await utimes(tsFile, origTsStat.atime, origTsStat.mtime);
+      const tsCleanup = await removeVerifiedManifestSource(copiedTs.manifest);
+      assert.equal(tsCleanup.fullyCleaned, false);
+      assert.equal(await readFile(tsFile, "utf8"), "BBBB5678", "Timestamp-preserving same-size edit MUST survive!");
+
+      const isoSrc = join(fx.wsDir, "iso-src.txt");
+      const isoDest = join(fx.wsDir, "iso-dest.txt");
+      const isoCompete = join(fx.wsDir, "iso-compete.txt");
+      await writeFile(isoSrc, "ISO-MOVE-PAYLOAD", "utf8");
+      await writeFile(isoCompete, "EXISTING-COMPETITOR", "utf8");
+      await assert.rejects(
+        () => moveFileSameVolumeIsolated(isoSrc, isoCompete),
+        (err: NodeJS.ErrnoException) => err.code === "EEXIST",
+      );
+      assert.equal(await readFile(isoSrc, "utf8"), "ISO-MOVE-PAYLOAD");
+      assert.equal(await readFile(isoCompete, "utf8"), "EXISTING-COMPETITOR");
+      await moveFileSameVolumeIsolated(isoSrc, isoDest);
+      assert.equal(await readFile(isoDest, "utf8"), "ISO-MOVE-PAYLOAD");
+      assert.equal(await stat(isoSrc).then(() => true, () => false), false);
+
+      // 5. HIGH #7 & #8: Directory containing relative symlink through actual renameEntry AND trash.put + trash.restore;
+      //    budget limit failure leaves ZERO partial destination; checkAuthority revocation stops publish immediately!
+      const sA = await svc.openSession("wks_demo");
+      const symParentDir = join(fx.wsDir, "dir-with-symlink");
+      await mkdir(symParentDir, { recursive: true });
+      await writeFile(join(symParentDir, "real.txt"), "SYMLINK-TARGET-BYTES", "utf8");
+      let symlinkSupported = true;
+      try {
+        await symlink("real.txt", join(symParentDir, "rel-link"));
+      } catch {
+        symlinkSupported = false;
+      }
+      if (symlinkSupported) {
+        const listBeforeRename = await svc.fs.listDirectory({
+          session: sA.session,
+          dir: sA.initialDir.dir,
+          limit: 200,
+          hidden: false,
+          sort: "name",
+          direction: "asc",
+          bypassCache: true,
+        });
+        const symDirEntry = listBeforeRename.items.find((e) => e.name === "dir-with-symlink")!;
+        assert.ok(symDirEntry);
+        const renamedDir = await svc.fs.renameEntry({
+          session: sA.session,
+          entry: symDirEntry.id,
+          newName: "dir-with-symlink-renamed",
+          expectedRev: symDirEntry.revision,
+          op: randomUUID(),
+        });
+        assert.equal(renamedDir.status, "committed");
+        const renamedLinkPath = join(fx.wsDir, "dir-with-symlink-renamed", "rel-link");
+        assert.equal((await lstat(renamedLinkPath)).isSymbolicLink(), true);
+        assert.equal(await readlink(renamedLinkPath), "real.txt");
+
+        // Trash & restore directory preserving symlink verbatim!
+        const trashedSymDir = await svc.trash.put({
+          session: sA.session,
+          entries: [{ entry: renamedDir.entry!.id, expectedRev: renamedDir.entry!.revision }],
+          op: randomUUID(),
+        });
+        assert.equal(trashedSymDir.trashed.length, 1);
+        const restoredSymDir = await svc.trash.restore({
+          session: sA.session,
+          trashId: trashedSymDir.trashed[0].trashId,
+          policy: "fail",
+          op: randomUUID(),
+        });
+        assert.equal(restoredSymDir.status, "committed");
+        assert.equal((await lstat(renamedLinkPath)).isSymbolicLink(), true);
+        assert.equal(await readlink(renamedLinkPath), "real.txt");
+      }
+
+      // Budget failure during publishLiveDirectoryNoReplace leaves ZERO partial destination!
+      const bigBudgetSrc = join(fx.wsDir, "budget-src");
+      const bigBudgetDest = join(fx.wsDir, "budget-dest");
+      await mkdir(bigBudgetSrc, { recursive: true });
+      for (let i = 0; i < 5; i += 1) {
+        await writeFile(join(bigBudgetSrc, `f${i}.txt`), `v${i}`, "utf8");
+      }
+      await assert.rejects(
+        () =>
+          svc.fs.publishLiveDirectoryNoReplace({
+            sourceDir: bigBudgetSrc,
+            destDir: bigBudgetDest,
+            maxDepth: 8,
+            maxEntries: 2,
+            checkAuthority: () => true,
+          }),
+        /limit|entries/i,
+      );
+      assert.equal(await stat(bigBudgetDest).then(() => true, () => false), false, "No partial visible destination on budget failure");
+
+      // #8: Revoked checkAuthority stops publish immediately and preserves source!
+      let allowed = false;
+      await assert.rejects(
+        () =>
+          svc.fs.publishLiveDirectoryNoReplace({
+            sourceDir: bigBudgetSrc,
+            destDir: bigBudgetDest,
+            maxDepth: 8,
+            maxEntries: 50,
+            checkAuthority: () => allowed,
+          }),
+        (err: NodeJS.ErrnoException) => err.code === "EACCES",
+      );
+      assert.equal(await stat(bigBudgetDest).then(() => true, () => false), false);
+      assert.equal(await readFile(join(bigBudgetSrc, "f0.txt"), "utf8"), "v0");
+      allowed = true;
+
+      // 6. HIGH #9: Unavailable read-only root at `dest-parent/archive` blocks copying tree containing `archive/secret.txt` BEFORE creating `archive`!
+      const roDestParent = join(fx.wsDir, "ro-dest-parent");
+      const roTreeSrc = join(fx.wsDir, "ro-tree-src");
+      await mkdir(roDestParent, { recursive: true });
+      await mkdir(join(roTreeSrc, "archive"), { recursive: true });
+      await writeFile(join(roTreeSrc, "archive", "secret.txt"), "blocked-by-ro", "utf8");
+      const blockedArchivePath = join(roDestParent, "archive");
+      await svc.roots.reconcileConfiguredRoots(
+        HostSettingsSchema.parse({
+          preconfiguredRoots: [{ path: blockedArchivePath, label: "Blocked RO Archive", mode: "read" }],
+        }),
+      );
+      const listForRo = await svc.fs.listDirectory({
+        session: sA.session,
+        dir: sA.initialDir.dir,
+        limit: 200,
+        hidden: false,
+        sort: "name",
+        direction: "asc",
+        bypassCache: true,
+      });
+      const roSrcEntry = listForRo.items.find((e) => e.name === "ro-tree-src")!;
+      const roDestParentResolved = await svc.fs.resolvePath(sA.session, roDestParent);
+      // Copy children of `ro-tree-src` (`archive`) into `ro-dest-parent`
+      const roSrcList = await svc.fs.listDirectory({
+        session: sA.session,
+        dir: roSrcEntry.id,
+        limit: 50,
+        hidden: false,
+        sort: "name",
+        direction: "asc",
+        bypassCache: true,
+      });
+      const archiveEntry = roSrcList.items.find((e) => e.name === "archive")!;
+      const roJob = await svc.jobs.startCopyOrMove({
+        mode: "copy",
+        session: sA.session,
+        entries: [archiveEntry.id],
+        destination: roDestParentResolved.directory!.dir,
+        policy: "fail",
+        op: randomUUID(),
+      });
+      let roSt = svc.jobs.getStatus({ session: sA.session, jobId: roJob.jobId, limit: 20 });
+      for (let i = 0; i < 60 && roSt.status === "running"; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+        roSt = svc.jobs.getStatus({ session: sA.session, jobId: roJob.jobId, limit: 20 });
+      }
+      assert.ok(roSt.conflicts?.some((c) => c.code === "boundary_denied"));
+      assert.equal(await stat(blockedArchivePath).then(() => true, () => false), false, "RO path must not be created");
+      await svc.roots.reconcileConfiguredRoots(HostSettingsSchema.parse({ preconfiguredRoots: [] }));
+
+      // 7. HIGH #10: rollbackBackupSafe on empty dir backup preserves competing empty dir,
+      //    and removeOwnedStageTree rejects mismatched identity!
+      const emptyBak = join(fx.wsDir, ".empty-target.fileport-bak-r5");
+      const competingEmptyDir = join(fx.wsDir, "empty-target-r5");
+      await mkdir(emptyBak);
+      await mkdir(competingEmptyDir);
+      const compStBefore = await lstat(competingEmptyDir, { bigint: true });
+      const rbEmpty = await rollbackBackupSafe(emptyBak, competingEmptyDir);
+      assert.equal(rbEmpty.restored, false);
+      const compStAfter = await lstat(competingEmptyDir, { bigint: true });
+      assert.equal(compStAfter.ino, compStBefore.ino, "Competing empty dir must not be clobbered");
+      assert.equal(await stat(emptyBak).then(() => true, () => false), true, "Backup must be retained");
+      await rm(emptyBak, { recursive: true, force: true });
+
+      const unownedStageDir = join(fx.wsDir, ".fileport-stage-wrong-id");
+      await mkdir(unownedStageDir);
+      await assert.rejects(
+        () => removeOwnedStageTree(unownedStageDir, { dev: "999999", ino: "999999" }),
+        /identity|mismatch|changed/i,
+      );
+      assert.equal(await stat(unownedStageDir).then(() => true, () => false), true);
+      await rm(unownedStageDir, { recursive: true, force: true });
+
+      // 8. HIGH #13 & #14: Revoked external root denies trash restore/purge even for owning writable workspace,
+      //    AND failed revokeRoot persistence still denies immediately in memory and repairs on retry!
+      const extDir = join(fx.root, "external-r5-root");
+      await mkdir(extDir, { recursive: true });
+      const extFile = join(extDir, "ext-doc.txt");
+      await writeFile(extFile, "EXT-TRASH-BYTES", "utf8");
+      const extGrant = await svc.roots.grantRoot(sA.session, extDir, "write");
+      const extList = await svc.fs.listDirectory({
+        session: sA.session,
+        dir: extGrant.directory.dir,
+        limit: 50,
+        hidden: false,
+        sort: "name",
+        direction: "asc",
+        bypassCache: true,
+      });
+      const extEntry = extList.items.find((e) => e.name === "ext-doc.txt")!;
+      const extTrashed = await svc.trash.put({
+        session: sA.session,
+        entries: [{ entry: extEntry.id, expectedRev: extEntry.revision }],
+        op: randomUUID(),
+      });
+      const extTrashId = extTrashed.trashed[0].trashId;
+
+      // Also create a second file in extDir to test #14 failed revoke persistence + retry repair!
+      const extFile2 = join(extDir, "ext-doc2.txt");
+      await writeFile(extFile2, "EXT-STILL-HERE", "utf8");
+      const extOpBeforeRevoke = randomUUID();
+      const extCreated = await svc.fs.createEntry({
+        session: sA.session,
+        parent: extGrant.directory.dir,
+        kind: "file",
+        name: "ext-cap-test.txt",
+        op: extOpBeforeRevoke,
+      });
+      assert.equal(extCreated.status, "committed");
+
+      // #14: Induce persistence failure during revokeRoot!
+      const rootsInternal = svc.roots as unknown as {
+        saveGrantsSnapshot: (grantsMap: unknown) => Promise<void>;
+      };
+      const origSaveGrants = rootsInternal.saveGrantsSnapshot.bind(svc.roots);
+      rootsInternal.saveGrantsSnapshot = async () => {
+        throw new Error("Simulated ENOSPC persisting root-grants.json");
+      };
+      await assert.rejects(() => svc.roots.revokeRoot(sA.session, extGrant.root.rootId), /ENOSPC/);
+      // Immediately denied in memory even though disk write failed!
+      await assert.rejects(
+        () =>
+          svc.fs.listDirectory({
+            session: sA.session,
+            dir: extGrant.directory.dir,
+            limit: 20,
+            hidden: false,
+            sort: "name",
+            direction: "asc",
+            bypassCache: true,
+          }),
+        /authorized|invalid|revoked/i,
+      );
+      // Restore persistence and retry -> repairs disk state and returns { revoked: true }!
+      rootsInternal.saveGrantsSnapshot = origSaveGrants;
+      const retryRevoke = await svc.roots.revokeRoot(sA.session, extGrant.root.rootId);
+      assert.equal(retryRevoke.revoked, true);
+
+      // #13: After revoking extDir, owning writable workspace STILL sees item in trash.list,
+      //      is DENIED trash.restore (even into wsDir!), and previewPurge excludes it!
+      const trashAfterRevoke = await svc.trash.list({ session: sA.session, limit: 100 });
+      assert.ok(trashAfterRevoke.items.some((i) => i.trashId === extTrashId));
+      await assert.rejects(
+        () =>
+          svc.trash.restore({
+            session: sA.session,
+            trashId: extTrashId,
+            targetDir: sA.initialDir.dir,
+            policy: "fail",
+            op: randomUUID(),
+          }),
+        /write access|revoked|authorized/i,
+      );
+      const previewOnlyExt = await svc.trash.previewPurge({
+        session: sA.session,
+        trashIds: [extTrashId],
+        all: false,
+      });
+      assert.equal(previewOnlyExt.count, 0);
+
+      // #22 & #23: Workspace isolation on op.status, revoked external root omits entry cap, and RPC deadline handoff!
+      const sB = await svc.openSession("wks_b");
+      const crossWsLookup = await svc.getOperationStatus(sB.session, extOpBeforeRevoke);
+      assert.equal(crossWsLookup.found, false, "Workspace B must never see Workspace A's op.status");
+      const revokedEntryLookup = await svc.getOperationStatus(sA.session, extOpBeforeRevoke);
+      assert.equal(revokedEntryLookup.found, true);
+      assert.equal(revokedEntryLookup.receipt?.entry, undefined, "Revoked root must omit entry cap in op.status");
+
+      const slowOp = randomUUID();
+      let finishSlow!: () => void;
+      const slowGate = new Promise<void>((r) => {
+        finishSlow = r;
+      });
+      const pendingRes = await svc.runWithRpcDeadline(
+        slowOp,
+        async () => {
+          await slowGate;
+          return svc.fs.createEntry({
+            session: sA.session,
+            parent: sA.initialDir.dir,
+            kind: "file",
+            name: "slow-deadline-file.txt",
+            op: slowOp,
+          });
+        },
+        () => ({
+          op: slowOp,
+          status: "pending" as const,
+          message: "Timed out to background",
+          committedAt: new Date().toISOString(),
+        }),
+        10,
+        sA.session,
+      );
+      assert.equal(pendingRes.status, "pending");
+      assert.ok(OperationReceiptSchema.safeParse(pendingRes).success);
+      const whilePending = await svc.getOperationStatus(sA.session, slowOp);
+      assert.equal(whilePending.found, true);
+      assert.equal(whilePending.receipt?.status, "pending");
+      assert.equal((await svc.getOperationStatus(sB.session, slowOp)).found, false);
+      finishSlow();
+      let settledSlow = await svc.getOperationStatus(sA.session, slowOp);
+      for (let i = 0; i < 40 && settledSlow.receipt?.status === "pending"; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+        settledSlow = await svc.getOperationStatus(sA.session, slowOp);
+      }
+      assert.equal(settledSlow.receipt?.status, "committed");
+      assert.equal(settledSlow.receipt?.entry?.name, "slow-deadline-file.txt");
+
+      // 9. HIGH #15: executeIdempotent after markPublished() preserves evidence & returns indeterminate on throw!
+      const postPubOp = randomUUID();
+      const postPubReceipt = await svc.journal.executeIdempotent(
+        postPubOp,
+        "entry.create",
+        { test: "post-pub" },
+        async (_updateEvidence, markPublished) => {
+          markPublished(join(fx.wsDir, "slow-deadline-file.txt"));
+          throw new Error("Simulated post-publication buildEntry crash");
+        },
+        { targetPath: join(fx.wsDir, "slow-deadline-file.txt") },
+        { ownerWorkspaceRoot: await realpath(fx.wsDir) },
+      );
+      assert.equal(postPubReceipt.status, "indeterminate");
+      assert.equal((await svc.journal.lookup(postPubOp))?.status, "indeterminate");
+
+      // 10. HIGH #19: Zero-inode identity MUST fail closed in verifyPathDescendsFromRoot!
+      assert.equal(
+        await verifyPathDescendsFromRoot(fx.wsDir, join(fx.wsDir, "slow-deadline-file.txt"), { dev: "42", ino: "0" }),
+        false,
+      );
+
+      // 11. HIGH #17: Partitioned purge handles 501 eligible trash items cleanly across 2 batches + restart!
+      const batchDir = join(fx.wsDir, "trash-501-batch");
+      await mkdir(batchDir, { recursive: true });
+      for (let chunk = 0; chunk < 501; chunk += 50) {
+        const end = Math.min(501, chunk + 50);
+        await Promise.all(
+          Array.from({ length: end - chunk }, (_, idx) =>
+            writeFile(join(batchDir, `item-${String(chunk + idx).padStart(3, "0")}.txt`), `x${chunk + idx}`, "utf8"),
+          ),
+        );
+      }
+      const batchDirResolved = await svc.fs.resolvePath(sA.session, batchDir);
+      const collectedEntries: Array<{ entry: string; expectedRev: string }> = [];
+      let cursor: string | undefined;
+      do {
+        const page = await svc.fs.listDirectory({
+          session: sA.session,
+          dir: batchDirResolved.directory!.dir,
+          cursor,
+          limit: 200,
+          hidden: false,
+          sort: "name",
+          direction: "asc",
+          bypassCache: !cursor,
+        });
+        for (const it of page.items) {
+          collectedEntries.push({ entry: it.id, expectedRev: it.revision });
+        }
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      assert.equal(collectedEntries.length, 501);
+      let trashedCount = 0;
+      for (let i = 0; i < collectedEntries.length; i += 200) {
+        const putRes = await svc.trash.put({
+          session: sA.session,
+          entries: collectedEntries.slice(i, i + 200),
+          op: randomUUID(),
+        });
+        trashedCount += putRes.trashed.length;
+      }
+      assert.equal(trashedCount, 501);
+
+      // Clean out any earlier workspace-owned trash item (legTrashId) first? Wait: legTrashId IS also eligible!
+      // Check totalEligibleCount >= 501 and first preview caps at 500 with hasMore: true!
+      const prev1 = await svc.trash.previewPurge({ session: sA.session, all: true });
+      assert.equal(prev1.count, 500);
+      assert.ok((prev1.totalEligibleCount ?? 0) >= 501);
+      assert.equal(prev1.hasMore, true);
+      const expectedAfterFirst = (prev1.totalEligibleCount ?? 501) - 500;
+      const purge1 = await svc.trash.purge({
+        session: sA.session,
+        confirmToken: prev1.confirmToken,
+        op: randomUUID(),
+      });
+      assert.equal(purge1.purgedCount, 500);
+      assert.equal(purge1.hasMore, true);
+      assert.equal(purge1.remainingCount, expectedAfterFirst);
+
+      // Restart FilePortService and verify remaining batch purges cleanly & revoked extGrant did NOT resurrect!
+      await svc.dispose();
+      const svc2 = new FilePortService({
+        dataDir: fx.dataDir,
+        resolveWorkspaceDirectory: async (id) => (id === "wks_b" ? fx.wsBDir : fx.wsDir),
+      });
+      try {
+        await svc2.init();
+        const sA2 = await svc2.openSession("wks_demo");
+        assert.equal(
+          sA2.roots.some((r) => r.rootId === extGrant.root.rootId),
+          false,
+          "Revoked root repaired on retry must not resurrect after restart",
+        );
+        const prev2 = await svc2.trash.previewPurge({ session: sA2.session, all: true });
+        assert.equal(prev2.count, expectedAfterFirst);
+        assert.equal(prev2.hasMore, false);
+        const purge2 = await svc2.trash.purge({
+          session: sA2.session,
+          confirmToken: prev2.confirmToken,
+          op: randomUUID(),
+        });
+        assert.equal(purge2.purgedCount, expectedAfterFirst);
+        assert.equal(purge2.hasMore, false);
+        assert.equal(purge2.remainingCount, 0);
+      } finally {
+        await svc2.dispose();
+      }
+    } finally {
+      await svc.dispose().catch(() => {});
+    }
+
+    // 12. HIGH #16: Legacy migration resumes from `.migration-in-progress.json` AND preserves executable mode + symlink in trash payload!
+    const migResumeRoot = await mkdtemp(join(tmpdir(), "fileport-r5-mig-"));
+    try {
+      const legacySrc = join(migResumeRoot, "file-port-1234567890ab");
+      const activeDst = join(migResumeRoot, "file-port");
+      const legacyTrashItem = join(legacySrc, "trash", "tr-001");
+      const legacyPayloadDir = join(legacyTrashItem, "payload");
+      await mkdir(legacyPayloadDir, { recursive: true, mode: 0o700 });
+      await writePrivateJsonAtomic(join(legacySrc, "host-instance-id.json"), {
+        version: 1,
+        hostInstanceId: "c".repeat(64),
+      });
+      await writePrivateJsonAtomic(join(legacySrc, "trash", "index.json"), { version: 2, items: [] });
+      await writePrivateJsonAtomic(join(legacyTrashItem, "meta.json"), { trashId: "tr-001" });
+      const execScript = join(legacyPayloadDir, "run.sh");
+      await writeFile(execScript, "#!/bin/sh\necho hi\n", "utf8");
+      if (process.platform !== "win32") {
+        await chmod(execScript, 0o755);
+      }
+      let migSymlinkOk = true;
+      try {
+        await symlink("run.sh", join(legacyPayloadDir, "run-link"));
+      } catch {
+        migSymlinkOk = false;
+      }
+
+      // Simulate an interrupted earlier migration (partial file + `.migration-in-progress.json`, no `migrated-from.json`)!
+      await mkdir(activeDst, { recursive: true, mode: 0o700 });
+      await writePrivateJsonAtomic(join(activeDst, ".migration-in-progress.json"), {
+        version: 1,
+        sourceDir: legacySrc,
+        startedAt: new Date().toISOString(),
+      });
+      await writePrivateJsonAtomic(join(activeDst, "host-instance-id.json"), {
+        version: 1,
+        hostInstanceId: "c".repeat(64),
+      });
+
+      const resumed = await migrateLegacyPluginDataIfNeeded(activeDst, migResumeRoot);
+      assert.equal(resumed.status, "migrated");
+      const migratedScript = join(activeDst, "trash", "tr-001", "payload", "run.sh");
+      assert.equal(await readFile(migratedScript, "utf8"), "#!/bin/sh\necho hi\n");
+      if (process.platform !== "win32") {
+        const stExec = await lstat(migratedScript);
+        assert.equal(stExec.mode & 0o777, 0o755, "Migrated trash payload must preserve executable mode!");
+      }
+      if (migSymlinkOk) {
+        const migratedLink = join(activeDst, "trash", "tr-001", "payload", "run-link");
+        assert.equal((await lstat(migratedLink)).isSymbolicLink(), true, "Migrated trash payload must preserve symlink verbatim!");
+        assert.equal(await readlink(migratedLink), "run.sh");
+      }
+    } finally {
+      await rm(migResumeRoot, { recursive: true, force: true });
+    }
+
+    // 13. HIGH #20: Unsafe existing leaf file inside valid 0700 dataDir fails closed with OwnerOnlyPermissionError!
+    const leafDataDir = join(fx.root, "leaf-perm-data");
+    const leafFile = join(leafDataDir, "operation-journal.json");
+    await writePrivateJsonAtomic(leafFile, { version: 2, records: [] });
+    if (process.platform !== "win32") {
+      await chmod(leafFile, 0o644);
+      await assert.rejects(() => readPrivateJson(leafFile), OwnerOnlyPermissionError);
+      const symLeaf = join(leafDataDir, "sym-journal.json");
+      await symlink(leafFile, symLeaf);
+      await assert.rejects(() => readPrivateJson(symLeaf), OwnerOnlyPermissionError);
+    } else {
+      const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+      const icaclsExe = join(systemRoot, "System32", "icacls.exe");
+      await execFileAsync(icaclsExe, [leafFile, "/grant", "*S-1-5-32-545:(R)"], {
+        cwd: systemRoot,
+        windowsHide: true,
+      });
+      await assert.rejects(() => readPrivateJson(leafFile), OwnerOnlyPermissionError);
     }
   } finally {
     await fx.cleanup();

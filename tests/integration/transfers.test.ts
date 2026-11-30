@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import {
   BASE64_RAW_CHUNK_BYTES,
   BINARY_CHUNK_BYTES,
@@ -11,10 +13,23 @@ import {
   encodeBase64,
   encodeUploadFrame,
 } from "../../shared/frames";
-import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
+import {
+  HostSettingsSchema,
+  OperationReceiptSchema,
+  TransferStatusSchema,
+  type HostSettings,
+} from "../../shared/schemas";
+import { formatRevision } from "../../server/filesystem";
 import { FilePortService } from "../../server/service";
-import { resolvePluginDataDir } from "../../server/storage";
+import {
+  ensurePrivateDir,
+  ensurePrivateFile,
+  resolvePluginDataDir,
+  writePrivateJsonAtomic,
+} from "../../server/storage";
 import { createDirectoryTarArchive } from "../../server/tar";
+
+const execFileAsync = promisify(execFile);
 
 async function createTransferFixture(overrides?: Partial<HostSettings>) {
   const root = await mkdtemp(join(tmpdir(), "fileport-xfer-test-"));
@@ -528,47 +543,43 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
     const verifiedTarget = join(fx.wsDir, "staged.txt");
     await fx.service.dispose();
 
-    await writeFile(
-      join(fx.dataDir, "operation-journal.json"),
-      JSON.stringify({
-        version: 2,
-        records: [
-          {
-            op: opUnknown,
-            scope: "entry.rename",
-            requestHash: "a".repeat(64),
-            state: "in_flight",
-            recordedAtMs: Date.now(),
+    await writePrivateJsonAtomic(join(fx.dataDir, "operation-journal.json"), {
+      version: 2,
+      records: [
+        {
+          op: opUnknown,
+          scope: "entry.rename",
+          requestHash: "a".repeat(64),
+          state: "in_flight",
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opAmbiguousDigest,
+          scope: "upload",
+          requestHash: "c".repeat(64),
+          state: "in_flight",
+          evidence: {
+            targetPath: verifiedTarget,
+            expectedSha256: expectedHash,
           },
-          {
-            op: opAmbiguousDigest,
-            scope: "upload",
-            requestHash: "c".repeat(64),
-            state: "in_flight",
-            evidence: {
-              targetPath: verifiedTarget,
-              expectedSha256: expectedHash,
-            },
-            recordedAtMs: Date.now(),
+          recordedAtMs: Date.now(),
+        },
+        {
+          op: opProvenNewCommit,
+          scope: "upload",
+          requestHash: "b".repeat(64),
+          state: "in_flight",
+          evidence: {
+            phase: "publishing",
+            targetPath: verifiedTarget,
+            expectedSha256: expectedHash,
+            priorTargetRev: null,
+            stagePath: join(fx.dataDir, "staging", "already-moved.tmp"),
           },
-          {
-            op: opProvenNewCommit,
-            scope: "upload",
-            requestHash: "b".repeat(64),
-            state: "in_flight",
-            evidence: {
-              phase: "publishing",
-              targetPath: verifiedTarget,
-              expectedSha256: expectedHash,
-              priorTargetRev: null,
-              stagePath: join(fx.dataDir, "staging", "already-moved.tmp"),
-            },
-            recordedAtMs: Date.now(),
-          },
-        ],
-      }),
-      "utf8",
-    );
+          recordedAtMs: Date.now(),
+        },
+      ],
+    });
 
     const restarted = new FilePortService({
       dataDir: fx.dataDir,
@@ -658,20 +669,16 @@ test("Round 4 transfers: Keep Both replay returns suffixed path with fresh sessi
     const preciousUnowned = join(fx.wsDir, ".fileport-stage-legacy-preserve.tmp");
     await writeFile(preciousUnowned, "PRESERVE-UNOWNED", "utf8");
     await fx.service.dispose();
-    await writeFile(
-      join(fx.dataDir, "active-stages.json"),
-      JSON.stringify({
-        version: 1,
-        stages: [
-          {
-            transfer: "e".repeat(64),
-            path: preciousUnowned,
-            pid: 9999999,
-          },
-        ],
-      }),
-      "utf8",
-    );
+    await writePrivateJsonAtomic(join(fx.dataDir, "active-stages.json"), {
+      version: 1,
+      stages: [
+        {
+          transfer: "e".repeat(64),
+          path: preciousUnowned,
+          pid: 9999999,
+        },
+      ],
+    });
 
     const restarted = new FilePortService({
       dataDir: fx.dataDir,
@@ -700,6 +707,246 @@ test("Round 4 transfers: Keep Both replay returns suffixed path with fresh sessi
     } finally {
       await restarted.dispose();
     }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Round 5 transfers: replace race preserves competing save, Windows inherited ACL stripping, POSIX umask & replace mode, bounded post-publish errors, repeatable finishUpload digest, and same-PID worker isolation", async () => {
+  const fx = await createTransferFixture();
+  try {
+    // 1. BLOCKER #3: Upload Replace with competing save race MUST preserve competing file & return revision_mismatch!
+    const racePath = join(fx.wsDir, "replace-race.txt");
+    await writeFile(racePath, "ORIGINAL-V1", "utf8");
+    const stV1 = await lstat(racePath, { bigint: true });
+    const revV1 = formatRevision(stV1);
+    const raceOp = randomUUID();
+    const racePayload = Buffer.from("UPLOADED-REPLACE-BYTES", "utf8");
+    const raceHash = createHash("sha256").update(racePayload).digest("hex");
+    const raceBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "replace-race.txt",
+      size: racePayload.byteLength,
+      policy: "replace",
+      expectedDestRev: revV1,
+      op: raceOp,
+    });
+    assert.equal(raceBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(raceBegin.transfer!, 0, racePayload));
+    // Competing editor writes a new version BEFORE upload.finish runs!
+    await writeFile(racePath, "COMPETING-EDITOR-V2-LONGER", "utf8");
+    const raceFinish = await fx.service.transfers.finishUpload({
+      transfer: raceBegin.transfer!,
+      size: racePayload.byteLength,
+      sha256: raceHash,
+      op: raceOp,
+    });
+    assert.equal(raceFinish.status, "conflict");
+    assert.equal(raceFinish.conflict?.code, "revision_mismatch");
+    assert.equal(await readFile(racePath, "utf8"), "COMPETING-EDITOR-V2-LONGER");
+
+    // 2. HIGH #11: On Windows, inherited foreign ACEs on a parent dir are stripped cleanly on private staging dir & file!
+    if (process.platform === "win32") {
+      const inheritedParent = join(fx.wsDir, "win-inherited-parent");
+      await mkdir(inheritedParent, { recursive: true });
+      const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+      const icaclsExe = join(systemRoot, "System32", "icacls.exe");
+      await execFileAsync(icaclsExe, [inheritedParent, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"], {
+        cwd: systemRoot,
+        windowsHide: true,
+      });
+      const privSubDir = join(inheritedParent, ".fileport-stage-win-test");
+      await ensurePrivateDir(privSubDir);
+      const privSubFile = join(privSubDir, "part.tmp");
+      const h = await open(privSubFile, "wx", 0o600);
+      await h.close();
+      await ensurePrivateFile(privSubFile, true);
+      await rm(privSubDir, { recursive: true, force: true });
+    }
+
+    // 3. HIGH #12: On POSIX, brand-new upload respects active umask (0o077 -> 0o600), while replace preserves existing mode (0o640)!
+    if (process.platform !== "win32") {
+      const prevUmask = process.umask(0o077);
+      try {
+        const umaskOp = randomUUID();
+        const umaskPayload = Buffer.from("PRIVATE-UMASK-FILE", "utf8");
+        const umaskHash = createHash("sha256").update(umaskPayload).digest("hex");
+        const umaskBegin = await fx.service.transfers.beginUpload({
+          session: fx.opened.session,
+          parent: fx.opened.initialDir.dir,
+          name: "umask-new.txt",
+          size: umaskPayload.byteLength,
+          policy: "fail",
+          op: umaskOp,
+        });
+        assert.equal(umaskBegin.status, "ready");
+        await fx.service.transfers.putBinaryChunk(encodeUploadFrame(umaskBegin.transfer!, 0, umaskPayload));
+        const umaskDone = await fx.service.transfers.finishUpload({
+          transfer: umaskBegin.transfer!,
+          size: umaskPayload.byteLength,
+          sha256: umaskHash,
+          op: umaskOp,
+        });
+        assert.equal(umaskDone.status, "committed");
+        const stUmask = await lstat(join(fx.wsDir, "umask-new.txt"));
+        assert.equal(stUmask.mode & 0o777, 0o600, "New upload must honor restrictive umask 0077 instead of forcing 0644");
+      } finally {
+        process.umask(prevUmask);
+      }
+
+      const modeTarget = join(fx.wsDir, "preserve-mode-640.txt");
+      await writeFile(modeTarget, "OLD-640", "utf8");
+      await chmod(modeTarget, 0o640);
+      const stModeBefore = await lstat(modeTarget, { bigint: true });
+      const modeOp = randomUUID();
+      const modePayload = Buffer.from("NEW-640-CONTENT", "utf8");
+      const modeHash = createHash("sha256").update(modePayload).digest("hex");
+      const modeBegin = await fx.service.transfers.beginUpload({
+        session: fx.opened.session,
+        parent: fx.opened.initialDir.dir,
+        name: "preserve-mode-640.txt",
+        size: modePayload.byteLength,
+        policy: "replace",
+        expectedDestRev: formatRevision(stModeBefore),
+        op: modeOp,
+      });
+      assert.equal(modeBegin.status, "ready");
+      await fx.service.transfers.putBinaryChunk(encodeUploadFrame(modeBegin.transfer!, 0, modePayload));
+      const modeDone = await fx.service.transfers.finishUpload({
+        transfer: modeBegin.transfer!,
+        size: modePayload.byteLength,
+        sha256: modeHash,
+        op: modeOp,
+      });
+      assert.equal(modeDone.status, "committed");
+      const stModeAfter = await lstat(modeTarget);
+      assert.equal(stModeAfter.mode & 0o777, 0o640, "Replace upload must preserve existing file mode 0640");
+    }
+
+    // 4. HIGH #15 & MEDIUM #26: Post-publication long buildEntry failure NEVER flips lease/journal to "failed"
+    //    AND all receipt/status messages stay strictly <= 512 chars validating against Zod schemas!
+    const postPubOp = randomUUID();
+    const postPubPayload = Buffer.from("POST-PUB-BYTES", "utf8");
+    const postPubHash = createHash("sha256").update(postPubPayload).digest("hex");
+    const postPubBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "post-pub-long-err.txt",
+      size: postPubPayload.byteLength,
+      policy: "fail",
+      op: postPubOp,
+    });
+    assert.equal(postPubBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(postPubBegin.transfer!, 0, postPubPayload));
+    const origBuildEntry = fx.service.fs.buildEntry.bind(fx.service.fs);
+    let failOnce = true;
+    fx.service.fs.buildEntry = async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error(`Simulated post-pub error: ${"E".repeat(900)}`);
+      }
+      return origBuildEntry(...args);
+    };
+    let postPubReceipt;
+    try {
+      postPubReceipt = await fx.service.transfers.finishUpload({
+        transfer: postPubBegin.transfer!,
+        size: postPubPayload.byteLength,
+        sha256: postPubHash,
+        op: postPubOp,
+      });
+    } finally {
+      fx.service.fs.buildEntry = origBuildEntry;
+    }
+    assert.equal(postPubReceipt.status, "committed", "Post-publication error must never mark upload failed");
+    assert.ok((postPubReceipt.message?.length ?? 0) <= 512);
+    assert.ok(OperationReceiptSchema.safeParse(postPubReceipt).success);
+    assert.equal(await readFile(join(fx.wsDir, "post-pub-long-err.txt"), "utf8"), "POST-PUB-BYTES");
+    const postPubStatus = fx.service.transfers.getStatus(postPubBegin.transfer!);
+    assert.equal(postPubStatus.phase, "committed");
+    assert.ok(TransferStatusSchema.safeParse(postPubStatus).success);
+
+    // 5. MEDIUM #24: Repeatable finishUpload after a transient pre-publish error reuses cached finalizedSha256!
+    const retryOp = randomUUID();
+    const retryPayload = Buffer.from("REPEATABLE-DIGEST-BYTES", "utf8");
+    const retryHash = createHash("sha256").update(retryPayload).digest("hex");
+    const retryBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "retry-digest.txt",
+      size: retryPayload.byteLength,
+      policy: "fail",
+      op: retryOp,
+    });
+    assert.equal(retryBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(retryBegin.transfer!, 0, retryPayload));
+    const origBeginIntent = fx.service.journal.beginIntent.bind(fx.service.journal);
+    let failIntentOnce = true;
+    fx.service.journal.beginIntent = async (...args) => {
+      if (failIntentOnce) {
+        failIntentOnce = false;
+        throw new Error("Transient journal write glitch");
+      }
+      return origBeginIntent(...args);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          fx.service.transfers.finishUpload({
+            transfer: retryBegin.transfer!,
+            size: retryPayload.byteLength,
+            sha256: retryHash,
+            op: retryOp,
+          }),
+        /Transient journal/,
+      );
+    } finally {
+      fx.service.journal.beginIntent = origBeginIntent;
+    }
+    // Second call MUST succeed without throwing "Digest already called"!
+    const retryDone = await fx.service.transfers.finishUpload({
+      transfer: retryBegin.transfer!,
+      size: retryPayload.byteLength,
+      sha256: retryHash,
+      op: retryOp,
+    });
+    assert.equal(retryDone.status, "committed");
+    assert.equal(await readFile(join(fx.wsDir, "retry-digest.txt"), "utf8"), "REPEATABLE-DIGEST-BYTES");
+
+    // 6. MEDIUM #25: Same-PID sibling FilePortService/TransferManager startupCleanup NEVER deletes another live worker's stage!
+    const sibOp = randomUUID();
+    const sibPayload = Buffer.from("LIVE-SIBLING-WORKER-STAGE", "utf8");
+    const sibHash = createHash("sha256").update(sibPayload).digest("hex");
+    const sibBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "sibling-worker-safe.txt",
+      size: sibPayload.byteLength,
+      policy: "fail",
+      op: sibOp,
+    });
+    assert.equal(sibBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(sibBegin.transfer!, 0, sibPayload));
+
+    const siblingService = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async () => fx.wsDir,
+    });
+    try {
+      await siblingService.init(); // Runs siblingService.transfers.startupCleanup() in the SAME process!
+    } finally {
+      await siblingService.dispose();
+    }
+
+    const sibDone = await fx.service.transfers.finishUpload({
+      transfer: sibBegin.transfer!,
+      size: sibPayload.byteLength,
+      sha256: sibHash,
+      op: sibOp,
+    });
+    assert.equal(sibDone.status, "committed");
+    assert.equal(await readFile(join(fx.wsDir, "sibling-worker-safe.txt"), "utf8"), "LIVE-SIBLING-WORKER-STAGE");
   } finally {
     await fx.cleanup();
   }

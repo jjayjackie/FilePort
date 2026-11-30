@@ -176,7 +176,7 @@ export function makeConflict(input: {
 
 export const OperationReceiptSchema = z.strictObject({
   op: OpIdSchema,
-  status: z.enum(["committed", "skipped", "conflict", "failed", "indeterminate"]),
+  status: z.enum(["pending", "committed", "skipped", "conflict", "failed", "indeterminate"]),
   entry: EntrySchema.optional(),
   conflict: MutationConflictSchema.optional(),
   warnings: z.array(MutationConflictSchema).max(16).optional(),
@@ -208,6 +208,7 @@ export const TransferPhaseSchema = z.enum([
   "aborted",
   "expired",
   "failed",
+  "indeterminate",
 ]);
 export type TransferPhase = z.infer<typeof TransferPhaseSchema>;
 

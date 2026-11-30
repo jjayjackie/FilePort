@@ -132,7 +132,8 @@
       "skipped": "Skipped",
       "aborted": "Cancelled",
       "expired": "Expired",
-      "failed": "Failed"
+      "failed": "Failed",
+      "indeterminate": "Unconfirmed"
     },
     "error": {
       "keepBothDenied": "Keeping a duplicate copy is not permitted for this conflict target.",

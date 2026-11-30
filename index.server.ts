@@ -172,9 +172,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(opStatus, async ({ session, op }) => {
     await ensureReady();
-    service.roots.requireSession(session);
-    const receipt = await service.journal.lookup(op);
-    return receipt ? { found: true, receipt } : { found: false };
+    return service.getOperationStatus(session, op);
   });
 
   server.handle(entryCreate, async (input) => {
@@ -183,7 +181,18 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(entryRename, async (input) => {
     await ensureReady();
-    return service.fs.renameEntry(input);
+    return service.runWithRpcDeadline(
+      input.op,
+      () => service.fs.renameEntry(input),
+      () => ({
+        op: input.op,
+        status: "pending",
+        message: "Rename is continuing in background; reconciling via op.status",
+        committedAt: new Date().toISOString(),
+      }),
+      undefined,
+      input.session,
+    );
   });
   server.handle(entryCopy, async (input) => {
     await ensureReady();
@@ -196,7 +205,13 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(trashPut, async (input) => {
     await ensureReady();
-    return service.trash.put(input);
+    return service.runWithRpcDeadline(
+      input.op,
+      () => service.trash.put(input),
+      () => ({ trashed: [], conflicts: [], pending: true, op: input.op }),
+      undefined,
+      input.session,
+    );
   });
   server.handle(trashList, async (input) => {
     await ensureReady();
@@ -204,7 +219,18 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(trashRestore, async (input) => {
     await ensureReady();
-    return service.trash.restore(input);
+    return service.runWithRpcDeadline(
+      input.op,
+      () => service.trash.restore(input),
+      () => ({
+        op: input.op,
+        status: "pending",
+        message: "Restore is continuing in background; reconciling via op.status",
+        committedAt: new Date().toISOString(),
+      }),
+      undefined,
+      input.session,
+    );
   });
   server.handle(trashPreviewPurge, async (input) => {
     await ensureReady();
@@ -212,7 +238,13 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(trashPurge, async (input) => {
     await ensureReady();
-    return service.trash.purge(input);
+    return service.runWithRpcDeadline(
+      input.op,
+      () => service.trash.purge(input),
+      () => ({ purgedCount: 0, reclaimedBytes: 0, pending: true, op: input.op }),
+      undefined,
+      input.session,
+    );
   });
 
   server.handle(uploadBegin, async (input) => {

@@ -420,15 +420,40 @@ export class DesktopActionResolver {
         };
       }
 
-      // If a manual mapping lacks a bound `mountIdentity`, require an explicit approved endpoint (`sshHost` matching
-      // the live mount's `remoteHost` AND matching protocol) so a different share mounted later at the same prefix
-      // is NEVER silently launched!
+      // If a manual mapping lacks a bound `mountIdentity`, require a fully specified and matching
+      // live endpoint (concrete protocol — NEVER `"unknown"` wildcard — exact host, compatible port,
+      // compatible user, and matching/enclosing export prefix) so a different share/port/user/export
+      // on the same server is NEVER silently launched!
       if (!chosen.mapping.mountIdentity) {
         const expectedHost = chosen.mapping.sshHost?.trim().toLowerCase() ?? "";
         const actualHost = liveCheck.mount.remoteHost?.trim().toLowerCase() ?? "";
-        const protocolMatches =
-          chosen.mapping.protocol === "unknown" || chosen.mapping.protocol === liveCheck.mount.protocol;
-        if (!expectedHost || !actualHost || expectedHost !== actualHost || !protocolMatches) {
+        const concreteProtocolMatch =
+          chosen.mapping.protocol !== "unknown" &&
+          liveCheck.mount.protocol !== "unknown" &&
+          chosen.mapping.protocol === liveCheck.mount.protocol;
+
+        const isSshProto = chosen.mapping.protocol === "sshfs" || chosen.mapping.protocol === "sftp";
+        const expectedPort = chosen.mapping.sshPort ?? (isSshProto ? 22 : null);
+        const actualPort = liveCheck.mount.remotePort ?? (isSshProto ? 22 : null);
+        const portMatches = expectedPort === actualPort;
+
+        const expectedUser = chosen.mapping.sshUser?.trim() || null;
+        const actualUser = liveCheck.mount.remoteUser?.trim() || null;
+        const userMatches =
+          (expectedUser === null && actualUser === null) ||
+          (expectedUser !== null && actualUser !== null && expectedUser === actualUser);
+
+        const normPosixPrefix = (p: string) => {
+          const clean = p.replace(/\/+$/, "");
+          return clean.length > 0 ? clean : "/";
+        };
+        const liveExport = liveCheck.mount.remotePrefix ? normPosixPrefix(liveCheck.mount.remotePrefix) : null;
+        const mappedExport = normPosixPrefix(chosen.mapping.remotePrefix);
+        const exportMatches =
+          liveExport !== null &&
+          (mappedExport === liveExport || isPathWithin(liveExport, mappedExport, "posix"));
+
+        if (!expectedHost || !actualHost || expectedHost !== actualHost || !concreteProtocolMatch || !portMatches || !userMatches || !exportMatches) {
           return {
             status: "unavailable",
             requestedAction: input.action,
@@ -438,7 +463,7 @@ export class DesktopActionResolver {
             actionToken: null,
             expiresAt: null,
             reason:
-              "Manual mapping is not bound to a verified mount identity or matching remote endpoint; edit or re-bind the live mount in Connections before launching",
+              "Manual mapping is not bound to a verified mount identity or exact matching remote share (protocol, host, port, user, and export); bind the live mount in Connections before launching",
             candidates: [],
             availableTerminals,
           };

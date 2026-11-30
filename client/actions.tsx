@@ -45,13 +45,53 @@ export function formatConflictForDisplay(
   const names = conflict.affectedNames?.filter(Boolean) ?? [];
   const count = conflict.affectedCount;
   if (names.length === 0 && !count) return summary;
-  const sample = names.slice(0, 3).join(", ");
-  const extraCount = count && count > names.length ? count - names.length : 0;
+  const shown = names.slice(0, 3);
+  const sample = shown.join(", ");
+  const effectiveTotal = Math.max(count ?? 0, names.length);
+  const extraCount = Math.max(0, effectiveTotal - shown.length);
   const detailText =
     sample && extraCount > 0
       ? `${sample} (+${extraCount})`
       : sample || (count !== undefined ? String(count) : "");
   return detailText ? translate("conflict.withDetails", { summary, details: detailText }) : summary;
+}
+
+/**
+ * Reconciles a host mutation that handed off with `status: "pending"` before Paseo's 30s RPC timeout
+ * by polling `op.status` with exponential backoff until the host settles the operation.
+ */
+export async function pollPendingOperationReceipt(
+  callOpStatus: (input: { session: string; op: string }) => Promise<{
+    found: boolean;
+    receipt?: import("../shared/schemas").OperationReceipt;
+  }>,
+  session: string,
+  op: string,
+  options?: { baseMs?: number; maxMs?: number; maxAttempts?: number },
+): Promise<import("../shared/schemas").OperationReceipt> {
+  let delayMs = options?.baseMs ?? 300;
+  const maxMs = options?.maxMs ?? 3000;
+  const maxAttempts = options?.maxAttempts ?? 120;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await callOpStatus({ session, op });
+      if (res.found && res.receipt && res.receipt.status !== "pending") {
+        return res.receipt;
+      }
+    } catch {
+      // Keep retrying transient errors until settled or bounded limit reached.
+    }
+    await new Promise<void>((resolveWait) => {
+      setTimeout(() => resolveWait(), delayMs);
+    });
+    delayMs = Math.min(maxMs, Math.round(delayMs * 1.4));
+  }
+  return {
+    op,
+    status: "indeterminate",
+    message: "Operation is still running or unconfirmed on host; refresh to verify outcome",
+    committedAt: new Date().toISOString(),
+  };
 }
 
 export function transferErrorLabelKey(code: TransferErrorCode): `transfer.error.${TransferErrorCode}` {
@@ -250,6 +290,7 @@ export function TrashModal({
   const callTrashRestore = useRpc(trashRestore);
   const callTrashPreviewPurge = useRpc(trashPreviewPurge);
   const callTrashPurge = useRpc(trashPurge);
+  const callOpStatus = useRpc(opStatus);
 
   const [items, setItems] = useState<TrashItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -294,13 +335,17 @@ export function TrashModal({
     if (!session) return;
     setBusyId(item.trashId);
     try {
-      const receipt = await callTrashRestore({
+      const opId = randomUuidClient();
+      let receipt = await callTrashRestore({
         session,
         trashId: item.trashId,
         destination: restoreDestCap || undefined,
         policy: "keepBoth",
-        op: randomUuidClient(),
+        op: opId,
       });
+      if (receipt.status === "pending") {
+        receipt = await pollPendingOperationReceipt(callOpStatus, session, opId);
+      }
       if (receipt.status === "committed") {
         if (receipt.warnings && receipt.warnings.length > 0) {
           toast.show(
@@ -354,11 +399,23 @@ export function TrashModal({
     if (!session || !pendingPurge) return;
     setBusyId("purge");
     try {
+      const opId = randomUuidClient();
       const res = await callTrashPurge({
         session,
         confirmToken: pendingPurge.token,
-        op: randomUuidClient(),
+        op: opId,
       });
+      if (res.pending) {
+        const settled = await pollPendingOperationReceipt(callOpStatus, session, opId);
+        setPendingPurge(null);
+        if (settled.status === "committed") {
+          toast.show(settled.message ?? t("trash.purged", { count: pendingPurge.count }), { variant: "success" });
+        } else {
+          toast.show(settled.message ?? t("conflict.partial_cleanup"), { variant: "warning" });
+        }
+        await load(undefined, false);
+        return;
+      }
       setPendingPurge(null);
       toast.show(t("trash.purged", { count: res.purgedCount }), { variant: "success" });
       await load(undefined, false);
@@ -568,7 +625,7 @@ export function TransferQueueModal({
                     ? "success"
                     : item.phase === "failed"
                       ? "danger"
-                      : item.phase === "conflict" || item.phase === "skipped"
+                      : item.phase === "conflict" || item.phase === "skipped" || item.phase === "indeterminate"
                         ? "warning"
                         : "accent";
                 const cancellable =

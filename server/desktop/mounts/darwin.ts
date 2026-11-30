@@ -160,11 +160,13 @@ function parseMacSmbSource(source: string): {
 export interface DarwinTopologyEntry {
   mountpoint: string;
   fsType: string;
+  sourceSpec?: string;
 }
 
 /**
- * Parses ALL macOS `/sbin/mount` entries (including local APFS/devfs/nullfs/nested mounts) without
- * filtering by network protocol so mount authorization detects local volumes mounted inside a share.
+ * Parses ALL macOS `/sbin/mount` entries (including local APFS/devfs/nullfs/nested mounts and
+ * same-path overmounts) without filtering by network protocol so mount authorization detects both
+ * local volumes mounted beneath a share AND second mounts stacked at the exact same mountpoint.
  */
 export function parseAllDarwinMountpoints(output: string): DarwinTopologyEntry[] {
   const out: DarwinTopologyEntry[] = [];
@@ -174,10 +176,11 @@ export function parseAllDarwinMountpoints(output: string): DarwinTopologyEntry[]
     if (!line) continue;
     const match = lineRe.exec(line);
     if (!match) continue;
+    const sourceSpec = match[1].trim();
     const mountpoint = match[2].trim();
     const fsType = match[3].trim().toLowerCase();
     if (!mountpoint.startsWith("/")) continue;
-    out.push({ mountpoint, fsType });
+    out.push({ mountpoint, fsType, sourceSpec });
   }
   return out;
 }

@@ -280,6 +280,8 @@ export const trashPut = defineRpc({
   output: z.strictObject({
     trashed: z.array(TrashItemSchema),
     conflicts: z.array(MutationConflictSchema),
+    pending: z.boolean().optional(),
+    op: OpIdSchema.optional(),
   }),
 });
 
@@ -323,6 +325,8 @@ export const trashPreviewPurge = defineRpc({
     totalBytes: z.number().int().nonnegative(),
     hasUnknownSizes: z.boolean(),
     items: z.array(TrashItemSchema),
+    totalEligibleCount: z.number().int().nonnegative().optional(),
+    hasMore: z.boolean().optional(),
   }),
 });
 
@@ -336,6 +340,10 @@ export const trashPurge = defineRpc({
   output: z.strictObject({
     purgedCount: z.number().int().nonnegative(),
     reclaimedBytes: z.number().int().nonnegative(),
+    hasMore: z.boolean().optional(),
+    remainingCount: z.number().int().nonnegative().optional(),
+    pending: z.boolean().optional(),
+    op: OpIdSchema.optional(),
   }),
 });
 

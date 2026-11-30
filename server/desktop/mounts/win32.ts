@@ -137,53 +137,51 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
   return mounts;
 }
 
+const KNOWN_WINDOWS_NETWORK_PROVIDER_RE =
+  /^(.*?)\s{2,}(Microsoft Windows Network|Web Client Network|WinFsp(?:\.Np)?|Dokan\S*|SSHFS-Win[^\r\n]*|VirtualBox Shared Folders|VMware Shared Folders|Plan 9 Network Provider)$/i;
+
 /**
  * Pure fallback parser for `net use` output (supports SSHFS-Win & mapped drives, including UNC
- * shares containing single spaces like `\\server\My Share`). Splits table columns on 2+ spaces
- * and rejects ambiguous rows instead of truncating share names at the first space!
+ * shares containing single OR repeated spaces like `\\server\My  Shared  Projects`).
+ * Extracts the remote field from explicit known-provider column boundaries (preserving internal
+ * repeated spaces verbatim) and REJECTS rows with ambiguous multi-column remainders instead of
+ * silently truncating share names!
  */
 export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    const cols = trimmed.split(/\s{2,}/);
-    if (cols.length < 2) continue;
 
-    // Columns are either:
-    //   ["OK", "Z:", "\\\\server\\My Share", "Microsoft Windows Network"]
-    //   ["OK", "\\\\server\\My Share", "Microsoft Windows Network"]
-    //   ["OK Z:", "\\\\server\\My Share", "Microsoft Windows Network"] (when single space separates status & drive)
-    let status = cols[0];
-    let drive: string | null = null;
-    let remoteCandidate: string | null = null;
-
-    const statusDrive = /^(OK|Disconnected|Unavailable)\s+([A-Z]:)$/i.exec(status);
-    if (statusDrive) {
-      status = statusDrive[1];
-      drive = `${statusDrive[2]}\\`;
-      remoteCandidate = cols[1] ?? null;
-    } else if (/^(OK|Disconnected|Unavailable)$/i.test(status)) {
-      if (cols[1] && /^[A-Z]:$/i.test(cols[1])) {
-        drive = `${cols[1]}\\`;
-        remoteCandidate = cols[2] ?? null;
-      } else {
-        remoteCandidate = cols[1] ?? null;
-      }
-    } else {
-      continue;
-    }
-
+    const lead = /^(OK|Disconnected|Unavailable)\s+(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
+    if (!lead) continue;
+    const status = lead[1];
     if (status.toLowerCase() !== "ok") continue;
-    if (!remoteCandidate || !remoteCandidate.startsWith("\\\\")) continue;
+    const drive = lead[2] ? `${lead[2]}\\` : null;
+    const remainder = lead[3];
 
-    // Reject ambiguous rows where provider text merged into remoteCandidate without a multi-space column gap.
-    if (/\s+(Microsoft Windows Network|WinFsp\.Np|Web Client Network)$/i.test(remoteCandidate)) {
-      continue;
+    let remotePath: string | null = null;
+    const knownProviderMatch = KNOWN_WINDOWS_NETWORK_PROVIDER_RE.exec(remainder);
+    if (knownProviderMatch) {
+      remotePath = knownProviderMatch[1];
+    } else {
+      const parts = remainder.split(/\s{2,}/);
+      if (parts.length === 1) {
+        // Reject ambiguous rows where provider text merged into the share with only a single space.
+        if (/\s+(Microsoft Windows Network|WinFsp(?:\.Np)?|Web Client Network)$/i.test(parts[0])) {
+          continue;
+        }
+        remotePath = parts[0];
+      } else if (parts.length === 2 && parts[1] && !parts[1].startsWith("\\\\") && !/\s{2,}/.test(parts[0])) {
+        // Exactly two columns separated by 2+ spaces (e.g. localized network provider name) with zero ambiguity.
+        remotePath = parts[0];
+      } else {
+        // Ambiguous extra whitespace-delimited columns with unrecognized provider -> reject instead of truncating!
+        continue;
+      }
     }
 
-    const remotePath = remoteCandidate.trimEnd();
-    if (!/^\\\\[^\\]+\\[^\\]+/.test(remotePath)) continue;
+    if (!remotePath || !/^\\\\[^\\]+\\[^\\]+/.test(remotePath)) continue;
 
     const localMountpoint = drive ?? remotePath;
     const info = parseSshfsWinUnc(remotePath);

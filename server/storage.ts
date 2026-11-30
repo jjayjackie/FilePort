@@ -1,6 +1,20 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmod, copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  utimes,
+} from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +25,7 @@ const execFileAsync = promisify(execFile);
 
 export const STAGING_PREFIX = ".fileport-stage-";
 export const BACKUP_MARKER = ".fileport-bak-";
+export const ISOLATE_PREFIX = ".fileport-iso-";
 
 export class OwnerOnlyPermissionError extends Error {
   constructor(message: string) {
@@ -45,9 +60,14 @@ export function safeTruncate(text: string, maxLen: number): string {
   return `${text.slice(0, maxLen - 1)}…`;
 }
 
-/** Identifies plugin-owned staging or atomic-replace backup artifacts by basename. */
+/** Identifies plugin-owned staging, isolation, or atomic-replace backup artifacts by basename. */
 export function isInternalArtifactName(name: string): boolean {
-  return name.startsWith(STAGING_PREFIX) || name.includes(BACKUP_MARKER) || name.startsWith(".fileport-copy-");
+  return (
+    name.startsWith(STAGING_PREFIX) ||
+    name.startsWith(ISOLATE_PREFIX) ||
+    name.includes(BACKUP_MARKER) ||
+    name.startsWith(".fileport-copy-")
+  );
 }
 
 /** Checks whether a local OS PID appears alive without delivering a signal. */
@@ -362,6 +382,66 @@ async function enforceAndVerifyWindowsOwnerOnlyAcl(
   }
 }
 
+/**
+ * Read-only verification of an EXISTING Windows private file or directory.
+ * NEVER mutates permissions/ACLs (mutating an untrusted object would erase tampering evidence).
+ * Fails closed (`OwnerOnlyPermissionError`) if owner SID mismatches or any foreign ACE exists.
+ */
+async function verifyExistingWindowsOwnerOnlyAcl(targetPath: string, isDirectory: boolean): Promise<void> {
+  if (process.platform !== "win32") return;
+  const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+  const icaclsExe = join(systemRoot, "System32", "icacls.exe");
+  let canonical: string;
+  try {
+    canonical = await realpath(targetPath);
+  } catch (error) {
+    throw new OwnerOnlyPermissionError(
+      `Cannot canonicalize existing private path for verification: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let identity: WindowsIdentity;
+  try {
+    identity = await resolveWindowsIdentity(systemRoot);
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Unable to resolve owner SID for private storage: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  try {
+    const { ownerSid, tokenOwnerSid } = await queryWindowsOwnerAndTokenOwner(systemRoot, canonical, isDirectory);
+    assertWindowsOwnerSidMatches(ownerSid, identity.sid, tokenOwnerSid);
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Failed to verify existing Windows security descriptor owner: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  try {
+    const query = await execFileAsync(icaclsExe, [canonical], {
+      cwd: systemRoot,
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const principals = parseWindowsIcaclsPrincipals(query.stdout, canonical);
+    const hasOwner = principals.some((p) => isMatchingWindowsOwnerPrincipal(p, identity));
+    const foreign = principals.filter((p) => !isMatchingWindowsOwnerPrincipal(p, identity));
+    if (!hasOwner || foreign.length > 0) {
+      throw new OwnerOnlyPermissionError(
+        `Existing private storage file has unsafe Windows ACL (foreign ACEs: ${foreign.join(", ") || "none"})`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Failed to inspect Windows ACL for existing private path: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function enforceAndVerifyPosixOwnerOnly(
   targetPath: string,
   isDirectory: boolean,
@@ -417,6 +497,46 @@ export async function ensurePrivateDir(dirPath: string): Promise<void> {
 }
 
 /**
+ * Enforces and verifies owner-only permissions on a regular file (`0600` on POSIX, verified
+ * owner-SID + SID-only DACL on Windows). Fails closed on symlinks or permission/ACL errors.
+ */
+export async function ensurePrivateFile(
+  filePath: string,
+  newlyCreatedExclusive = false,
+  handle?: FileHandle,
+): Promise<void> {
+  const preStat = handle ? await handle.stat() : await lstat(filePath);
+  if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    throw new OwnerOnlyPermissionError("Private file path is not a regular file");
+  }
+  if (process.platform !== "win32") {
+    await enforceAndVerifyPosixOwnerOnly(filePath, false, handle);
+  } else {
+    await enforceAndVerifyWindowsOwnerOnlyAcl(filePath, false, newlyCreatedExclusive);
+  }
+}
+
+/**
+ * Determines the effective POSIX new-file creation mode respecting the daemon's active `umask`
+ * without calling deprecated global `process.umask()`. Always probes inside an already-private
+ * owner-only directory and unlinks the empty probe immediately.
+ */
+export async function getEffectiveNewFileMode(privateDir: string): Promise<number> {
+  if (process.platform === "win32") return 0o600;
+  await ensurePrivateDir(privateDir);
+  const probePath = join(privateDir, `.umask-probe-${process.pid}-${randomBytes(6).toString("hex")}`);
+  let handle: FileHandle | null = null;
+  try {
+    handle = await open(probePath, "wx", 0o666);
+    const st = await handle.stat();
+    return st.mode & 0o666;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    await unlink(probePath).catch(() => {});
+  }
+}
+
+/**
  * Atomically writes owner-only UTF-8 text (verified 0600 on POSIX, verified SID-only ACL on Windows)
  * using exclusive temp creation + descriptor chmod/fsync + atomic rename. Fails closed on permission errors.
  */
@@ -450,14 +570,73 @@ export async function writePrivateJsonAtomic(filePath: string, value: unknown): 
   await writePrivateTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-export async function readPrivateJson<T>(filePath: string): Promise<T | null> {
+/**
+ * Opens an existing private state file without following symbolic links, verifies the opened
+ * handle's file type, owner, and strict owner-only permissions/ACL (read-only — never mutates
+ * an untrusted file's permissions), and reads its UTF-8 content through that exact descriptor.
+ * Returns `null` ONLY on `ENOENT`.
+ */
+export async function readPrivateText(filePath: string): Promise<string | null> {
+  let handle: FileHandle | null = null;
   try {
-    const raw = await readFile(filePath, "utf8");
-    return JSON.parse(raw) as T;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw error;
+    if (process.platform !== "win32") {
+      const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+      try {
+        handle = await open(filePath, flags);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") return null;
+        if (code === "ELOOP" || code === "EMLINK") {
+          throw new OwnerOnlyPermissionError("Private storage file must not be a symbolic link");
+        }
+        throw error;
+      }
+      const st = await handle.stat();
+      if (!st.isFile()) {
+        throw new OwnerOnlyPermissionError("Private storage file is not a regular file");
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new OwnerOnlyPermissionError("Private storage file is not owned by the current daemon user");
+      }
+      if ((st.mode & 0o077) !== 0) {
+        throw new OwnerOnlyPermissionError(
+          `Private storage file is accessible to group/other (mode ${(st.mode & 0o777).toString(8)})`,
+        );
+      }
+      return await handle.readFile({ encoding: "utf8" });
+    }
+
+    // Windows: reject symlinks/reparse points, open handle, verify identity + read-only owner SID & DACL.
+    let pre: BigIntStats;
+    try {
+      pre = await lstat(filePath, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw error;
+    }
+    if (pre.isSymbolicLink() || !pre.isFile()) {
+      throw new OwnerOnlyPermissionError("Private storage file must be a regular non-symlink file");
+    }
+    handle = await open(filePath, constants.O_RDONLY);
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isFile() || fdStat.dev !== pre.dev || fdStat.ino !== pre.ino) {
+      throw new OwnerOnlyPermissionError("Private storage file changed concurrently while opening");
+    }
+    await verifyExistingWindowsOwnerOnlyAcl(filePath, false);
+    const postStat = await lstat(filePath, { bigint: true }).catch(() => null);
+    if (!postStat || postStat.isSymbolicLink() || postStat.dev !== fdStat.dev || postStat.ino !== fdStat.ino) {
+      throw new OwnerOnlyPermissionError("Private storage file changed concurrently during ACL verification");
+    }
+    return await handle.readFile({ encoding: "utf8" });
+  } finally {
+    if (handle) await handle.close().catch(() => {});
   }
+}
+
+export async function readPrivateJson<T>(filePath: string): Promise<T | null> {
+  const raw = await readPrivateText(filePath);
+  if (raw === null) return null;
+  return JSON.parse(raw) as T;
 }
 
 const MIGRATABLE_STATE_FILES = [
@@ -466,7 +645,16 @@ const MIGRATABLE_STATE_FILES = [
   "host-instance-id.json",
 ] as const;
 
+const MIGRATION_IN_PROGRESS_FILE = ".migration-in-progress.json";
+const MIGRATION_STAGING_DIR = ".migration-staging";
+
 async function hasExistingPluginState(dirPath: string): Promise<boolean> {
+  // If an earlier migration was interrupted before writing migrated-from.json, allow resume!
+  const inProgress = await lstat(join(dirPath, MIGRATION_IN_PROGRESS_FILE)).catch(() => null);
+  const completed = await lstat(join(dirPath, "migrated-from.json")).catch(() => null);
+  if (inProgress && !completed) {
+    return false;
+  }
   const markers = [
     ...MIGRATABLE_STATE_FILES,
     "operation-journal.json",
@@ -481,23 +669,107 @@ async function hasExistingPluginState(dirPath: string): Promise<boolean> {
   return false;
 }
 
-async function copyPrivateTreeNonDestructive(srcDir: string, dstDir: string): Promise<void> {
-  await ensurePrivateDir(dstDir);
-  const entries = await readdir(srcDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const srcPath = join(srcDir, entry.name);
-    const dstPath = join(dstDir, entry.name);
-    if (entry.isDirectory()) {
-      await copyPrivateTreeNonDestructive(srcPath, dstPath);
-    } else if (entry.isFile()) {
-      const existingDst = await lstat(dstPath).catch(() => null);
-      if (existingDst) continue;
-      await copyFile(srcPath, dstPath);
+/**
+ * Copies a trashed user payload (file, directory, or symlink) into a private staged trash item
+ * directory while preserving symlinks WITHOUT following them, verifying copied file SHA-256,
+ * and preserving original POSIX permissions & timestamps (isolated inside the 0700 item dir).
+ */
+async function copyTrashPayloadPreservingMetadata(srcPath: string, dstPath: string): Promise<void> {
+  const st = await lstat(srcPath);
+  if (st.isSymbolicLink()) {
+    const target = await readlink(srcPath);
+    await symlink(target, dstPath);
+    const verifiedTarget = await readlink(dstPath);
+    if (verifiedTarget !== target) {
+      throw new Error("Migrated trash symlink target verification failed");
+    }
+    return;
+  }
+  if (st.isDirectory()) {
+    await mkdir(dstPath, { mode: 0o700 });
+    const entries = await readdir(srcPath, { withFileTypes: true });
+    for (const entry of entries) {
+      await copyTrashPayloadPreservingMetadata(join(srcPath, entry.name), join(dstPath, entry.name));
+    }
+    if (process.platform !== "win32") {
+      await chmod(dstPath, st.mode & 0o7777);
+    }
+    await utimes(dstPath, st.atime, st.mtime).catch(() => {});
+    return;
+  }
+  if (st.isFile()) {
+    let srcHandle: FileHandle | null = null;
+    let dstHandle: FileHandle | null = null;
+    const srcHash = createHash("sha256");
+    const dstHash = createHash("sha256");
+    try {
+      const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+      srcHandle = await open(srcPath, readFlags);
+      dstHandle = await open(dstPath, "wx+", 0o600);
+      const buf = Buffer.allocUnsafe(64 * 1024);
+      let pos = 0;
+      for (;;) {
+        const { bytesRead } = await srcHandle.read(buf, 0, buf.length, pos);
+        if (bytesRead <= 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        srcHash.update(slice);
+        await dstHandle.write(slice, 0, bytesRead, pos);
+        pos += bytesRead;
+      }
+      await dstHandle.sync();
+      // Verify copied bytes on disk match source SHA-256 before applying final mode.
+      let vpos = 0;
+      for (;;) {
+        const { bytesRead } = await dstHandle.read(buf, 0, buf.length, vpos);
+        if (bytesRead <= 0) break;
+        dstHash.update(buf.subarray(0, bytesRead));
+        vpos += bytesRead;
+      }
+      if (srcHash.digest("hex") !== dstHash.digest("hex")) {
+        throw new Error("Migrated trash payload SHA-256 verification failed");
+      }
       if (process.platform !== "win32") {
-        await enforceAndVerifyPosixOwnerOnly(dstPath, false);
+        await dstHandle.chmod(st.mode & 0o7777);
+      }
+    } finally {
+      if (srcHandle) await srcHandle.close().catch(() => {});
+      if (dstHandle) await dstHandle.close().catch(() => {});
+    }
+    await utimes(dstPath, st.atime, st.mtime).catch(() => {});
+    return;
+  }
+  throw new Error(`Unsupported special filesystem object in legacy trash payload: ${srcPath}`);
+}
+
+async function stageLegacyTrashStore(srcTrashDir: string, stagedTrashDir: string): Promise<void> {
+  await ensurePrivateDir(stagedTrashDir);
+  const rawIndex = await readPrivateText(join(srcTrashDir, "index.json"));
+  if (rawIndex === null) {
+    throw new Error("Legacy trash index.json missing during staged migration");
+  }
+  await writePrivateTextAtomic(join(stagedTrashDir, "index.json"), rawIndex);
+
+  const entries = await readdir(srcTrashDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === "index.json" || entry.name.startsWith(".tmp-")) continue;
+    const srcItemDir = join(srcTrashDir, entry.name);
+    const dstItemDir = join(stagedTrashDir, entry.name);
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new Error(`Unexpected non-directory entry in legacy trash store: ${entry.name}`);
+    }
+    await ensurePrivateDir(dstItemDir);
+    const itemEntries = await readdir(srcItemDir, { withFileTypes: true });
+    for (const child of itemEntries) {
+      const srcChild = join(srcItemDir, child.name);
+      const dstChild = join(dstItemDir, child.name);
+      if (child.name === "meta.json") {
+        const metaRaw = await readPrivateText(srcChild);
+        if (metaRaw !== null) {
+          await writePrivateTextAtomic(dstChild, metaRaw);
+        }
       } else {
-        await enforceAndVerifyWindowsOwnerOnlyAcl(dstPath, false, true);
+        // User payload ("payload" in v2 or originalName in legacy v1): preserve modes & symlinks!
+        await copyTrashPayloadPreservingMetadata(srcChild, dstChild);
       }
     }
   }
@@ -534,7 +806,8 @@ export async function discoverLegacyPluginDataDirs(
 
 /**
  * Explicitly imports grants, mount mappings, host identity, and recoverable trash from a verified
- * legacy `file-port-<hash>` store into `activeDataDir`, leaving the legacy directory intact as backup.
+ * legacy `file-port-<hash>` store into `activeDataDir`, staging and verifying the entire import
+ * before activation so an interruption can always resume cleanly while leaving the legacy backup intact.
  */
 export async function importLegacyPluginData(
   sourceDir: string,
@@ -543,28 +816,59 @@ export async function importLegacyPluginData(
   await ensurePrivateDir(sourceDir);
   await ensurePrivateDir(activeDataDir);
 
+  const inProgressPath = join(activeDataDir, MIGRATION_IN_PROGRESS_FILE);
+  const stagingDir = join(activeDataDir, MIGRATION_STAGING_DIR);
+
+  // Persist resumable migration manifest BEFORE touching any state file.
+  await writePrivateJsonAtomic(inProgressPath, {
+    version: 1,
+    sourceDir: resolve(sourceDir),
+    startedAt: new Date().toISOString(),
+  });
+
+  // Clean any partial staging directory from a prior interrupted attempt and rebuild completely.
+  await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  await ensurePrivateDir(stagingDir);
+
   const importedFiles: string[] = [];
   for (const rel of MIGRATABLE_STATE_FILES) {
     const src = join(sourceDir, rel);
-    const dst = join(activeDataDir, rel);
-    const srcSt = await lstat(src).catch(() => null);
-    if (!srcSt || srcSt.isSymbolicLink() || !srcSt.isFile()) continue;
-    const dstSt = await lstat(dst).catch(() => null);
-    if (dstSt) continue;
-    const raw = await readFile(src, "utf8");
-    await writePrivateTextAtomic(dst, raw);
+    const raw = await readPrivateText(src);
+    if (raw === null) continue;
+    const expectedHash = sha256Hex(raw);
+    const stagedFile = join(stagingDir, rel);
+    await writePrivateTextAtomic(stagedFile, raw);
+    const verifiedRaw = await readPrivateText(stagedFile);
+    if (verifiedRaw === null || sha256Hex(verifiedRaw) !== expectedHash) {
+      throw new Error(`Staged legacy state file failed integrity verification: ${rel}`);
+    }
     importedFiles.push(rel);
   }
 
   let importedTrash = false;
   const srcTrashDir = join(sourceDir, "trash");
   const srcTrashIndex = join(srcTrashDir, "index.json");
-  const dstTrashIndex = join(activeDataDir, "trash", "index.json");
   const srcTrashSt = await lstat(srcTrashIndex).catch(() => null);
-  const dstTrashSt = await lstat(dstTrashIndex).catch(() => null);
-  if (srcTrashSt?.isFile() && !srcTrashSt.isSymbolicLink() && !dstTrashSt) {
-    await copyPrivateTreeNonDestructive(srcTrashDir, join(activeDataDir, "trash"));
+  if (srcTrashSt?.isFile() && !srcTrashSt.isSymbolicLink()) {
+    await stageLegacyTrashStore(srcTrashDir, join(stagingDir, "trash"));
     importedTrash = true;
+  }
+
+  // Promote verified stage into activeDataDir only after ALL files and trash payloads succeeded!
+  for (const rel of importedFiles) {
+    const stagedFile = join(stagingDir, rel);
+    const dst = join(activeDataDir, rel);
+    await rename(stagedFile, dst);
+  }
+
+  if (importedTrash) {
+    const stagedTrash = join(stagingDir, "trash");
+    const dstTrash = join(activeDataDir, "trash");
+    const existingDstTrash = await lstat(dstTrash).catch(() => null);
+    if (existingDstTrash) {
+      await rm(dstTrash, { recursive: true, force: true });
+    }
+    await rename(stagedTrash, dstTrash);
   }
 
   await writePrivateJsonAtomic(join(activeDataDir, "migrated-from.json"), {
@@ -574,6 +878,9 @@ export async function importLegacyPluginData(
     importedFiles,
     importedTrash,
   });
+
+  await rm(inProgressPath, { force: true }).catch(() => {});
+  await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 
   return { importedFiles, importedTrash };
 }

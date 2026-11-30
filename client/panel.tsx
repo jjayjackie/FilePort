@@ -28,6 +28,7 @@ import {
   entryStat,
   jobCancel,
   jobStatus,
+  opStatus,
   rootsGrant,
   rootsOpen,
   rootsRevoke,
@@ -61,6 +62,7 @@ import {
 } from "../shared/schemas";
 import {
   formatConflictForDisplay,
+  pollPendingOperationReceipt,
   TrashModal,
   TransferQueueModal,
   useOpenPaseoTerminalAtDir,
@@ -307,6 +309,7 @@ export function FilePortPanel({
   const callSearchStart = useRpc(searchStart);
   const callJobStatus = useRpc(jobStatus);
   const callJobCancel = useRpc(jobCancel);
+  const callOpStatus = useRpc(opStatus);
   const callDesktopResolve = useRpc(desktopResolve);
   const callDesktopOpen = useRpc(desktopOpen);
   const callDesktopPairStatus = useRpc(desktopPairStatus);
@@ -1104,13 +1107,17 @@ export function FilePortPanel({
   const handleRenameSubmit = async (newName: string) => {
     if (!sessionId || !renameDialog) return;
     try {
-      const receipt = await callEntryRename({
+      const opId = randomUuidClient();
+      let receipt = await callEntryRename({
         session: sessionId,
         entry: renameDialog.id,
         expectedRev: renameDialog.revision,
         name: newName,
-        op: randomUuidClient(),
+        op: opId,
       });
+      if (receipt.status === "pending") {
+        receipt = await pollPendingOperationReceipt(callOpStatus, sessionId, opId);
+      }
       if (receipt.status === "committed") {
         setRenameDialog(null);
         if (receipt.warnings && receipt.warnings.length > 0) {
@@ -1120,7 +1127,7 @@ export function FilePortPanel({
         }
         refreshCurrent();
       } else {
-        toast.error(formatConflictText(receipt.conflict, t("common.renameFailed")));
+        toast.error(formatConflictText(receipt.conflict, receipt.message ?? t("common.renameFailed")));
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -1131,11 +1138,25 @@ export function FilePortPanel({
     async (targets: FileEntry[]) => {
       if (!sessionId || targets.length === 0) return;
       try {
+        const opId = randomUuidClient();
         const res = await callTrashPut({
           session: sessionId,
           entries: targets.map((e) => ({ entry: e.id, expectedRev: e.revision })),
-          op: randomUuidClient(),
+          op: opId,
         });
+        if (res.pending) {
+          const settled = await pollPendingOperationReceipt(callOpStatus, sessionId, opId);
+          if (settled.status === "committed") {
+            if (selectedEntry && targets.some((tItem) => tItem.id === selectedEntry.id)) {
+              setSelectedEntry(null);
+            }
+            refreshCurrent();
+          } else {
+            toast.show(settled.message ?? t("conflict.partial_cleanup"), { variant: "warning" });
+            refreshCurrent();
+          }
+          return;
+        }
         if (res.conflicts.length > 0) {
           toast.error(formatConflictText(res.conflicts[0], t("common.jobFailed", { reason: t("toolbar.trash") })));
         }
@@ -1149,7 +1170,7 @@ export function FilePortPanel({
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callTrashPut, formatConflictText, refreshCurrent, selectedEntry, sessionId, t, toast],
+    [callOpStatus, callTrashPut, formatConflictText, refreshCurrent, selectedEntry, sessionId, t, toast],
   );
 
   const handlePasteClipboard = useCallback(

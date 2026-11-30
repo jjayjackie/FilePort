@@ -21,6 +21,7 @@ import {
   publishDirectoryNoReplace,
   publishFileNoReplace,
   readLinuxMountpoints,
+  removeOwnedStageTree,
   removeVerifiedManifestSource,
   rollbackBackupSafe,
   safeRemoveTree,
@@ -29,7 +30,7 @@ import {
   verifyCopiedTreeManifestOnSource,
   verifyPublishedTreeManifestOnDestination,
 } from "./filesystem";
-import type { OperationJournal } from "./journal";
+import type { ObjectIdentity, OperationJournal } from "./journal";
 import { isPathWithin, type RootManager, type SessionRecord } from "./roots";
 import {
   ensurePrivateDir,
@@ -74,6 +75,7 @@ interface PendingPurgeConfirmation {
 
 const CAP_HEX = /^[0-9a-f]{64}$/;
 const MAX_SIZE_WALK_ENTRIES = 5000;
+const MAX_PURGE_BATCH_SIZE = 500;
 const PAYLOAD_ENTRY_NAME = "payload";
 
 /**
@@ -214,18 +216,14 @@ export class TrashService {
   }
 
   /**
-   * Destructive authorization check for `trash.preview-purge` and `trash.purge`:
-   * requires either owning workspace WITH write access, OR explicit write access to the item's original parent!
-   * A read-only grant covering another workspace's parent NEVER grants permanent purge authority!
+   * Destructive consumption check for `trash.restore`, `trash.preview-purge`, and `trash.purge`:
+   * ALWAYS requires active write authority over the item's original parent scope (`origParent`).
+   * An owning workspace can STILL view its items in `trash.list` (`canSessionViewTrash`), but once an
+   * external root grant is revoked or downgraded to read-only, the workspace CANNOT purge or restore
+   * (even to an alternate destination) items from that revoked scope!
    */
   private canSessionPurgeTrash(session: SessionRecord, rec: StoredTrashRecord): boolean {
     const origParent = dirname(rec.item.originalPath);
-    if (rec.ownerWorkspacePath && rec.ownerWorkspacePath === session.workspaceGrant.canonicalPath) {
-      return (
-        this.roots.hasWriteAccess(session, session.workspaceGrant.canonicalPath) ||
-        this.roots.hasWriteAccess(session, origParent)
-      );
-    }
     return this.roots.hasWriteAccess(session, origParent);
   }
 
@@ -280,34 +278,67 @@ export class TrashService {
       workspacePath: sessionCheck.workspaceGrant.canonicalPath,
       entries: canonicalEntries,
     });
+    const rawRequestHash = this.journal.hashRequest("trash.put.raw", {
+      workspacePath: sessionCheck.workspaceGrant.canonicalPath,
+      entries: input.entries,
+    });
 
     return this.mutex.run("trash-mutation", async () => {
-      // Handle replays even after a completed trash.put removed the original source capabilities!
+      // Handle replays even after a completed trash.put removed the original source capabilities.
+      // Validate exact requestHash OR exact rawRequestHash, and NEVER fall through to re-mutation if settled!
       const settledByOp = await this.journal.lookupSettledByOp(input.op, "trash.put");
-      if (settledByOp && settledByOp.receipt.status === "committed" && settledByOp.resultData?.trashPut) {
-        const meta = settledByOp.resultData.requestMeta;
+      if (settledByOp) {
         const hashMatches = settledByOp.requestHash === requestHash;
-        const trashedReplayMatches =
-          !hashMatches &&
-          canonicalEntries.some((e) => e.path.startsWith("invalid:")) &&
-          meta?.destinationPath === sessionCheck.workspaceGrant.canonicalPath &&
-          (meta?.canonicalSourcePaths?.length ?? 0) === input.entries.length;
-        if (!hashMatches && !trashedReplayMatches) {
+        const rawMatches = Boolean(settledByOp.rawRequestHash && settledByOp.rawRequestHash === rawRequestHash);
+        if (!hashMatches && !rawMatches) {
           throw new Error(`Operation ID ${input.op} was already used with a different trash.put payload`);
         }
-        return settledByOp.resultData.trashPut;
+        if (settledByOp.receipt.status === "committed" && settledByOp.resultData?.trashPut) {
+          return settledByOp.resultData.trashPut;
+        }
+        return {
+          trashed: settledByOp.resultData?.trashPut?.trashed ?? [],
+          conflicts: settledByOp.resultData?.trashPut?.conflicts ?? [
+            makeConflict({
+              code: "partial_cleanup",
+              message:
+                settledByOp.receipt.message ??
+                "Previous trash.put operation ended in an uncertain state; inspect trash before retrying",
+            }),
+          ],
+        };
       }
 
       const prev = await this.journal.lookupRecord(input.op, requestHash);
-      if (prev && prev.receipt.status === "committed" && prev.resultData?.trashPut) {
-        return prev.resultData.trashPut;
+      if (prev) {
+        if (prev.receipt.status === "committed" && prev.resultData?.trashPut) {
+          return prev.resultData.trashPut;
+        }
+        return {
+          trashed: prev.resultData?.trashPut?.trashed ?? [],
+          conflicts: prev.resultData?.trashPut?.conflicts ?? [
+            makeConflict({
+              code: "partial_cleanup",
+              message: prev.receipt.message ?? "Previous trash.put operation ended in an uncertain state",
+            }),
+          ],
+        };
       }
-      await this.journal.beginIntent(input.op, "trash.put", requestHash, {
-        phase: "staging",
-        isBatch: true,
-        plannedItemCount: input.entries.length,
-        batchItems: [],
-      });
+      await this.journal.beginIntent(
+        input.op,
+        "trash.put",
+        requestHash,
+        {
+          phase: "staging",
+          isBatch: true,
+          plannedItemCount: input.entries.length,
+          batchItems: [],
+        },
+        {
+          ownerWorkspaceRoot: sessionCheck.workspaceGrant.canonicalPath,
+          rawRequestHash,
+        },
+      );
 
       const trashed: TrashItem[] = [];
       const conflicts: MutationConflict[] = [];
@@ -452,6 +483,8 @@ export class TrashService {
               itemKey,
               phase: "committed",
               targetPath: destPath,
+              publishedPath: destPath,
+              trashItem: item,
               stageDisposable: false,
             });
             if (moveResult.partialSourceCleanupError) {
@@ -510,16 +543,34 @@ export class TrashService {
               canonicalSourcePaths: canonicalEntries.map((e) => e.path),
             },
           },
+          {
+            ownerWorkspaceRoot: sessionCheck.workspaceGrant.canonicalPath,
+            rawRequestHash,
+          },
         );
         return result;
       } catch (error) {
+        if (trashed.length > 0) {
+          await this.persistIndex().catch(() => {});
+        }
         await this.journal
-          .recordSettled(input.op, "trash.put", requestHash, {
-            op: input.op,
-            status: "failed",
-            message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
-            committedAt: new Date().toISOString(),
-          })
+          .recordSettled(
+            input.op,
+            "trash.put",
+            requestHash,
+            {
+              op: input.op,
+              status: trashed.length > 0 ? "indeterminate" : "failed",
+              message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
+              committedAt: new Date().toISOString(),
+            },
+            trashed.length > 0 ? { trashPut: { trashed, conflicts } } : undefined,
+            {
+              ownerWorkspaceRoot: sessionCheck.workspaceGrant.canonicalPath,
+              rawRequestHash,
+              preserveEvidence: trashed.length > 0,
+            },
+          )
           .catch(() => {});
         throw error;
       }
@@ -569,7 +620,7 @@ export class TrashService {
         destinationPath: destCanonicalForHash,
         policy: input.policy,
       },
-      async (updateEvidence) =>
+      async (updateEvidence, markPublished) =>
         this.mutex.run("trash-mutation", async () => {
           const rec = this.records.get(input.trashId);
           if (!rec || !this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) {
@@ -712,6 +763,23 @@ export class TrashService {
                   expectedIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
                   expectedRev: formatRevision(existing),
                   expectedKind: "file",
+                  // Write-ahead durability BEFORE rename(desiredPath, backupPath)!
+                  onBeforeRename: async (plan) => {
+                    await updateEvidence({
+                      phase: "backup_planned",
+                      targetPath: desiredPath,
+                      priorTargetRev: plan.expectedRev,
+                      priorTargetIdentity: plan.backupIdentity,
+                      backupPath: plan.backupPath,
+                      backupIdentity: plan.backupIdentity,
+                      backupKind: plan.backupKind,
+                      backupExpectedRev: plan.expectedRev,
+                      backupPlanned: true,
+                      stagePath: srcPayload,
+                      stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+                      stageDisposable: false,
+                    });
+                  },
                 });
               } catch (err) {
                 if ((err as NodeJS.ErrnoException)?.code === "REVISION_MISMATCH") {
@@ -734,6 +802,9 @@ export class TrashService {
                 priorTargetIdentity: verifiedBackup.backupIdentity,
                 backupPath: verifiedBackup.backupPath,
                 backupIdentity: verifiedBackup.backupIdentity,
+                backupKind: verifiedBackup.backupKind,
+                backupExpectedRev: verifiedBackup.expectedRev,
+                backupPlanned: false,
                 stagePath: srcPayload,
                 stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
                 // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
@@ -790,7 +861,11 @@ export class TrashService {
           });
 
           let restoredDest = false;
-          let moveResult: { partialSourceCleanupError?: string; preservedPaths?: string[] };
+          let moveResult: {
+            partialSourceCleanupError?: string;
+            preservedPaths?: string[];
+            partialDestinationLeft?: boolean;
+          };
           const warnings: MutationConflict[] = [];
           try {
             // Always publish EXCLUSIVELY into the vacated or absent finalDest (NEVER overwrite-capable rename!).
@@ -807,7 +882,25 @@ export class TrashService {
                 this.roots.hasWriteAccess(session, finalDest) &&
                 !this.roots.isBlockedByReadPolicyForCreate(finalDest, itemPolicyKind),
             });
+            if (moveResult.partialDestinationLeft) {
+              warnings.push(
+                makeConflict({
+                  code: "partial_cleanup",
+                  message:
+                    moveResult.partialSourceCleanupError ??
+                    "Restore left a partial destination; original trash payload preserved intact",
+                }),
+              );
+              return {
+                op: input.op,
+                status: "indeterminate",
+                warnings,
+                message: warnings[0].message,
+                committedAt: new Date().toISOString(),
+              };
+            }
             restoredDest = true;
+            markPublished(finalDest);
             if (verifiedBackup) {
               const disposed = await disposeVerifiedBackup(verifiedBackup);
               if (!disposed.disposed && disposed.reason) {
@@ -839,6 +932,20 @@ export class TrashService {
                   existingEntry: raced
                     ? await this.fsService.buildEntry(session, targetRootId, finalDest, raced)
                     : undefined,
+                }),
+                committedAt: new Date().toISOString(),
+              };
+            }
+            if (
+              (error as NodeJS.ErrnoException)?.code === "EACCES" ||
+              (error instanceof Error && /read-only|revoked|boundary/i.test(error.message))
+            ) {
+              return {
+                op: input.op,
+                status: "conflict",
+                conflict: makeConflict({
+                  code: "boundary_denied",
+                  message: error instanceof Error ? error.message : "Restore path is restricted by read-only policy",
                 }),
                 committedAt: new Date().toISOString(),
               };
@@ -891,6 +998,7 @@ export class TrashService {
           };
         }),
       { phase: "staging", stageDisposable: false },
+      { ownerWorkspaceRoot: session.workspaceGrant.canonicalPath },
     );
 
     // Reissue fresh entry handle when replaying a settled restore receipt across reconnects!
@@ -912,18 +1020,25 @@ export class TrashService {
     totalBytes: number;
     hasUnknownSizes: boolean;
     items: TrashItem[];
+    totalEligibleCount: number;
+    hasMore: boolean;
   }> {
     const session = this.roots.requireSession(input.session);
     await this.ensureLoaded();
     this.pruneTokens();
 
-    const selectedRecords: StoredTrashRecord[] = input.all
-      ? [...this.records.values()].filter((rec) => this.canSessionPurgeTrash(session, rec))
+    const allEligibleRecords: StoredTrashRecord[] = input.all
+      ? [...this.records.values()]
+          .filter((rec) => this.canSessionPurgeTrash(session, rec))
+          .sort((a, b) => b.item.deletedAt.localeCompare(a.item.deletedAt))
       : (input.trashIds ?? [])
           .map((id) => this.records.get(id))
           .filter((rec): rec is StoredTrashRecord => Boolean(rec && this.canSessionPurgeTrash(session, rec)));
 
-    const selected = selectedRecords.map((rec) => rec.item);
+    // Partition selection strictly to <= MAX_PURGE_BATCH_SIZE (500) so the journal's per-item
+    // evidence array never overflows mid-purge after items have already been permanently removed!
+    const batchRecords = allEligibleRecords.slice(0, MAX_PURGE_BATCH_SIZE);
+    const selected = batchRecords.map((rec) => rec.item);
     const token = randomCap();
     const expiresAtMs = Date.now() + 2 * 60 * 1000;
     this.purgeTokens.set(token, {
@@ -934,6 +1049,7 @@ export class TrashService {
     });
     const totalBytes = selected.reduce((sum, item) => sum + item.size, 0);
     const hasUnknownSizes = selected.some((item) => !item.sizeKnown);
+    const totalEligibleCount = allEligibleRecords.length;
     return {
       confirmToken: token,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -941,12 +1057,16 @@ export class TrashService {
       totalBytes,
       hasUnknownSizes,
       items: selected,
+      totalEligibleCount,
+      hasMore: totalEligibleCount > selected.length,
     };
   }
 
   async purge(input: { session: string; confirmToken: string; op: string }): Promise<{
     purgedCount: number;
     reclaimedBytes: number;
+    hasMore?: boolean;
+    remainingCount?: number;
   }> {
     const session = this.roots.requireSession(input.session);
     await this.ensureLoaded();
@@ -956,9 +1076,25 @@ export class TrashService {
     });
 
     return this.mutex.run("trash-mutation", async () => {
+      const settledByOp = await this.journal.lookupSettledByOp(input.op, "trash.purge");
+      if (settledByOp) {
+        if (settledByOp.requestHash !== opHash) {
+          throw new Error(`Operation ID ${input.op} was already used with a different trash.purge token`);
+        }
+        if (settledByOp.receipt.status === "committed" && settledByOp.resultData?.trashPurge) {
+          return settledByOp.resultData.trashPurge;
+        }
+        throw new Error(
+          settledByOp.receipt.message ?? "Previous trash.purge operation ended in an uncertain state; refresh trash list",
+        );
+      }
+
       const prev = await this.journal.lookupRecord(input.op, opHash);
-      if (prev && prev.receipt.status === "committed" && prev.resultData?.trashPurge) {
-        return prev.resultData.trashPurge;
+      if (prev) {
+        if (prev.receipt.status === "committed" && prev.resultData?.trashPurge) {
+          return prev.resultData.trashPurge;
+        }
+        throw new Error(prev.receipt.message ?? "Previous trash.purge operation ended in an uncertain state");
       }
 
       this.pruneTokens();
@@ -967,19 +1103,30 @@ export class TrashService {
         throw new Error("Purge confirmation token is invalid, expired, or already used");
       }
       this.purgeTokens.delete(input.confirmToken);
-      await this.journal.beginIntent(input.op, "trash.purge", opHash, {
-        phase: "staging",
-        isBatch: true,
-        plannedItemCount: pending.trashIds.length,
-        batchItems: [],
-      });
+      const boundedIds = pending.trashIds.slice(0, MAX_PURGE_BATCH_SIZE);
+      await this.journal.beginIntent(
+        input.op,
+        "trash.purge",
+        opHash,
+        {
+          phase: "staging",
+          isBatch: true,
+          plannedItemCount: boundedIds.length,
+          batchItems: [],
+        },
+        {
+          ownerWorkspaceRoot: session.workspaceGrant.canonicalPath,
+          rawRequestHash: opHash,
+        },
+      );
 
       let purgedCount = 0;
       let reclaimedBytes = 0;
+      let sinceLastIndexPersist = 0;
       const trashBase = resolve(this.trashRoot);
 
       try {
-        for (const trashId of pending.trashIds) {
+        for (const trashId of boundedIds) {
           const rec = this.records.get(trashId);
           if (!rec || !this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
           // Recheck destructive purge authorization at token consumption time!
@@ -990,23 +1137,38 @@ export class TrashService {
             itemKey: `purge-${trashId}`,
             phase: "cleanup",
             targetPath: ownedDir,
+            reclaimedBytes: rec.item.size,
             stageDisposable: false,
           });
           await safeRemoveTree(ownedDir);
           this.records.delete(trashId);
           purgedCount += 1;
           reclaimedBytes += rec.item.size;
+          sinceLastIndexPersist += 1;
+          if (sinceLastIndexPersist >= 25) {
+            await this.persistIndex();
+            sinceLastIndexPersist = 0;
+          }
           await this.journal.upsertBatchItemEvidence(input.op, {
             itemKey: `purge-${trashId}`,
             phase: "committed",
             targetPath: ownedDir,
+            reclaimedBytes: rec.item.size,
             stageDisposable: false,
           });
         }
-        if (purgedCount > 0) {
+        if (sinceLastIndexPersist > 0 || purgedCount > 0) {
           await this.persistIndex();
         }
-        const result = { purgedCount, reclaimedBytes };
+        const remainingCount = [...this.records.values()].filter((rec) =>
+          this.canSessionPurgeTrash(session, rec),
+        ).length;
+        const result = {
+          purgedCount,
+          reclaimedBytes,
+          hasMore: remainingCount > 0,
+          remainingCount,
+        };
         await this.journal.recordSettled(
           input.op,
           "trash.purge",
@@ -1018,16 +1180,34 @@ export class TrashService {
             committedAt: new Date().toISOString(),
           },
           { trashPurge: result },
+          {
+            ownerWorkspaceRoot: session.workspaceGrant.canonicalPath,
+            rawRequestHash: opHash,
+          },
         );
         return result;
       } catch (error) {
+        if (purgedCount > 0) {
+          await this.persistIndex().catch(() => {});
+        }
         await this.journal
-          .recordSettled(input.op, "trash.purge", opHash, {
-            op: input.op,
-            status: "failed",
-            message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
-            committedAt: new Date().toISOString(),
-          })
+          .recordSettled(
+            input.op,
+            "trash.purge",
+            opHash,
+            {
+              op: input.op,
+              status: purgedCount > 0 ? "indeterminate" : "failed",
+              message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
+              committedAt: new Date().toISOString(),
+            },
+            purgedCount > 0 ? { trashPurge: { purgedCount, reclaimedBytes } } : undefined,
+            {
+              ownerWorkspaceRoot: session.workspaceGrant.canonicalPath,
+              rawRequestHash: opHash,
+              preserveEvidence: purgedCount > 0,
+            },
+          )
           .catch(() => {});
         throw error;
       }
@@ -1040,9 +1220,10 @@ export class TrashService {
    * - When `exclusivePrivateDestParent === true` (e.g. `trash.put` into an exclusively created private `0700` item dir),
    *   same-volume move uses a single atomic `rename(sourcePath, destPath)` (preserving inode & metadata with zero splitting!).
    * - When publishing into a shared user directory (`exclusivePrivateDestParent === false`), files use OS-atomic
-   *   `publishFileNoReplace` and directories use `publishLiveDirectoryNoReplace` (copy+SHA-256 verify+manifest cleanup!).
-   * - Cross-volume `EXDEV` stages with full SHA-256 `CopiedTreeManifest`, checks live authority throughout, verifies
-   *   source stability AND destination SHA-256 bytes before manifest-driven source cleanup!
+   *   `publishFileNoReplace` and directories use private-staged `publishLiveDirectoryNoReplace` (preserving symlinks
+   *   without following, validating read-only policy descendants, and verifying destination SHA-256!).
+   * - Cross-volume `EXDEV` stages with full SHA-256 `CopiedTreeManifest`, checks live authority & read-only policy,
+   *   captures stage identity for ownership-aware cleanup, and verifies destination bytes before isolated source cleanup!
    */
   private async moveCrossVolumeAware(input: {
     sourcePath: string;
@@ -1051,7 +1232,7 @@ export class TrashService {
     exclusivePrivateDestParent: boolean;
     allowSourcePrefix?: string;
     checkAuthority: () => boolean;
-  }): Promise<{ partialSourceCleanupError?: string; preservedPaths?: string[] }> {
+  }): Promise<{ partialSourceCleanupError?: string; preservedPaths?: string[]; partialDestinationLeft?: boolean }> {
     if (!input.checkAuthority()) {
       throw new Error("Write authority revoked before move");
     }
@@ -1080,15 +1261,31 @@ export class TrashService {
               preservedPaths: [basename(input.sourcePath)],
             };
       }
-      // Restoring a directory into a shared user directory without splitting the trash payload!
+      if (process.platform === "win32") {
+        await this.fsService.assertDirectorySubtreeAllowedAtDest(input.sourcePath, input.destPath, 64, 50_000);
+        if (!input.checkAuthority()) {
+          throw new Error("Write authority revoked before directory restore");
+        }
+        await rename(input.sourcePath, input.destPath);
+        return {};
+      }
+      // Restoring a directory into a shared user directory via private staging (preserving symlinks & checking RO policy)!
       const moved = await this.fsService.publishLiveDirectoryNoReplace({
         sourceDir: input.sourcePath,
         destDir: input.destPath,
         maxDepth: 64,
         maxEntries: 50_000,
         allowSourcePrefix: input.allowSourcePrefix,
+        preserveSymlinks: true,
         checkAuthority: input.checkAuthority,
       });
+      if (moved.partialOutcome) {
+        return {
+          partialDestinationLeft: true,
+          partialSourceCleanupError: moved.partialReason ?? "Partial destination left during directory restore",
+          preservedPaths: [basename(input.sourcePath)],
+        };
+      }
       if (!moved.cleanup.fullyCleaned) {
         return {
           partialSourceCleanupError:
@@ -1102,6 +1299,7 @@ export class TrashService {
 
     // Cross-volume EXDEV fallback: stage completely in destination directory with full SHA-256 manifest!
     const stageDest = join(dirname(input.destPath), `${STAGING_PREFIX}tr-${process.pid}-${randomCap().slice(0, 10)}`);
+    let stageIdentity: ObjectIdentity | undefined;
     let published = false;
     let copyRes: Awaited<ReturnType<FilesystemService["copyTreeSafe"]>>;
     try {
@@ -1113,14 +1311,27 @@ export class TrashService {
         counter: { count: 0 },
         shouldCancel: () => !input.checkAuthority(),
         strictComplete: true,
+        preserveSymlinks: true,
+        policyDestRoot: input.exclusivePrivateDestParent ? undefined : input.destPath,
         allowSourcePrefix: input.allowSourcePrefix,
         deferRootDirMode: srcStat.isDirectory(),
       });
+      const stagedPre = await statOptional(stageDest);
+      stageIdentity = stagedPre ? { dev: String(stagedPre.dev), ino: String(stagedPre.ino) } : undefined;
       if (copyRes.skippedCount > 0) {
         throw new Error("Cross-volume trash/restore skipped entries; refusing to delete source");
       }
       if (!input.checkAuthority()) {
         throw new Error("Write authority revoked during cross-volume copy; original preserved");
+      }
+      if (!input.exclusivePrivateDestParent) {
+        this.roots.assertTreePathsNotBlockedByReadPolicy(input.destPath, [
+          ...copyRes.manifest.directories
+            .filter((d) => d.relativePath.length > 0)
+            .map((d) => ({ relPath: d.relativePath, kind: "directory" as const })),
+          ...copyRes.manifest.files.map((f) => ({ relPath: f.relativePath, kind: "file" as const })),
+          ...(copyRes.manifest.symlinks ?? []).map((s) => ({ relPath: s.relativePath, kind: "symlink" as const })),
+        ]);
       }
       const postStat = await lstat(input.sourcePath, { bigint: true });
       if (formatRevision(postStat) !== input.expectedSourceRev) {
@@ -1139,18 +1350,25 @@ export class TrashService {
           removeSource: true,
           mode: Number(srcStat.mode) & 0o777,
         });
-        if (!pub.sourceRemoved) {
-          await safeRemoveTree(stageDest).catch(() => {});
+        if (!pub.sourceRemoved && stageIdentity) {
+          await removeOwnedStageTree(stageDest, stageIdentity).catch(() => {});
         }
       } else {
-        await publishDirectoryNoReplace(stageDest, input.destPath, {
+        const pub = await publishDirectoryNoReplace(stageDest, input.destPath, {
           finalMode: copyRes.manifest.rootDirMode,
         });
+        if (pub.partialDestinationLeft) {
+          return {
+            partialDestinationLeft: true,
+            partialSourceCleanupError: pub.sourceCleanupError ?? "Partial destination left during cross-volume restore",
+            preservedPaths: [basename(input.sourcePath)],
+          };
+        }
       }
       published = true;
     } catch (error) {
-      if (!published) {
-        await safeRemoveTree(stageDest).catch(() => {});
+      if (!published && stageIdentity) {
+        await removeOwnedStageTree(stageDest, stageIdentity).catch(() => {});
       }
       throw error;
     }

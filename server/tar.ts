@@ -3,6 +3,7 @@ import { constants, lstat, open, readdir } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join, posix, resolve } from "node:path";
 import { readLinuxMountpoints, unlinkIfOwned } from "./filesystem";
+import { hasUsableFileIdentity } from "./roots";
 
 const BLOCK_SIZE = 512;
 
@@ -95,13 +96,16 @@ async function writeFullBuffer(fd: FileHandle, chunk: Buffer, position: number):
  */
 export async function createDirectoryTarArchive(input: {
   sourceDir: string;
+  /** Authorized `(dev, ino)` captured by the caller at admission time; verified on the opened root dir fd! */
+  expectedRootIdentity?: { dev: string; ino: string };
+  verifyStillAuthorized?: () => Promise<void> | void;
   rootFolderName: string;
   outputPath: string;
   maxEntries: number;
   maxBytes: number;
   maxDepth: number;
   shouldExclude?: (absPath: string, name: string) => boolean;
-  onCreated?: (identity: { dev: bigint; ino: bigint }) => void;
+  onCreated?: (identity: { dev: bigint; ino: bigint }) => Promise<void> | void;
   onBytesWritten?: (deltaBytes: number) => void;
   signal?: AbortSignal;
 }): Promise<TarArchiveResult> {
@@ -113,11 +117,11 @@ export async function createDirectoryTarArchive(input: {
 
   checkCancelled();
 
-  // Exclusively create the output file FIRST — record its exact (dev, ino) ONLY after creation succeeds!
+  // Exclusively create the output file FIRST — record its exact (dev, ino) ONLY after creation succeeds,
+  // and AWAIT durable ownership registration (`onCreated`) BEFORE writing any archive content!
   let outHandle: FileHandle | null = await open(input.outputPath, "wx", 0o600);
   const createdStat = await outHandle.stat({ bigint: true });
   const ownedIdentity = { dev: createdStat.dev, ino: createdStat.ino };
-  input.onCreated?.(ownedIdentity);
 
   const hash = createHash("sha256");
   let totalSize = 0;
@@ -198,23 +202,46 @@ export async function createDirectoryTarArchive(input: {
   }
 
   try {
+    await input.onCreated?.(ownedIdentity);
     checkCancelled();
+    await input.verifyStillAuthorized?.();
+
     const rootStat = await lstat(input.sourceDir, { bigint: true });
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       throw new Error("Archive source must be a regular directory");
+    }
+    if (input.expectedRootIdentity) {
+      if (
+        !hasUsableFileIdentity(input.expectedRootIdentity) ||
+        !hasUsableFileIdentity(rootStat) ||
+        String(rootStat.dev) !== input.expectedRootIdentity.dev ||
+        String(rootStat.ino) !== input.expectedRootIdentity.ino
+      ) {
+        throw new Error("Archive source directory identity no longer matches authorized directory");
+      }
     }
     const rootDev = rootStat.dev;
     const resolvedRoot = resolve(input.sourceDir);
     // Fail closed on Linux if /proc/self/mountinfo cannot be read so bind mounts are never silently archived!
     const linuxMounts = await readLinuxMountpoints({ required: true });
 
-    const walk = async (absDir: string, openDirPath: string, relDir: string, depth: number): Promise<void> => {
+    const walk = async (
+      absDir: string,
+      openDirPath: string,
+      relDir: string,
+      depth: number,
+      expectedIdentity?: { dev: bigint; ino: bigint },
+    ): Promise<void> => {
       checkCancelled();
+      await input.verifyStillAuthorized?.();
       if (depth > input.maxDepth) {
         throw new Error(`Directory exceeds maximum archive depth (${input.maxDepth})`);
       }
       const dirStat = await lstat(openDirPath, { bigint: true });
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+      if (expectedIdentity && (dirStat.dev !== expectedIdentity.dev || dirStat.ino !== expectedIdentity.ino)) {
+        throw new Error(`Directory object identity changed concurrently while archiving: ${relDir}`);
+      }
       const resolvedDir = resolve(absDir);
       if (dirStat.dev !== rootDev || (resolvedDir !== resolvedRoot && linuxMounts.has(resolvedDir))) {
         skippedSpecialCount += 1;
@@ -246,6 +273,9 @@ export async function createDirectoryTarArchive(input: {
           if (!fdSt.isDirectory() || fdSt.dev !== dirStat.dev || fdSt.ino !== dirStat.ino) {
             throw new Error(`Directory changed concurrently while archiving: ${relDir}`);
           }
+          if (expectedIdentity && (fdSt.dev !== expectedIdentity.dev || fdSt.ino !== expectedIdentity.ino)) {
+            throw new Error(`Pinned directory descriptor identity diverged while archiving: ${relDir}`);
+          }
           if (process.platform === "linux" && typeof pinnedDirFd.fd === "number" && pinnedDirFd.fd >= 0) {
             readTarget = `/proc/self/fd/${pinnedDirFd.fd}`;
             childOpenBase = readTarget;
@@ -254,6 +284,13 @@ export async function createDirectoryTarArchive(input: {
         const names = (await readdir(readTarget)).sort((a, b) => a.localeCompare(b));
         for (const name of names) {
           checkCancelled();
+          if (!childOpenBase) {
+            // On non-Linux, verify directory identity before traversing each child.
+            const curDirSt = await lstat(absDir, { bigint: true });
+            if (curDirSt.isSymbolicLink() || !curDirSt.isDirectory() || curDirSt.dev !== dirStat.dev || curDirSt.ino !== dirStat.ino) {
+              throw new Error(`Directory substituted concurrently while archiving: ${relDir}`);
+            }
+          }
           const childAbs = join(absDir, name);
           if (input.shouldExclude?.(childAbs, name)) continue;
           const childOpen = childOpenBase ? `${childOpenBase}/${name}` : childAbs;
@@ -270,7 +307,7 @@ export async function createDirectoryTarArchive(input: {
             continue;
           }
           if (st.isDirectory()) {
-            await walk(childAbs, childOpen, childRel, depth + 1);
+            await walk(childAbs, childOpen, childRel, depth + 1, { dev: st.dev, ino: st.ino });
           } else if (st.isFile()) {
             entryCount += 1;
             if (entryCount > input.maxEntries) {
@@ -293,7 +330,10 @@ export async function createDirectoryTarArchive(input: {
       }
     };
 
-    await walk(input.sourceDir, input.sourceDir, input.rootFolderName, 0);
+    await walk(input.sourceDir, input.sourceDir, input.rootFolderName, 0, {
+      dev: rootStat.dev,
+      ino: rootStat.ino,
+    });
     await writeChunk(Buffer.alloc(BLOCK_SIZE * 2, 0));
     await outHandle.sync();
     await outHandle.close();
