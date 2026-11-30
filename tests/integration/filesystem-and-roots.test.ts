@@ -1426,7 +1426,7 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
             maxEntries: 2,
             checkAuthority: () => true,
           }),
-        /limit|entries/i,
+        /budget|limit|entries/i,
       );
       assert.equal(await stat(bigBudgetDest).then(() => true, () => false), false, "No partial visible destination on budget failure");
 

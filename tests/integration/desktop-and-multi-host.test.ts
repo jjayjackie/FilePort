@@ -1185,7 +1185,7 @@ test("Round 5 desktop: unbound manual mapping verifies protocol/host/port/user/e
           ]
         : [{ mountpoint: mountRoot, fsType: "osxfuse" }],
     launchEnv: {
-      platform: "darwin",
+      platform: process.platform === "win32" ? "win32" : "darwin",
       hasGuiSession: () => true,
       isExecutableAvailable: async () => true,
       exec: async () => {},

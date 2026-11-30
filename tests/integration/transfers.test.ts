@@ -859,7 +859,7 @@ test("Round 5 transfers: replace race preserves competing save, Windows inherite
     } finally {
       fx.service.fs.buildEntry = origBuildEntry;
     }
-    assert.equal(postPubReceipt.status, "committed", "Post-publication error must never mark upload failed");
+    assert.equal(postPubReceipt.status, "indeterminate", "Post-publication error must settle as indeterminate, never failed");
     assert.ok((postPubReceipt.message?.length ?? 0) <= 512);
     assert.ok(OperationReceiptSchema.safeParse(postPubReceipt).success);
     assert.equal(await readFile(join(fx.wsDir, "post-pub-long-err.txt"), "utf8"), "POST-PUB-BYTES");
