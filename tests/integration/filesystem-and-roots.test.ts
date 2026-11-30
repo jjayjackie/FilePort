@@ -2068,7 +2068,7 @@ test("Same-host cross-workspace entryCopy and entryMove succeed via sourceSessio
 
     const waitJob = async (sess: string, jobId: string) => {
       for (let i = 0; i < 100; i += 1) {
-        const st = fx.service.jobs.getJobStatus({ session: sess, jobId, limit: 100 });
+        const st = fx.service.jobs.getStatus({ session: sess, jobId, limit: 100 });
         if (st.status !== "running") return st;
         await new Promise((r) => setTimeout(r, 25));
       }

@@ -1225,7 +1225,7 @@ test("DesktopActionResolver auto-resolves SMB home share with zero manual mappin
         executed.push(cmd);
       },
     },
-    mountDiscoverer: async () => [
+    mountDiscover: async () => [
       {
         mountId: "smb-home-1",
         liveInstanceId: "smb-live-1",
