@@ -1,5 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
-import { chmod, link, lstat, open, realpath, rename, rm, stat } from "node:fs/promises";
+import { chmod, link, open, realpath, rename, rm, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { z } from "zod";
