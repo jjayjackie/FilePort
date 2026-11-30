@@ -140,6 +140,38 @@ function encodeUtf8Base64(value: string): string {
   return encodeBase64(new Uint8Array(bytes));
 }
 
+function decodeUtf8Bytes(bytes: Uint8Array): string {
+  const TD = (globalThis as unknown as { TextDecoder?: new (label?: string) => { decode(input: Uint8Array): string } })
+    .TextDecoder;
+  if (typeof TD === "function") {
+    return new TD("utf-8").decode(bytes);
+  }
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
+}
+
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -1316,7 +1348,7 @@ function createZeroInstallBridge(
       };
       try {
         const rawBytes = decodeBase64(b64Manifest, 2 * 1024 * 1024);
-        parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+        parsed = JSON.parse(decodeUtf8Bytes(rawBytes));
       } catch {
         return { status: "empty", items: [], skippedCount: 0 };
       }
