@@ -189,6 +189,8 @@ async function resolveWindowsIdentity(systemRoot: string): Promise<WindowsIdenti
   return parsed;
 }
 
+const WINDOWS_BUILTIN_ADMIN_SID = "s-1-5-32-544";
+
 /** Parses .NET `GetAccessControl(..., Owner).GetOwner(SecurityIdentifier).Value` output into a Windows SID. */
 export function parseWindowsOwnerSid(stdout: string): string | null {
   const line = stdout
@@ -199,29 +201,59 @@ export function parseWindowsOwnerSid(stdout: string): string | null {
   return /^S-1-[0-9-]+$/i.test(line) ? line : null;
 }
 
-/** Fails closed if a Windows security descriptor owner SID does not match the current daemon user's SID. */
-export function assertWindowsOwnerSidMatches(ownerSid: string | null, expectedSid: string): void {
+/** Parses `"<objectOwnerSid>|<processTokenOwnerSid>"` output into validated Windows SIDs. */
+export function parseWindowsOwnerPair(stdout: string): { ownerSid: string | null; tokenOwnerSid: string | null } {
+  const line = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!line) return { ownerSid: null, tokenOwnerSid: null };
+  const [rawOwner, rawTokenOwner] = line.split("|");
+  return {
+    ownerSid: parseWindowsOwnerSid(rawOwner ?? ""),
+    tokenOwnerSid: rawTokenOwner !== undefined ? parseWindowsOwnerSid(rawTokenOwner) : null,
+  };
+}
+
+/**
+ * Fails closed if a Windows security descriptor owner SID does not match the current daemon user's
+ * SID (or, strictly when the current process token's kernel `TokenOwner` is `BUILTIN\Administrators`
+ * `S-1-5-32-544` under an elevated administrator token, `S-1-5-32-544`).
+ */
+export function assertWindowsOwnerSidMatches(
+  ownerSid: string | null,
+  expectedSid: string,
+  tokenOwnerSid?: string | null,
+): void {
   if (!ownerSid) {
     throw new OwnerOnlyPermissionError("Unable to verify Windows security descriptor owner SID for private storage");
   }
-  if (ownerSid.toLowerCase() !== expectedSid.toLowerCase()) {
-    throw new OwnerOnlyPermissionError(
-      `Windows private storage is owned by a different security principal (${ownerSid}); expected ${expectedSid}`,
-    );
+  const ownerLower = ownerSid.toLowerCase();
+  const expectedLower = expectedSid.toLowerCase();
+  if (ownerLower === expectedLower) return;
+  if (
+    tokenOwnerSid &&
+    tokenOwnerSid.toLowerCase() === WINDOWS_BUILTIN_ADMIN_SID &&
+    ownerLower === WINDOWS_BUILTIN_ADMIN_SID
+  ) {
+    return;
   }
+  throw new OwnerOnlyPermissionError(
+    `Windows private storage is owned by a different security principal (${ownerSid}); expected ${expectedSid}`,
+  );
 }
 
-async function queryWindowsOwnerSid(
+async function queryWindowsOwnerAndTokenOwner(
   systemRoot: string,
   canonicalPath: string,
   isDirectory: boolean,
-): Promise<string | null> {
+): Promise<{ ownerSid: string | null; tokenOwnerSid: string | null }> {
   const powershellExe = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   // Use pure .NET BCL static methods (mscorlib) instead of Get-Acl so Windows PowerShell 5.1
   // does not depend on Microsoft.PowerShell.Security module autoloading when spawned from pwsh 7.
   const command = isDirectory
-    ? "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.Directory]::Exists($p)) { exit 2 }; [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value"
-    : "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.File]::Exists($p)) { exit 2 }; [System.IO.File]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value";
+    ? "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.Directory]::Exists($p)) { exit 2 }; ([System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value + '|' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value)"
+    : "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.File]::Exists($p)) { exit 2 }; ([System.IO.File]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value + '|' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value)";
   const childEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (!/^psmodulepath$/i.test(key) && value !== undefined) {
@@ -239,7 +271,7 @@ async function queryWindowsOwnerSid(
       windowsHide: true,
     },
   );
-  return parseWindowsOwnerSid(stdout);
+  return parseWindowsOwnerPair(stdout);
 }
 
 async function enforceAndVerifyWindowsOwnerOnlyAcl(
@@ -273,8 +305,8 @@ async function enforceAndVerifyWindowsOwnerOnlyAcl(
   // can still rewrite its own DACL even if its ACE list currently names only the daemon user!
   if (isDirectory || !newlyCreatedExclusive) {
     try {
-      const ownerSid = await queryWindowsOwnerSid(systemRoot, canonical, isDirectory);
-      assertWindowsOwnerSidMatches(ownerSid, identity.sid);
+      const { ownerSid, tokenOwnerSid } = await queryWindowsOwnerAndTokenOwner(systemRoot, canonical, isDirectory);
+      assertWindowsOwnerSidMatches(ownerSid, identity.sid, tokenOwnerSid);
     } catch (error) {
       if (error instanceof OwnerOnlyPermissionError) throw error;
       throw new OwnerOnlyPermissionError(

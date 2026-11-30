@@ -21,6 +21,7 @@ import {
   assertWindowsOwnerSidMatches,
   migrateLegacyPluginDataIfNeeded,
   OwnerOnlyPermissionError,
+  parseWindowsOwnerPair,
   parseWindowsOwnerSid,
 } from "../../server/storage";
 
@@ -1028,8 +1029,35 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
 
       // 6. HIGH #12: Windows owner SID parser & foreign owner SID rejection!
       assert.equal(parseWindowsOwnerSid("S-1-5-21-100-200-300-1001\r\n"), "S-1-5-21-100-200-300-1001");
+      assert.deepEqual(
+        parseWindowsOwnerPair("S-1-5-32-544|S-1-5-32-544\r\n"),
+        { ownerSid: "S-1-5-32-544", tokenOwnerSid: "S-1-5-32-544" },
+      );
       assert.throws(
         () => assertWindowsOwnerSidMatches("S-1-5-21-999-888-777-500", "S-1-5-21-100-200-300-1001"),
+        OwnerOnlyPermissionError,
+      );
+      // Standard user (TokenOwner === user SID) MUST still reject BUILTIN\Administrators S-1-5-32-544!
+      assert.throws(
+        () =>
+          assertWindowsOwnerSidMatches(
+            "S-1-5-32-544",
+            "S-1-5-21-100-200-300-1001",
+            "S-1-5-21-100-200-300-1001",
+          ),
+        OwnerOnlyPermissionError,
+      );
+      // Elevated admin (kernel TokenOwner === S-1-5-32-544) accepts S-1-5-32-544 but rejects foreign SIDs!
+      assert.doesNotThrow(() =>
+        assertWindowsOwnerSidMatches("S-1-5-32-544", "S-1-5-21-100-200-300-500", "S-1-5-32-544"),
+      );
+      assert.throws(
+        () =>
+          assertWindowsOwnerSidMatches(
+            "S-1-5-21-100-200-300-1002",
+            "S-1-5-21-100-200-300-500",
+            "S-1-5-32-544",
+          ),
         OwnerOnlyPermissionError,
       );
 
