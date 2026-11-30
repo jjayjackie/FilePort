@@ -1455,7 +1455,7 @@ export function FilePortPanel({
         toast.show(t("transfer.nativeTransferUnsupported"), { variant: "info" });
         return;
       }
-      void queue.enqueueDownload({
+      void queue.downloadEntry({
         rpc: transferRpc,
         session: sessionId,
         entry,
@@ -3120,7 +3120,7 @@ export function FilePortPanel({
         open={transfersOpen}
         items={transferItems}
         onCancel={(id) => queue.cancel(id)}
-        onClearDone={() => queue.clearDone()}
+        onClearDone={() => queue.clearCompleted()}
         onClose={() => setTransfersOpen(false)}
       />
     </View>
