@@ -161,7 +161,7 @@ export class TransferManager {
   /** Atomically reserves a transfer slot and byte budget BEFORE opening any OS file handle. */
   reserveCapacity(bytes: number): { release: () => void } {
     const settings = this.getHostSettings();
-    const maxSlots = Math.max(settings.maxConcurrentTransfers * 2, 4);
+    const maxSlots = Math.max(1, settings.maxConcurrentTransfers);
     if (this.activeSlotCount + 1 > maxSlots) {
       throw new Error(`Host concurrent transfer limit reached (${maxSlots} active transfers)`);
     }

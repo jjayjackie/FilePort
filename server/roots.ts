@@ -15,7 +15,14 @@ import type {
   RootMode,
   RootOrigin,
 } from "../shared/schemas";
-import { isInternalArtifactName, KeyedMutex, randomCap, readPrivateJson, writePrivateJsonAtomic } from "./storage";
+import {
+  ensurePrivateDir,
+  isInternalArtifactName,
+  KeyedMutex,
+  randomCap,
+  readPrivateJson,
+  writePrivateJsonAtomic,
+} from "./storage";
 
 export interface StoredRootGrant {
   rootId: string;
@@ -161,6 +168,12 @@ export class RootManager {
   }
 
   private async initializeInternal(): Promise<void> {
+    // Ensure plugin data dir exists and exclude BOTH lexical and canonical (realpath) paths
+    // so Windows 8.3 short paths (`RUNNER~1` vs `runneradmin`) and macOS `/var` -> `/private/var` never miss!
+    await ensurePrivateDir(this.dataDir);
+    const canonicalDataDir = await realpath(this.dataDir).catch(() => resolve(this.dataDir));
+    this.excludedDirs.add(canonicalDataDir);
+
     const raw = await readPrivateJson<unknown>(this.grantsFilePath).catch(() => null);
     const parsed = PersistedGrantsFileSchema.safeParse(raw);
     if (parsed.success) {
