@@ -470,7 +470,9 @@ test("Round 2 hardening: live RO policy downgrades open workspaces, multi-sessio
 
     // 5. Multi-session trash isolation: Session B (without access to wsA) CANNOT list, restore, or purge Session A's trash!
     // Revoke parentDir grant first so Session B only has wsB.
-    const parentGrant = sessA.roots.find((r) => r.displayPath === (await realpath(fx.parentDir))) ??
+    const canonicalParent = await realpath(fx.parentDir);
+    const parentGrant =
+      sessA.roots.find((r) => r.displayPath === canonicalParent) ??
       (await fx.service.roots.grantRoot(sessA.session, fx.parentDir, "read")).root;
     await fx.service.roots.revokeRoot(sessA.session, parentGrant.rootId);
 

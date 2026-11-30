@@ -172,7 +172,7 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
     const identityMaterial = `linux|${fsType}|${mountRoot}|${mountpoint}|${remoteUser ?? ""}|${remoteHost ?? ""}|${remotePort ?? ""}|${remotePrefix ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
-      liveInstanceId: kernelMountId ? `linux-mnt-${kernelMountId}` : null,
+      liveInstanceId: kernelMountId ? `linux-mnt-${kernelMountId}` : undefined,
       protocol,
       localMountpoint: mountpoint,
       remoteUri: null,
