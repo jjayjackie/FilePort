@@ -1,7 +1,7 @@
 import { createHash, type Hash } from "node:crypto";
 import { constants, lstat, open, realpath, rename, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { z } from "zod";
 import {
   BASE64_RAW_CHUNK_BYTES,

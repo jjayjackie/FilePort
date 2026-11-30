@@ -16,7 +16,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import type { BigIntStats, Stats } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { isUnsafeWindowsNamespace } from "../shared/frames";
 import type {
   ConflictPolicy,
