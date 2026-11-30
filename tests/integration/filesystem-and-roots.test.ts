@@ -1647,11 +1647,8 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       assert.equal(whilePending.receipt?.status, "pending");
       assert.equal((await svc.getOperationStatus(sB.session, slowOp)).found, false);
       finishSlow();
-      let settledSlow = await svc.getOperationStatus(sA.session, slowOp);
-      for (let i = 0; i < 200 && settledSlow.receipt?.status === "pending"; i += 1) {
-        await new Promise((r) => setTimeout(r, 50));
-        settledSlow = await svc.getOperationStatus(sA.session, slowOp);
-      }
+      await svc.waitForInFlightOp(slowOp);
+      const settledSlow = await svc.getOperationStatus(sA.session, slowOp);
       assert.equal(settledSlow.receipt?.status, "committed");
       assert.equal(settledSlow.receipt?.entry?.name, "slow-deadline-file.txt");
 
