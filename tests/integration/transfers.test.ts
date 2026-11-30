@@ -696,7 +696,7 @@ test("Round 4 transfers: Keep Both replay returns suffixed path with fresh sessi
       assert.equal(replay.receipt?.status, "committed");
       assert.equal(replay.receipt?.entry?.name, "report (copy).txt");
       const statReplayed = await restarted.fs.statEntry(s2.session, replay.receipt!.entry!.id);
-      assert.equal(statReplayed.name, "report (copy).txt");
+      assert.equal(statReplayed.entry.name, "report (copy).txt");
     } finally {
       await restarted.dispose();
     }

@@ -811,7 +811,7 @@ test("Round 4 client resilience: transient commit disconnect reconciles with bac
     },
     downloadPrepare: async () => ({ jobId: "0".repeat(64) }),
     downloadRead: async () => new Uint8Array(),
-    downloadRead64: async () => ({ data: "", eof: true }),
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
     downloadClose: async () => ({ closed: true }),
     jobStatus: async ({ jobId }) => ({
       jobId,

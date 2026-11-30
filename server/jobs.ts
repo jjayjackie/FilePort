@@ -667,10 +667,13 @@ export class JobManager {
             let publishedDest = false;
             const expectedKind = entryKindFromStats(srcStat);
 
-            const displaceTargetVerified = async (): Promise<boolean> => {
-              if (!decision.replaceExisting) return true;
+            const displaceTargetVerified = async (): Promise<
+              { ok: true; backup: VerifiedBackupResult | null } | { ok: false }
+            > => {
+              if (!decision.replaceExisting) return { ok: true, backup: null };
+              let createdBackup: VerifiedBackupResult;
               try {
-                verifiedBackup = await createDisplacedBackupVerified({
+                createdBackup = await createDisplacedBackupVerified({
                   destPath: decision.destPath,
                   expectedIdentity: decision.existingIdentity,
                   expectedRev: decision.existingRev,
@@ -694,7 +697,7 @@ export class JobManager {
                 });
               } catch (err) {
                 const code = (err as NodeJS.ErrnoException)?.code;
-                if (code === "ENOENT") return true;
+                if (code === "ENOENT") return { ok: true, backup: null };
                 if (code === "PROTECTED_PATH" || code === "EACCES") {
                   job.conflicts.push(
                     makeConflict({
@@ -704,7 +707,7 @@ export class JobManager {
                       affectedCount: 1,
                     }),
                   );
-                  return false;
+                  return { ok: false };
                 }
                 if (code === "BOUNDARY_DENIED") {
                   job.conflicts.push(
@@ -715,7 +718,7 @@ export class JobManager {
                       affectedCount: 1,
                     }),
                   );
-                  return false;
+                  return { ok: false };
                 }
                 if (code === "REVISION_MISMATCH") {
                   job.conflicts.push(
@@ -726,7 +729,7 @@ export class JobManager {
                       affectedCount: 1,
                     }),
                   );
-                  return false;
+                  return { ok: false };
                 }
                 throw err;
               }
@@ -734,13 +737,13 @@ export class JobManager {
                 itemKey,
                 phase: "backup_created",
                 targetPath: decision.destPath,
-                priorTargetRev: verifiedBackup.expectedRev,
-                priorTargetIdentity: verifiedBackup.backupIdentity,
-                backupPath: verifiedBackup.backupPath,
-                backupIdentity: verifiedBackup.backupIdentity,
+                priorTargetRev: createdBackup.expectedRev,
+                priorTargetIdentity: createdBackup.backupIdentity,
+                backupPath: createdBackup.backupPath,
+                backupIdentity: createdBackup.backupIdentity,
                 stageDisposable: input.mode === "copy",
               });
-              return true;
+              return { ok: true, backup: createdBackup };
             };
 
             try {
@@ -750,7 +753,9 @@ export class JobManager {
                 const sameVolume = srcStat.dev === destParentStat.dev;
 
                 if (sameVolume) {
-                  if (!(await displaceTargetVerified())) return;
+                  const disp = await displaceTargetVerified();
+                  if (!disp.ok) return;
+                  verifiedBackup = disp.backup;
                   await this.journal.upsertBatchItemEvidence(input.op, {
                     itemKey,
                     phase: "publishing",
@@ -881,7 +886,9 @@ export class JobManager {
                   await this.roots.assertConfinedNoSymlinkAncestors(session, destDir);
 
                   // Displace target AFTER staging & source verification, re-verifying exact revision/emptiness!
-                  if (!(await displaceTargetVerified())) return;
+                  const disp = await displaceTargetVerified();
+                  if (!disp.ok) return;
+                  verifiedBackup = disp.backup;
 
                   const stageStat = await lstat(stageDest, { bigint: true });
                   await this.journal.upsertBatchItemEvidence(input.op, {
@@ -1025,7 +1032,9 @@ export class JobManager {
                   return;
                 }
 
-                if (!(await displaceTargetVerified())) return;
+                const disp = await displaceTargetVerified();
+                if (!disp.ok) return;
+                verifiedBackup = disp.backup;
 
                 const stageStat = await lstat(stageDest, { bigint: true });
                 await this.journal.upsertBatchItemEvidence(input.op, {
