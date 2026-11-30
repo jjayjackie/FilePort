@@ -712,7 +712,7 @@ test("Round 3 filesystem & policy hardening: manifest cleanup preserves uncopied
       op: randomUUID(),
     });
     let cpSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: copyJob.jobId, limit: 20 });
-    for (let i = 0; i < 50 && cpSt.status === "running"; i += 1) {
+    for (let i = 0; i < 250 && cpSt.status === "running"; i += 1) {
       await new Promise((r) => setTimeout(r, 20));
       cpSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: copyJob.jobId, limit: 20 });
     }

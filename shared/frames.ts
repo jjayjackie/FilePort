@@ -413,6 +413,49 @@ export function encodeRelativePathForMarkdown(relPath: string): string {
     .join("/");
 }
 
+/**
+ * Formats an absolute host file path (POSIX or Windows) as a Paseo-compatible `file://` Markdown link
+ * so Paseo's `<Markdown>` file link resolver opens each file in its own native multi-tab file editor
+ * (supporting both workspace files and parent-directory files, with spaces, `#`, `?`, `(`, `)`, and CJK).
+ */
+export function formatNativeFileMarkdownLink(
+  absPath: string,
+  flavor: "posix" | "win32" = "posix",
+): string {
+  const encodeSeg = (seg: string) =>
+    encodeURIComponent(seg).replaceAll("(", "%28").replaceAll(")", "%29");
+
+  if (flavor === "win32" || /^[a-zA-Z]:[\\/]/.test(absPath)) {
+    const forward = absPath.replaceAll("\\", "/");
+    if (forward.startsWith("//")) {
+      const parts = forward.slice(2).split("/").filter(Boolean);
+      const host = parts[0] ?? "";
+      const rest = parts.slice(1).map(encodeSeg).join("/");
+      return `[open](file://${host}/${rest})`;
+    }
+    const driveMatch = /^([a-zA-Z]:)\/?(.*)$/.exec(forward);
+    if (driveMatch) {
+      const drive = driveMatch[1];
+      const rest = driveMatch[2]
+        ? driveMatch[2]
+            .split("/")
+            .filter(Boolean)
+            .map(encodeSeg)
+            .join("/")
+        : "";
+      return `[open](file:///${drive}/${rest})`;
+    }
+  }
+
+  const normalized = absPath.replaceAll("\\", "/").replace(/^\/+/, "");
+  const encoded = normalized
+    .split("/")
+    .filter(Boolean)
+    .map(encodeSeg)
+    .join("/");
+  return `[open](file:///${encoded})`;
+}
+
 /** Validates an SSH hostname or IPv6 literal (without brackets) and rejects leading dashes/control chars. */
 export function isSafeSshHost(host: string): boolean {
   const trimmed = host.trim();

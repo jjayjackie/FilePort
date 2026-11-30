@@ -438,11 +438,9 @@ const clientDispose = clientContribute({
   },
 });
 
-assert.equal(registeredPanels.length, 2);
+assert.equal(registeredPanels.length, 1, "Only FilePort Explorer panel should be registered (native Paseo editor opens files)");
 assert.equal(registeredPanels[0].id, "browser");
 assert.deepEqual(Array.from(registeredPanels[0].locations), ["explorer", "workspace"]);
-assert.equal(registeredPanels[1].id, "editor");
-assert.deepEqual(Array.from(registeredPanels[1].locations), ["workspace"]);
 assert.equal(registeredScreens.length, 0, "Zero standalone plugin screens (no pairing/Connections jump!)");
 assert.equal(registeredSidebarItems.length, 0, "Zero global sidebar items");
 assert.equal(registeredSettings.length, 1);

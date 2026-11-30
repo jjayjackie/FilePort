@@ -1,7 +1,7 @@
 {
   "id": "file-port",
   "name": "FilePort",
-  "description": "VS Code-style File Explorer for Paseo with parent navigation, floating right-click menu, direct side editor, drag-and-drop SSH uploads, and zero-pairing Reveal & Terminal integration.",
+  "description": "VS Code-style File Explorer for Paseo with parent navigation, floating right-click menu, native multi-tab file opening, drag-and-drop SSH uploads, and zero-pairing Reveal & Terminal integration.",
   "icon": "assets/icon.png",
   "media": [
     "assets/screenshots/explorer-en-light.png",
@@ -12,7 +12,7 @@
   "translations": {
     "zh-CN": {
       "name": "FilePort",
-      "description": "面向 Paseo 的类 VS Code 文件资源管理器：支持返回上级目录、免配对右键浮层菜单、侧边直开编辑器、SSH 拖拽上传及一键资源管理器与终端集成。"
+      "description": "面向 Paseo 的类 VS Code 文件资源管理器：支持返回上级目录、免配对右键浮层菜单、原生多标签文件打开、SSH 拖拽上传及一键资源管理器与终端集成。"
     }
   },
   "requirements": {

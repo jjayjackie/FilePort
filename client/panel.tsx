@@ -5,6 +5,7 @@ import {
   FlatList,
   Icon,
   Loading,
+  Markdown,
   Modal,
   ScrollView,
   TextInput,
@@ -34,7 +35,7 @@ import {
   sessionOpen,
   trashPut,
 } from "../shared/contracts";
-import { formatByteSize } from "../shared/frames";
+import { formatByteSize, formatNativeFileMarkdownLink } from "../shared/frames";
 import {
   DEFAULT_PANEL_TAB_STATE,
   deviceSettingsDefinition,
@@ -62,7 +63,7 @@ import {
 } from "./actions";
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
-import { openDiffInSideEditor, openFileInSideEditor } from "./editor";
+import { FileCompareModal } from "./editor";
 import { warmZeroInstallLocalDesktop } from "./local-desktop";
 import { messages } from "./messages";
 import { useTransferQueue } from "./transfers";
@@ -80,6 +81,7 @@ import {
   acquireSaveTargetOnGesture,
   attachContainerContextMenu,
   attachDropAndPasteTarget,
+  attachPanelContextMenuGuard,
   attachRowWebHandlers,
   attachTreeKeyboardHandler,
   detectClientMacLike,
@@ -88,14 +90,11 @@ import {
   pickLocalFiles,
   readStoredJson,
   toContainerRelativeCoords,
+  triggerNativeFileAnchorClick,
   writeStoredJson,
   type DroppedUploadItem,
   type RegisteredDesktopHostBridge,
 } from "./web";
-
-interface PanelExtraProps {
-  openSideEditor(): void;
-}
 
 interface ClipboardState {
   mode: "copy" | "cut";
@@ -463,8 +462,7 @@ export function FilePortPanel({
   layout,
   workspaceId,
   tab,
-  openSideEditor,
-}: PluginWorkspacePanelProps & PanelExtraProps) {
+}: PluginWorkspacePanelProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const tx = useText(theme);
@@ -575,6 +573,10 @@ export function FilePortPanel({
   const [selectedParentPath, setSelectedParentPath] = useState<string | null>(null);
   const [selectedParentCap, setSelectedParentCap] = useState<string | null>(null);
   const [compareSource, setCompareSource] = useState<FileEntry | null>(null);
+  const [comparePair, setComparePair] = useState<{ left: FileEntry; right: FileEntry } | null>(null);
+  const [nativeFileOpenReq, setNativeFileOpenReq] = useState<{ seq: number; markdown: string } | null>(null);
+  const nativeOpenSeqRef = useRef(0);
+  const nativeOpenHostRef = useRef<unknown>(null);
   const [renamingNode, setRenamingNode] = useState<{
     entry: FileEntry;
     parentPath: string;
@@ -1099,6 +1101,11 @@ export function FilePortPanel({
     });
   }, [currentDir?.dir, currentDir?.displayPath, handleUploadItems, t, toast]);
 
+  // Suppress Electron/Paseo's native Copy/Paste/Select All context menu everywhere inside FilePort
+  useEffect(() => {
+    return attachPanelContextMenuGuard(containerRef.current);
+  }, []);
+
   // Background right-click opens VS Code context menu for current directory
   useEffect(() => {
     return attachContainerContextMenu(treeBgRef.current, (coords) => {
@@ -1113,20 +1120,33 @@ export function FilePortPanel({
     });
   }, [currentDir]);
 
-  // Direct 1-click file open in Paseo workspace side tab (ZERO popup modal, ZERO 2-click jump!)
+  // Trigger Paseo's native multi-tab file opener whenever a file is opened (supports opening multiple files simultaneously!)
+  useEffect(() => {
+    if (!nativeFileOpenReq) return;
+    if (triggerNativeFileAnchorClick(nativeOpenHostRef.current)) return;
+    const t1 = setTimeout(() => {
+      triggerNativeFileAnchorClick(nativeOpenHostRef.current);
+    }, 16);
+    const t2 = setTimeout(() => {
+      triggerNativeFileAnchorClick(nativeOpenHostRef.current);
+    }, 64);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [nativeFileOpenReq]);
+
+  // Direct 1-click native Paseo multi-tab file open (NO FilePort Editor panel, never overwrites open tabs!)
   const openFileDirectly = useCallback(
-    (entry: FileEntry, parentPath: string, initialView?: "text" | "hex") => {
-      if (!sessionId) return;
-      openFileInSideEditor(workspaceId, {
-        hostId: host.id,
-        sessionId,
-        entry,
-        parentPath,
-        initialView,
+    (entry: FileEntry) => {
+      const seq = ++nativeOpenSeqRef.current;
+      const flavor = capabilities?.pathFlavor ?? "posix";
+      setNativeFileOpenReq({
+        seq,
+        markdown: formatNativeFileMarkdownLink(entry.displayPath, flavor),
       });
-      openSideEditor();
     },
-    [host.id, openSideEditor, sessionId, workspaceId],
+    [capabilities?.pathFlavor],
   );
 
   // Background pre-warm: keep local desktop mount table hot BEFORE the user ever right-clicks
@@ -1693,12 +1713,12 @@ export function FilePortPanel({
         if (isFolderLikeEntry(selectedEntry)) {
           void loadDirectory(sessionId, selectedEntry.id);
         } else {
-          openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "");
+          openFileDirectly(selectedEntry);
         }
       },
       onOpenToSide: () => {
         if (!selectedEntry || !sessionId || isFolderLikeEntry(selectedEntry)) return;
-        openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "");
+        openFileDirectly(selectedEntry);
       },
       onRevealInExplorer: () => {
         if (!currentDir) return;
@@ -1819,7 +1839,7 @@ export function FilePortPanel({
         group: "open",
         label: t("menu.openToSide"),
         shortcut: isMac ? "⌘Enter" : "Ctrl+Enter",
-        onPress: () => openFileDirectly(target, parentPath),
+        onPress: () => openFileDirectly(target),
       });
       items.push({
         id: "open-with",
@@ -1892,13 +1912,7 @@ export function FilePortPanel({
           group: "compare",
           label: t("menu.compareWithSelected", { name: compareSource.name }),
           onPress: () => {
-            openDiffInSideEditor(workspaceId, {
-              hostId: host.id,
-              sessionId,
-              left: compareSource,
-              right: target,
-            });
-            openSideEditor();
+            setComparePair({ left: compareSource, right: target });
           },
         });
       }
@@ -2075,7 +2089,6 @@ export function FilePortPanel({
     loadDirectory,
     openFileDirectly,
     openPaseoTerminal,
-    openSideEditor,
     revealLabel,
     sessionId,
     t,
@@ -2083,7 +2096,6 @@ export function FilePortPanel({
     toggleExpandDir,
     triggerDesktopAction,
     visibleNodes,
-    workspaceId,
   ]);
 
   // Toolbar overflow floating menu (NO modal!)
@@ -2582,7 +2594,7 @@ export function FilePortPanel({
                     if (isFolderLikeEntry(hit.entry) && sessionId) {
                       void loadDirectory(sessionId, hit.entry.id);
                     } else {
-                      openFileDirectly(hit.entry, hit.parentDisplayPath);
+                      openFileDirectly(hit.entry);
                     }
                   }}
                   onOpenMenuAt={(coords) => {
@@ -2733,7 +2745,7 @@ export function FilePortPanel({
                       if (node.isFolderLike && sessionId) {
                         void loadDirectory(sessionId, node.entry.id);
                       } else {
-                        openFileDirectly(node.entry, node.parentPath);
+                        openFileDirectly(node.entry);
                       }
                     }}
                     onOpenMenuAt={(coords) => {
@@ -2818,9 +2830,7 @@ export function FilePortPanel({
                         icon="FileCode2"
                         variant="primary"
                         compact
-                        onPress={() =>
-                          openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "")
-                        }
+                        onPress={() => openFileDirectly(selectedEntry)}
                       />
                     ) : null}
                     <Button
@@ -3169,6 +3179,27 @@ export function FilePortPanel({
         onClearDone={() => queue.clearCompleted()}
         onClose={() => setTransfersOpen(false)}
       />
+
+      {/* On-demand Two-File Compare Diff Modal */}
+      <FileCompareModal
+        theme={theme}
+        open={Boolean(comparePair)}
+        sessionId={sessionId}
+        left={comparePair?.left ?? null}
+        right={comparePair?.right ?? null}
+        onClose={() => setComparePair(null)}
+      />
+
+      {/* Hidden 0x0 Paseo native Markdown link bridge: opens multiple files simultaneously in native Paseo tabs */}
+      {nativeFileOpenReq ? (
+        <View
+          ref={nativeOpenHostRef as never}
+          pointerEvents="none"
+          style={{ position: "absolute", width: 0, height: 0, opacity: 0, overflow: "hidden" }}
+        >
+          <Markdown>{nativeFileOpenReq.markdown}</Markdown>
+        </View>
+      ) : null}
     </View>
   );
 }

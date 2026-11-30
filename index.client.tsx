@@ -3,9 +3,8 @@ import type {
   PluginIcon,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import { SettingsScreen } from "./client/connections";
-import { FilePortEditorPanel } from "./client/editor";
 import filePortSvg from "./client/icons/file-port.svg";
 import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
@@ -24,19 +23,17 @@ import {
 } from "./shared/contracts";
 
 const PANEL_ID = "browser";
-const EDITOR_PANEL_ID = "editor";
 const SETTINGS_ID = "settings";
 
 export const FILE_PORT_ICON: PluginIcon = { svg: filePortSvg };
 
 /**
- * Registers FilePort in Paseo with zero pairing and zero screen hijacking:
- * - Explorer & Workspace File Browser panel (`locations: ["explorer", "workspace"]`)
- * - Direct Side Editor & Diff panel (`locations: ["workspace"]`) for 1-click file opening & compare
+ * Registers FilePort in Paseo with zero pairing and zero custom editor clutter:
+ * - Explorer & Workspace File Browser panel (`locations: ["explorer", "workspace"]`) opening files
+ *   directly into Paseo's native multi-tab file editor/viewer
  * - Settings screen for host policies and optional SSH mount overrides
  * - Command Center entry to open FilePort directly inside Explorer
- * - Live zero-pairing in-window Desktop RPC Bridge so remote SSH workspaces invoke local Finder /
- *   File Explorer / Default App / Native Terminal immediately in 1 click without switching screens!
+ * - Live zero-pairing in-window Desktop RPC Bridge (plus zero-local-plugin fallback in `local-desktop.ts`)
  */
 export default function contribute(client: PluginClientContext) {
   let boundHostId: string | null = null;
@@ -107,18 +104,7 @@ export default function contribute(client: PluginClientContext) {
 
   function BoundFilePortPanel(props: PluginWorkspacePanelProps) {
     useBindBridgeIdentity(props.host.id, props.host.label);
-    const openSideEditor = useCallback(() => {
-      client.openPanel(EDITOR_PANEL_ID, {
-        workspaceId: props.workspaceId,
-        location: "workspace",
-      });
-    }, [props.workspaceId]);
-    return <FilePortPanel {...props} openSideEditor={openSideEditor} />;
-  }
-
-  function BoundFilePortEditorPanel(props: PluginWorkspacePanelProps) {
-    useBindBridgeIdentity(props.host.id, props.host.label);
-    return <FilePortEditorPanel {...props} />;
+    return <FilePortPanel {...props} />;
   }
 
   const removers = [
@@ -128,13 +114,6 @@ export default function contribute(client: PluginClientContext) {
       icon: FILE_PORT_ICON,
       locations: ["explorer", "workspace"],
       Component: BoundFilePortPanel,
-    }),
-    client.addWorkspacePanel({
-      id: EDITOR_PANEL_ID,
-      title: messages.message("app.editorTitle"),
-      icon: "FileCode2",
-      locations: ["workspace"],
-      Component: BoundFilePortEditorPanel,
     }),
     client.addSettingsScreen({
       id: SETTINGS_ID,

@@ -9,7 +9,12 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { attachHoverListener, clampFloatingMenuPosition } from "./web";
+import {
+  attachFloatingMenuWebDismiss,
+  attachHoverListener,
+  clampFloatingMenuPosition,
+  isWebPlatform,
+} from "./web";
 
 /**
  * Clean industrial UI primitives strictly styled with Paseo theme tokens (`theme.colors.*`).
@@ -331,6 +336,16 @@ export function FloatingContextMenu({
   onClose(): void;
 }) {
   const c = theme.colors;
+  const menuCardRef = useRef<unknown>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const isWeb = isWebPlatform();
+
+  useEffect(() => {
+    if (!open || !isWeb) return;
+    return attachFloatingMenuWebDismiss(menuCardRef.current, () => onCloseRef.current());
+  }, [isWeb, open]);
+
   if (!open || !anchor || items.length === 0) return null;
 
   let separatorCount = 0;
@@ -350,6 +365,81 @@ export function FloatingContextMenu({
 
   let lastGroup: string | undefined;
 
+  const menuCard = (
+    <View
+      ref={menuCardRef as never}
+      style={{
+        position: "absolute",
+        left: pos.left,
+        top: pos.top,
+        width: Math.min(menuWidth, Math.max(180, containerWidth - 12)),
+        maxHeight: pos.maxHeight,
+        zIndex: 100,
+        backgroundColor: c.surface1,
+        borderWidth: 1,
+        borderColor: c.border,
+        borderRadius: 6,
+        paddingVertical: 4,
+        shadowColor: c.foreground,
+        shadowOpacity: 0.22,
+        shadowRadius: 12,
+        shadowOffset: { width: 0, height: 6 },
+        elevation: 8,
+      }}
+    >
+      <ScrollView style={{ maxHeight: pos.maxHeight - 8 }}>
+        <View>
+          {items.map((item, idx) => {
+            const showSep = idx > 0 && item.group !== lastGroup;
+            lastGroup = item.group;
+            return (
+              <View key={item.id}>
+                {showSep ? (
+                  <View
+                    style={{
+                      height: 1,
+                      backgroundColor: c.border,
+                      marginVertical: 4,
+                      marginHorizontal: 6,
+                    }}
+                  />
+                ) : null}
+                <FloatingMenuRow
+                  theme={theme}
+                  item={item}
+                  onSelect={() => {
+                    onClose();
+                    item.onPress();
+                  }}
+                />
+              </View>
+            );
+          })}
+        </View>
+      </ScrollView>
+    </View>
+  );
+
+  // On Web/Electron, render with `box-none` (NO blocking backdrop!) so right-clicking another file row
+  // hits that row directly in 1 click without triggering Electron's native Copy/Paste/Select All menu!
+  if (isWeb) {
+    return (
+      <View
+        pointerEvents="box-none"
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 90,
+        }}
+      >
+        {menuCard}
+      </View>
+    );
+  }
+
   return (
     <View
       style={{
@@ -361,7 +451,7 @@ export function FloatingContextMenu({
         zIndex: 90,
       }}
     >
-      {/* Invisible full-panel click-outside dismissal layer */}
+      {/* Touch-outside dismissal layer on mobile iOS/Android */}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel="Close menu"
@@ -374,57 +464,7 @@ export function FloatingContextMenu({
           bottom: 0,
         }}
       />
-      <View
-        style={{
-          position: "absolute",
-          left: pos.left,
-          top: pos.top,
-          width: Math.min(menuWidth, Math.max(180, containerWidth - 12)),
-          maxHeight: pos.maxHeight,
-          zIndex: 100,
-          backgroundColor: c.surface1,
-          borderWidth: 1,
-          borderColor: c.border,
-          borderRadius: 6,
-          paddingVertical: 4,
-          shadowColor: c.foreground,
-          shadowOpacity: 0.22,
-          shadowRadius: 12,
-          shadowOffset: { width: 0, height: 6 },
-          elevation: 8,
-        }}
-      >
-        <ScrollView style={{ maxHeight: pos.maxHeight - 8 }}>
-          <View>
-            {items.map((item, idx) => {
-              const showSep = idx > 0 && item.group !== lastGroup;
-              lastGroup = item.group;
-              return (
-                <View key={item.id}>
-                  {showSep ? (
-                    <View
-                      style={{
-                        height: 1,
-                        backgroundColor: c.border,
-                        marginVertical: 4,
-                        marginHorizontal: 6,
-                      }}
-                    />
-                  ) : null}
-                  <FloatingMenuRow
-                    theme={theme}
-                    item={item}
-                    onSelect={() => {
-                      onClose();
-                      item.onPress();
-                    }}
-                  />
-                </View>
-              );
-            })}
-          </View>
-        </ScrollView>
-      </View>
+      {menuCard}
     </View>
   );
 }

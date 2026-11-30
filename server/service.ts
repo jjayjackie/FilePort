@@ -159,9 +159,6 @@ export class FilePortService {
 
   async openSession(workspaceId: string) {
     await this.init();
-    if (!this.mountDiscovery.hasCustomDiscover() && this.launchEnv.hasGuiSession()) {
-      void this.mountDiscovery.discover(false).catch(() => {});
-    }
     const wsDir = await this.resolveWorkspaceDirectory(workspaceId);
     const opened = await this.roots.openSession(workspaceId, wsDir);
     const capabilities = await this.getHostCapabilities();

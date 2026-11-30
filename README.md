@@ -4,7 +4,7 @@
 
 # FilePort
 
-**VS Code-style File Explorer for [Paseo](https://paseo.sh): zero-pairing right-click menu, parent directory navigation, direct side editor & diff, drag-and-drop SSH uploads, and 1-click Reveal in File Explorer / Finder & Terminal.**
+**VS Code-style File Explorer for [Paseo](https://paseo.sh): zero-pairing right-click menu, parent directory navigation, native Paseo multi-tab file opening, drag-and-drop SSH uploads, and instant 1-click Reveal in File Explorer / Finder & Terminal.**
 
 English · [简体中文](./README.zh-CN.md)
 
@@ -26,7 +26,7 @@ English · [简体中文](./README.zh-CN.md)
 
 - 🖱️ **VS Code-style floating right-click menu (zero modals, zero pairing)**: right-click any file, folder, or empty space to open a crisp anchored popover menu right at the pointer with right-aligned keyboard shortcuts (`Ctrl+Enter`, `Shift+Alt+R`, `Ctrl+X/C/V`, `Shift+Alt+C`, `F2`, `Del`, `Shift+Del`) — **Open to the Side**, **Open With…**, **Reveal in File Explorer / Finder**, **Open in Integrated Terminal**, **Open in External Terminal**, **Select for Compare / Compare with Selected**, **Cut / Copy / Paste**, **Download…**, **Copy Path / Relative Path**, **Rename…**, **Move to Trash**, and **Delete Permanently**.
 - ⚡ **Zero-pairing, zero-local-plugin 1-click desktop & SSH mount integration**: works immediately out of the box on local workspaces AND mounted SSH workspaces — just like VS Code Remote-SSH, **you only need FilePort installed on the remote SSH host** (no second local plugin install and no pairing codes required!). FilePort pre-warms your local desktop Paseo daemon's mount table (**SSHFS / macFUSE / FUSE-T / WinFsp / GVFS SFTP / SMB / NFS**) and `~/.ssh/config` aliases in the background so right-clicking **Reveal in File Explorer / Finder**, **Open With…**, or **Open in External Terminal** responds instantaneously (`<10ms`) without blocking or switching screens. If a custom drive mount isn't auto-matched yet, an inline quick-bind dialog lets you bind it once right inside the Explorer.
-- 📝 **Direct 1-click side editor & file compare**: double-clicking a file or choosing **Open to the Side** opens it straight in Paseo's workspace side tab (including files in parent directories above the workspace root!) with inline text editing & atomic save, Text/Hex toggle, and **Select for Compare** unified diff view.
+- 📝 **Native Paseo multi-tab file opening & compare**: double-clicking any file (or pressing `Enter` / `Ctrl+Enter`) opens it directly in **Paseo's own native file editor tab** so you can open as many files simultaneously as you like without overwriting open tabs (including parent-directory files above the workspace root!). On-demand **Select for Compare** unified diff is also built in.
 - ⬆️ **Expandable file tree & parent directory navigation**: expand/collapse folders inline, rename or create files/folders inline without modal dialogs, and step above the workspace root via **Up**, `..`, clickable breadcrumb segments, Back/Forward history, and authorized roots.
 - 📥 **Desktop-to-SSH drag-and-drop uploads & downloads**: drag files or nested folders (preserving empty directories and >100-item folders, targeting hovered folders or the current directory) or paste directly to remote SSH hosts over Paseo RPC using 256 KiB binary chunks (192 KiB base64 fallback), SHA-256 verification, atomic staging, and non-blocking conflict resolution. Download individual files or POSIX `.tar` folder archives via cancellable background jobs.
 - 🐚 **Integrated & external terminals at exact directory**: open and focus Paseo's integrated terminal or your native OS / SSH terminal directly at any selected folder (or file's parent directory).
@@ -46,7 +46,7 @@ flowchart LR
 | Capability | Desktop / Web (Local Host) | Desktop / Web (Remote SSH Host) | Mobile (iOS / Android) |
 | --- | --- | --- | --- |
 | Expandable tree, parent navigation & inline rename/create | Full | Full | Full |
-| Direct side editor, atomic save & file compare diff | Full | Full | Full |
+| Native multi-tab file opening & diff compare | Full | Full | Full |
 | Open in Integrated Terminal at directory | Full | Full | Full |
 | Drag-and-drop & picker upload / `.tar` download | Full | Full | View & manage server files |
 | Reveal in Finder / File Explorer & Open With… | 1-click direct (zero pairing) | 1-click auto-matched local mount (zero pairing) | — |

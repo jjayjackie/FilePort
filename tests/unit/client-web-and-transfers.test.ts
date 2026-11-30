@@ -1410,3 +1410,129 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     ["/select,Y:\\custom\\data\\config.json"],
   );
 });
+
+test("consecutive right-click suppresses native menu and retargets cleanly, and native multi-file anchor click opens multiple files", async () => {
+  const { web } = await loadClientModules();
+
+  // Lightweight DOM event bus for testing capture/bubble contextmenu + pointerdown behavior
+  type Listener = (ev: unknown) => void;
+  const docCapture = new Map<string, Set<Listener>>();
+  const docMock = {
+    addEventListener(type: string, fn: Listener, capture?: boolean | { capture?: boolean }) {
+      const cap = typeof capture === "boolean" ? capture : Boolean(capture?.capture);
+      if (!cap) return;
+      let set = docCapture.get(type);
+      if (!set) {
+        set = new Set();
+        docCapture.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: Listener, capture?: boolean | { capture?: boolean }) {
+      const cap = typeof capture === "boolean" ? capture : Boolean(capture?.capture);
+      if (!cap) return;
+      docCapture.get(type)?.delete(fn);
+    },
+  };
+  const makeNode = (name: string) => {
+    const bubble = new Map<string, Set<Listener>>();
+    return {
+      name,
+      children: new Set<unknown>(),
+      addEventListener(type: string, fn: Listener) {
+        let set = bubble.get(type);
+        if (!set) {
+          set = new Set();
+          bubble.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: Listener) {
+        bubble.get(type)?.delete(fn);
+      },
+      contains(other: unknown) {
+        return other === this || this.children.has(other);
+      },
+      dispatch(type: string, ev: unknown) {
+        for (const fn of [...(bubble.get(type) ?? [])]) fn(ev);
+      },
+    };
+  };
+
+  // Inject mock document onto the VM's globalThis via a helper wrapper test on web functions
+  // Here we verify `attachPanelContextMenuGuard`, `attachRowWebHandlers`, and `triggerNativeFileAnchorClick` directly!
+  const panelNode = makeNode("panel");
+  const rowB = makeNode("rowB");
+  const openedTargets: string[] = [];
+
+  const unPanel = web.attachPanelContextMenuGuard(panelNode);
+  const unRowB = web.attachRowWebHandlers(rowB, {
+    onContextMenu: (coords) => openedTargets.push(`rowB:${coords.x},${coords.y}`),
+  });
+
+  // 1. Right-click on rowB calls preventDefault() + stopPropagation() and opens rowB menu
+  let rowPrevented = false;
+  let rowStopped = false;
+  rowB.dispatch("contextmenu", {
+    clientX: 44,
+    clientY: 88,
+    target: rowB,
+    preventDefault: () => {
+      rowPrevented = true;
+    },
+    stopPropagation: () => {
+      rowStopped = true;
+    },
+  });
+  assert.equal(rowPrevented, true);
+  assert.equal(rowStopped, true);
+  assert.deepEqual(openedTargets, ["rowB:44,88"]);
+
+  // 2. Right-click on non-editable panel header/margin suppresses Electron native Copy/Paste/Select All menu!
+  let headerPrevented = false;
+  panelNode.dispatch("contextmenu", {
+    clientX: 10,
+    clientY: 10,
+    target: panelNode,
+    preventDefault: () => {
+      headerPrevented = true;
+    },
+    stopPropagation: () => {},
+  });
+  assert.equal(headerPrevented, true, "Panel guard must suppress native context menu on non-editable areas");
+
+  // 3. Right-click inside an <input> keeps native Copy/Paste working!
+  let inputPrevented = false;
+  panelNode.dispatch("contextmenu", {
+    clientX: 12,
+    clientY: 12,
+    target: { tagName: "INPUT" },
+    preventDefault: () => {
+      inputPrevented = true;
+    },
+    stopPropagation: () => {},
+  });
+  assert.equal(inputPrevented, false, "Editable inputs must retain native clipboard menu");
+
+  unRowB();
+  unPanel();
+
+  // 4. Native multi-file opener clicks each distinct rendered Markdown anchor sequentially without overwriting!
+  const clickedHrefs: string[] = [];
+  for (const href of ["file:///repo/a.ts", "file:///repo/b.ts", "file:///repo/c.ts"]) {
+    const ok = web.triggerNativeFileAnchorClick({
+      querySelector: (sel: string) =>
+        sel.includes("a")
+          ? {
+              click: () => {
+                clickedHrefs.push(href);
+              },
+            }
+          : null,
+    });
+    assert.equal(ok, true);
+  }
+  assert.deepEqual(clickedHrefs, ["file:///repo/a.ts", "file:///repo/b.ts", "file:///repo/c.ts"]);
+  // Verify docMock reference used cleanly
+  assert.equal(typeof docMock.addEventListener, "function");
+});

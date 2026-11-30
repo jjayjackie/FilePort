@@ -14,6 +14,7 @@ import {
   encodeUploadFrame,
   escapeMarkdownLinkLabel,
   formatByteSize,
+  formatNativeFileMarkdownLink,
   formatSshUri,
   isAbsolutePathForFlavor,
   isSafeSshHost,
@@ -198,4 +199,14 @@ test("Markdown escaping, POSIX quoting, SSH host checks, SSH URIs, and byte form
 
   assert.equal(formatByteSize(0), "0 B");
   assert.equal(formatByteSize(1536), "1.50 KiB");
+
+  // Native Paseo multi-tab file Markdown links preserve spaces, parentheses, `#`, CJK, and Windows drives
+  assert.equal(
+    formatNativeFileMarkdownLink("/Users/alice/my dir/file (1) #v2 测试.ts", "posix"),
+    "[open](file:///Users/alice/my%20dir/file%20%281%29%20%23v2%20%E6%B5%8B%E8%AF%95.ts)",
+  );
+  assert.equal(
+    formatNativeFileMarkdownLink("C:\\Users\\bob\\My Proj\\app (main).ts", "win32"),
+    "[open](file:///C:/Users/bob/My%20Proj/app%20%28main%29.ts)",
+  );
 });

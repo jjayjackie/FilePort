@@ -108,6 +108,7 @@ interface EventTargetLike {
   removeEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
   getBoundingClientRect?(): RectLike;
   querySelector?(selector: string): { click?(): void } | null;
+  contains?(other: unknown): boolean;
   tagName?: string;
   isContentEditable?: boolean;
 }
@@ -175,6 +176,12 @@ interface MouseEventLike {
   stopPropagation(): void;
   clientX: number;
   clientY: number;
+  button?: number;
+  target?: EventTargetLike | null;
+}
+
+interface WheelEventLike {
+  target?: EventTargetLike | null;
 }
 
 interface WritableStreamLike {
@@ -346,6 +353,11 @@ export function clickRenderedLinkInContainer(node: unknown): boolean {
   return false;
 }
 
+/** Alias for triggering Paseo's native `<Markdown>` file anchor click. */
+export function triggerNativeFileAnchorClick(containerNode: unknown): boolean {
+  return clickRenderedLinkInContainer(containerNode);
+}
+
 /** Attaches mouse hover enter/leave listeners to a React Native Web view node. */
 export function attachHoverListener(
   node: unknown,
@@ -376,11 +388,110 @@ export function attachContainerContextMenu(
   const el = node as EventTargetLike;
   const onCtx = (raw: unknown) => {
     const ev = raw as MouseEventLike;
+    if (isEditableElement(ev.target)) return;
     ev.preventDefault();
+    ev.stopPropagation();
     onContextMenu({ x: ev.clientX, y: ev.clientY });
   };
   el.addEventListener("contextmenu", onCtx);
   return () => el.removeEventListener("contextmenu", onCtx);
+}
+
+/**
+ * Suppresses Electron/Paseo's native Copy/Paste/Select All context menu anywhere inside the
+ * FilePort Explorer panel (toolbar, breadcrumbs, margins, scrollbars) except inside editable inputs.
+ */
+export function attachPanelContextMenuGuard(containerNode: unknown): () => void {
+  if (Platform.OS !== "web" || !containerNode || typeof (containerNode as EventTargetLike).addEventListener !== "function") {
+    return () => {};
+  }
+  const el = containerNode as EventTargetLike;
+  const onCtx = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    if (isEditableElement(ev.target)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  el.addEventListener("contextmenu", onCtx);
+  return () => el.removeEventListener("contextmenu", onCtx);
+}
+
+/**
+ * VS Code-style capture-phase dismissal for FloatingContextMenu on Web/Electron without any
+ * pointer-blocking backdrop:
+ * - Right-clicking another file row closes the prior menu in capture phase AND lets the target row's
+ *   `contextmenu` handler immediately retarget the floating menu in 1 single click (zero native menu!).
+ * - Right-clicking directly on the open menu suppresses the native Electron context menu.
+ * - Left-clicking, scrolling, pressing Escape, or blurring outside the menu dismisses it immediately.
+ */
+export function attachFloatingMenuWebDismiss(menuNode: unknown, onClose: () => void): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const doc = (globalThis as { document?: EventTargetLike }).document;
+  const win = globalThis as unknown as EventTargetLike;
+  if (!doc || typeof doc.addEventListener !== "function") return () => {};
+
+  const isInsideMenu = (target: unknown): boolean => {
+    if (!menuNode || !target) return false;
+    if (menuNode === target) return true;
+    return Boolean((menuNode as EventTargetLike).contains?.(target));
+  };
+
+  const onPointerDown = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    if (isInsideMenu(ev.target)) return;
+    // Left-click / touch outside closes the menu; right-click (button === 2) flows to target row's contextmenu.
+    if ((ev.button ?? 0) === 0) {
+      onClose();
+    }
+  };
+
+  const onContextMenuCapture = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    if (isInsideMenu(ev.target)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+    // Dismiss current menu before target row's bubble-phase handler opens the new menu in the same event tick!
+    onClose();
+  };
+
+  const onWheel = (raw: unknown) => {
+    const ev = raw as WheelEventLike;
+    if (!isInsideMenu(ev.target)) {
+      onClose();
+    }
+  };
+
+  const onKeyDown = (raw: unknown) => {
+    const ev = raw as KeyboardEventLike;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      onClose();
+    }
+  };
+
+  const onBlur = () => {
+    onClose();
+  };
+
+  doc.addEventListener("pointerdown", onPointerDown, true);
+  doc.addEventListener("contextmenu", onContextMenuCapture, true);
+  doc.addEventListener("wheel", onWheel, true);
+  doc.addEventListener("keydown", onKeyDown, true);
+  if (typeof win.addEventListener === "function") {
+    win.addEventListener("blur", onBlur);
+  }
+
+  return () => {
+    doc.removeEventListener("pointerdown", onPointerDown, true);
+    doc.removeEventListener("contextmenu", onContextMenuCapture, true);
+    doc.removeEventListener("wheel", onWheel, true);
+    doc.removeEventListener("keydown", onKeyDown, true);
+    if (typeof win.removeEventListener === "function") {
+      win.removeEventListener("blur", onBlur);
+    }
+  };
 }
 
 function isEditableElement(target: EventTargetLike | null | undefined): boolean {

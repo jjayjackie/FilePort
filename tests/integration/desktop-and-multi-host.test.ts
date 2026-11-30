@@ -1146,13 +1146,14 @@ test("executeAction fast single-pass reveal skips terminal detection and double 
   await mkdir(wsDir, { recursive: true });
   await writeFile(join(wsDir, "fast.ts"), "export const fast = true;\n", "utf8");
 
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
   let execProbeCount = 0;
   const executed: ExecCommand[] = [];
   const svc = new FilePortService({
     dataDir,
     resolveWorkspaceDirectory: async () => wsDir,
     launchEnv: {
-      platform: "darwin",
+      platform: simPlatform,
       hasGuiSession: () => true,
       isExecutableAvailable: async () => {
         execProbeCount += 1;
@@ -1182,15 +1183,20 @@ test("executeAction fast single-pass reveal skips terminal detection and double 
       mode: "local_workspace",
       localSession: sess.session,
       localTargetCap: entry.id,
-      remoteFlavor: "posix",
+      remoteFlavor: simPlatform === "win32" ? "win32" : "posix",
       action: "reveal",
     });
     assert.equal(res.status, "launched");
-    assert.equal(res.targetLabel, "Finder");
-    assert.equal(execProbeCount, 0, "Fast reveal must NOT probe terminal executables");
     assert.equal(executed.length, 1);
-    assert.equal(executed[0].command, "/usr/bin/open");
-    assert.equal(executed[0].detached, true, "macOS Finder reveal must launch detached for instant response");
+    assert.equal(executed[0].detached, true, "Desktop reveal must launch detached for instant response");
+    if (simPlatform === "win32") {
+      assert.equal(res.targetLabel, "File Explorer");
+      assert.match(executed[0].command, /explorer\.exe$/i);
+    } else {
+      assert.equal(res.targetLabel, "Finder");
+      assert.equal(execProbeCount, 0, "Fast reveal must NOT probe terminal executables");
+      assert.equal(executed[0].command, "/usr/bin/open");
+    }
   } finally {
     await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });
