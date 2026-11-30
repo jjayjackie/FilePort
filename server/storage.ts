@@ -88,7 +88,7 @@ export function isProcessAlive(pid: number): boolean {
  * (Paseo v0.18.1's compiled plugin bundle factory passes only `require` and inherits daemon `cwd`):
  * 1. Explicit `overrideDir` (tests / callers)
  * 2. `PASEO_PLUGIN_DATA_DIR` environment variable (CI / multi-instance isolated store)
- * 3. `$PASEO_HOME/plugin-data/<pluginId>` where `<pluginId>` defaults to `"vela"`, preserving
+ * 3. `$PASEO_HOME/plugin-data/<pluginId>` where `<pluginId>` defaults to `"folder"`, preserving
  *    upgrade continuity across daemon restarts and working directory changes.
  */
 export function resolvePluginDataDir(overrideDir?: string): string {
@@ -98,14 +98,14 @@ export function resolvePluginDataDir(overrideDir?: string): string {
 
   const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
   const rawPluginId = process.env.PASEO_PLUGIN_ID?.trim();
-  const pluginNamespace = rawPluginId && /^[a-z][a-z0-9._-]*$/.test(rawPluginId) ? rawPluginId : "vela";
+  const pluginNamespace = rawPluginId && /^[a-z][a-z0-9._-]*$/.test(rawPluginId) ? rawPluginId : "folder";
   return join(paseoHome, "plugin-data", pluginNamespace);
 }
 
 /**
  * Returns the active plugin data directory plus the default and any legacy hashed
- * `$PASEO_HOME/plugin-data/{vela,file-port}*` directories so RootManager always excludes
- * both current and legacy Vela / FilePort private state from browsing or mutation.
+ * `$PASEO_HOME/plugin-data/{folder,vela,file-port}*` directories so RootManager always excludes
+ * both current and legacy Folder / Vela / FilePort private state from browsing or mutation.
  */
 export async function getAllPluginDataExclusionDirs(activeDataDir: string): Promise<string[]> {
   const dirs = new Set<string>();
@@ -120,15 +120,17 @@ export async function getAllPluginDataExclusionDirs(activeDataDir: string): Prom
 
   const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
   const pluginDataRoot = join(paseoHome, "plugin-data");
+  await addWithCanonical(join(pluginDataRoot, "folder"));
   await addWithCanonical(join(pluginDataRoot, "vela"));
   await addWithCanonical(join(pluginDataRoot, "file-port"));
 
   const entries = await readdir(pluginDataRoot, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     if (
+      entry.name === "folder" ||
       entry.name === "vela" ||
       entry.name === "file-port" ||
-      /^(?:vela|file-port)-[0-9a-f]{12}$/.test(entry.name)
+      /^(?:folder|vela|file-port)-[0-9a-f]{12}$/.test(entry.name)
     ) {
       await addWithCanonical(join(pluginDataRoot, entry.name));
     }
@@ -785,6 +787,7 @@ const MIGRATABLE_STATE_FILES = [
   "root-grants.json",
   "mount-mappings.json",
   "host-instance-id.json",
+  "operation-journal.json",
 ] as const;
 
 const MIGRATION_IN_PROGRESS_FILE = ".migration-in-progress.json";
@@ -896,14 +899,13 @@ async function copyTrashPayloadPreservingMetadata(srcPath: string, dstPath: stri
 async function stageLegacyTrashStore(srcTrashDir: string, stagedTrashDir: string): Promise<void> {
   await ensurePrivateDir(stagedTrashDir);
   const rawIndex = await readPrivateText(join(srcTrashDir, "index.json"));
-  if (rawIndex === null) {
-    throw new Error("Legacy trash index.json missing during staged migration");
+  if (rawIndex !== null) {
+    await writePrivateTextAtomic(join(stagedTrashDir, "index.json"), rawIndex);
   }
-  await writePrivateTextAtomic(join(stagedTrashDir, "index.json"), rawIndex);
 
   const entries = await readdir(srcTrashDir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === "index.json" || entry.name.startsWith(".tmp-")) continue;
+    if (entry.name === "index.json" || entry.name.startsWith(".tmp-") || entry.name.startsWith(".")) continue;
     const srcItemDir = join(srcTrashDir, entry.name);
     const dstItemDir = join(stagedTrashDir, entry.name);
     if (entry.isSymbolicLink() || !entry.isDirectory()) {
@@ -942,7 +944,13 @@ export async function discoverLegacyPluginDataDirs(
   const verified: string[] = [];
 
   for (const entry of entries) {
-    if (entry.name !== "file-port" && !/^(?:file-port|vela)-[0-9a-f]{12}$/.test(entry.name)) continue;
+    if (
+      entry.name !== "file-port" &&
+      entry.name !== "vela" &&
+      !/^(?:file-port|vela|folder)-[0-9a-f]{12}$/.test(entry.name)
+    ) {
+      continue;
+    }
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const candidate = resolve(join(pluginDataRoot, entry.name));
     if (candidate === resolvedActive) continue;
@@ -1018,9 +1026,7 @@ export async function importLegacyPluginData(
 
   let importedTrash = false;
   const srcTrashDir = join(sourceDir, "trash");
-  const srcTrashIndex = join(srcTrashDir, "index.json");
-  const srcTrashSt = await lstat(srcTrashIndex).catch(() => null);
-  if (srcTrashSt?.isFile() && !srcTrashSt.isSymbolicLink()) {
+  if (await hasRecoverableTrashPayloads(sourceDir)) {
     const stagedTrashDir = join(stagingDir, "trash");
     await stageLegacyTrashStore(srcTrashDir, stagedTrashDir);
     // Stamp provenance marker inside staged trash so an interrupted promotion can prove ownership on resume!
@@ -1100,7 +1106,7 @@ export async function migrateLegacyPluginDataIfNeeded(
 ): Promise<LegacyMigrationOutcome> {
   const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
   const pluginDataRoot = resolve(pluginDataRootOverride ?? join(paseoHome, "plugin-data"));
-  const expectedDefaultDir = resolve(join(pluginDataRoot, "vela"));
+  const expectedDefaultDir = resolve(join(pluginDataRoot, "folder"));
   // Only auto-migrate when targeting the stable default store (or when caller explicitly supplies pluginDataRootOverride).
   if (!pluginDataRootOverride && resolve(activeDataDir) !== expectedDefaultDir) {
     return { status: "skipped_existing" };
@@ -1120,7 +1126,9 @@ export async function migrateLegacyPluginDataIfNeeded(
     const sourceName = basename(recordedSource);
     if (
       dirname(recordedSource) !== pluginDataRoot ||
-      (sourceName !== "file-port" && !/^(?:file-port|vela)-[0-9a-f]{12}$/.test(sourceName)) ||
+      (sourceName !== "file-port" &&
+        sourceName !== "vela" &&
+        !/^(?:file-port|vela|folder)-[0-9a-f]{12}$/.test(sourceName)) ||
       recordedSource === resolve(activeDataDir)
     ) {
       throw new Error(`Invalid legacy migration source recorded in marker: ${sourceName}`);
@@ -1140,7 +1148,7 @@ export async function migrateLegacyPluginDataIfNeeded(
   }
   let effectiveCandidates = candidates;
   if (candidates.length > 1) {
-    // Recognize verified migration lineage (e.g. `file-port-<hash>` -> `file-port` -> `vela`):
+    // Recognize verified migration lineage (e.g. `file-port-<hash>` -> `file-port` -> `vela` -> `folder`):
     // if candidate B has a verified `migrated-from.json` pointing to candidate A, A is superseded by B!
     const candidateSet = new Set(candidates);
     const superseded = new Set<string>();
@@ -1165,7 +1173,7 @@ export async function migrateLegacyPluginDataIfNeeded(
       version: 1,
       detectedAt: new Date().toISOString(),
       candidates: effectiveCandidates,
-      note: "Multiple legacy Vela / FilePort stores exist; preserved untouched. Use importLegacyPluginData(sourceDir, activeDataDir) to import a specific store.",
+      note: "Multiple legacy Folder / Vela / FilePort stores exist; preserved untouched. Use importLegacyPluginData(sourceDir, activeDataDir) to import a specific store.",
     });
     return { status: "multiple_preserved", candidates: effectiveCandidates };
   }

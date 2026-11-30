@@ -3,9 +3,10 @@ import type {
   PluginIcon,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { useEffect } from "react";
+import { useCallback, useEffect } from "react";
 import { SettingsScreen } from "./client/connections";
-import velaSvg from "./client/icons/vela.svg";
+import { FolderComparePanel } from "./client/editor";
+import folderSvg from "./client/icons/folder.svg";
 import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
 import { disposeHostTransferQueue } from "./client/transfers";
@@ -31,6 +32,7 @@ import {
   downloadPrepare,
   downloadRead,
   downloadRead64,
+  entryReadText,
   jobStatus,
   mappingList,
   mappingRemove,
@@ -42,17 +44,18 @@ import {
 } from "./shared/contracts";
 
 const PANEL_ID = "browser";
+export const COMPARE_PANEL_ID = "compare";
 const SETTINGS_ID = "settings";
 
-export const VELA_ICON: PluginIcon = { svg: velaSvg };
-export const FILE_PORT_ICON: PluginIcon = VELA_ICON;
+export const FOLDER_ICON: PluginIcon = { svg: folderSvg };
+export const FILE_PORT_ICON: PluginIcon = FOLDER_ICON;
 
 /**
- * Registers Vela in Paseo with zero pairing and zero custom editor clutter:
+ * Registers Folder in Paseo with zero pairing and zero custom editor clutter:
  * - Explorer & Workspace File Browser panel (`locations: ["explorer", "workspace"]`) opening files
  *   directly into Paseo's native multi-tab file editor/viewer
  * - Settings screen for host policies and optional SSH/SMB mount overrides
- * - Command Center entry to open Vela directly inside Explorer
+ * - Command Center entry to open Folder directly inside Explorer
  * - Live zero-pairing in-window Desktop RPC Bridge (plus zero-local-plugin fallback in `local-desktop.ts`)
  */
 export default function contribute(client: PluginClientContext) {
@@ -109,6 +112,9 @@ export default function contribute(client: PluginClientContext) {
       },
       async downloadClose(transfer) {
         await client.rpc(downloadClose, { transfer });
+      },
+      entryReadText(session, entry, maxBytes) {
+        return client.rpc(entryReadText, { session, entry, maxBytes });
       },
       async trashPut(session, entries, op) {
         const res = await client.rpc(trashPut, { session, entries, op });
@@ -268,30 +274,48 @@ export default function contribute(client: PluginClientContext) {
 
   function BoundFilePortPanel(props: PluginWorkspacePanelProps) {
     useBindBridgeIdentity(props.host.id, props.host.label);
-    return <FilePortPanel {...props} />;
+    const handleOpenComparePanel = useCallback(() => {
+      client.openPanel(COMPARE_PANEL_ID, {
+        workspaceId: props.workspaceId,
+        location: "workspace",
+      });
+    }, [props.workspaceId]);
+    return <FilePortPanel {...props} onOpenComparePanel={handleOpenComparePanel} />;
+  }
+
+  function BoundFolderComparePanel(props: PluginWorkspacePanelProps) {
+    useBindBridgeIdentity(props.host.id, props.host.label);
+    return <FolderComparePanel {...props} />;
   }
 
   const removers = [
     client.addWorkspacePanel({
       id: PANEL_ID,
       title: messages.message("app.panelTitle"),
-      icon: FILE_PORT_ICON,
+      icon: FOLDER_ICON,
       locations: ["explorer", "workspace"],
       Component: BoundFilePortPanel,
+    }),
+    client.addWorkspacePanel({
+      id: COMPARE_PANEL_ID,
+      title: messages.message("app.editorTitle"),
+      icon: "GitCompare",
+      locations: ["workspace"],
+      Component: BoundFolderComparePanel,
     }),
     client.addSettingsScreen({
       id: SETTINGS_ID,
       title: messages.message("app.settingsTitle"),
-      icon: FILE_PORT_ICON,
+      icon: FOLDER_ICON,
       Component: SettingsScreen,
     }),
     client.addCommandCenterItem({
-      id: "open-vela-explorer",
+      id: "open-folder-explorer",
       title: messages.message("app.openInExplorer"),
-      icon: VELA_ICON,
+      icon: FOLDER_ICON,
       context: "workspace",
       keywords: [
-        "vela",
+        "folder",
         "file",
         "files",
         "explorer",
@@ -303,6 +327,7 @@ export default function contribute(client: PluginClientContext) {
         "mount",
         "clipboard",
         "文件",
+        "文件夹",
         "侧栏",
         "上级目录",
         "上传",

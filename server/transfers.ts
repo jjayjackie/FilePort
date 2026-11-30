@@ -832,6 +832,7 @@ export class TransferManager {
         throw new Error("Upload lease expired");
       }
 
+      await this.roots.syncPersistedGrantsIfChanged();
       const session = this.roots.requireSession(lease.sessionId);
       if (lease.abortedByRevocation || !this.roots.hasWriteAccess(session, lease.parentDir)) {
         await this.cleanupUploadLease(lease, "aborted", "Write permission revoked during upload");
@@ -1043,6 +1044,7 @@ export class TransferManager {
 
       // Cross-volume stage FIRST (outside targetMutex!) while polling `lease.abortedByRevocation` every chunk!
       if (!sameVolume) {
+        await this.roots.syncPersistedGrantsIfChanged();
         if (lease.abortedByRevocation || !this.roots.hasWriteAccess(session, lease.parentDir)) {
           await this.cleanupUploadLease(lease, "aborted", "Write authority revoked before cross-volume staging");
           const denied: OperationReceipt = {
@@ -1132,7 +1134,8 @@ export class TransferManager {
 
       // Now enter `targetMutex` for the atomic commit-point authorization, revision check, displacement, and publish!
       const receipt = await this.fsService.targetMutex.run(`entry:${lease.parentDir}:${lease.targetName}`, async () => {
-        if (lease.abortedByRevocation) {
+        await this.roots.syncPersistedGrantsIfChanged();
+        if (lease.abortedByRevocation || !this.roots.hasWriteAccess(session, lease.parentDir)) {
           await cleanupLocalTmp();
           await this.cleanupUploadLease(lease, "aborted", "Write authority revoked before upload publication");
           const denied: OperationReceipt = {
@@ -2243,6 +2246,7 @@ export class TransferManager {
         throw new Error("Download lease expired");
       }
       if (!lease.clipboardDirectLease) {
+        await this.roots.syncPersistedGrantsIfChanged();
         const session = this.roots.requireSession(lease.sessionId);
         const currentAuth = this.roots.findAuthorizingRoot(session, lease.sourceCanonicalPath);
         if (!currentAuth) {

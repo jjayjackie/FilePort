@@ -1,10 +1,10 @@
-// Stages the installable plugin (no tests, scripts, or dev tooling) into dist/vela.
+// Stages the installable plugin (no tests, scripts, or dev tooling) into dist/folder.
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const target = join(root, "dist", "vela");
+const target = join(root, "dist", "folder");
 await rm(join(root, "dist"), { recursive: true, force: true });
 await mkdir(target, { recursive: true });
 
@@ -35,4 +35,4 @@ for (const entry of include) {
 }
 
 const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-console.log(`Staged vela ${version} in dist/vela`);
+console.log(`Staged folder ${version} in dist/folder`);

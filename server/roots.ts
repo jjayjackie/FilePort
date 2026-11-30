@@ -23,6 +23,7 @@ import {
   KeyedMutex,
   randomCap,
   readPrivateJson,
+  withPrivateFileLock,
   writePrivateJsonAtomic,
 } from "./storage";
 
@@ -85,6 +86,7 @@ const PersistedGrantsFileSchema = z.strictObject({
 
 const MAX_SESSIONS = 128;
 const MAX_CAPS = 20_000;
+const ACTIVE_ROOT_WORKERS = new Set<string>();
 
 export function validateOsSegmentName(name: string, platform: NodeJS.Platform = process.platform): void {
   const valid = platform === "win32" ? isValidWindowsSegmentName(name) : isValidSegmentName(name);
@@ -207,6 +209,8 @@ export type RevocationListener = (info: { rootId: string; canonicalPath: string;
 
 export class RootManager {
   private readonly grantsFilePath: string;
+  private readonly grantsLockPath: string;
+  private readonly workerId = randomCap();
   private readonly mutex = new KeyedMutex();
   private readonly sessions = new Map<string, SessionRecord>();
   /** Shared host-level grants (`granted` persisted + `configured` from host policy). */
@@ -225,17 +229,28 @@ export class RootManager {
    * must be retried before acknowledging revocation as settled (prevents resurrection on restart).
    */
   private readonly pendingRevocations = new Map<string, { rootId: string; canonicalPath: string }>();
+  /**
+   * Persisted granted roots whose paths are temporarily unavailable (e.g. unmounted volume).
+   * Excluded from live authorization while offline, yet retained on disk when unrelated roots are
+   * granted or revoked so disconnected mounts are never permanently forgotten!
+   */
+  private readonly inactivePersistedGrants = new Map<string, z.infer<typeof PersistedGrantSchema>>();
+  private lastInactiveRevalidateAtMs = 0;
   private initPromise: Promise<void> | null = null;
   private generation = 1;
   private policyInvalidError: string | null = null;
+  private lastGrantsFileSig: string | null = null;
 
   constructor(
     private readonly dataDir: string,
     private readonly getHostSettings: () => HostSettings,
   ) {
     this.grantsFilePath = join(dataDir, "root-grants.json");
+    this.grantsLockPath = join(dataDir, ".root-grants.lock");
+    ACTIVE_ROOT_WORKERS.add(this.workerId);
     this.excludedDirs.add(resolve(dataDir));
     const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+    this.excludedDirs.add(resolve(join(paseoHome, "plugin-data", "folder")));
     this.excludedDirs.add(resolve(join(paseoHome, "plugin-data", "vela")));
     this.excludedDirs.add(resolve(join(paseoHome, "plugin-data", "file-port")));
   }
@@ -275,34 +290,52 @@ export class RootManager {
     await this.initPromise;
   }
 
-  private async initializeInternal(): Promise<void> {
-    // Ensure plugin data dir exists with strict owner-only permissions and exclude BOTH lexical
-    // and canonical paths of active, default, and any legacy FilePort state directories!
-    await ensurePrivateDir(this.dataDir);
-    for (const dir of await getAllPluginDataExclusionDirs(this.dataDir)) {
-      this.excludedDirs.add(dir);
-    }
+  private async readGrantsFileSignature(): Promise<string> {
+    const st = await lstat(this.grantsFilePath, { bigint: true }).catch(() => null);
+    if (!st) return "enoent";
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+  }
 
-    // Fail closed on I/O or JSON corruption errors (readPrivateJson returns null ONLY on ENOENT).
+  /**
+   * Reloads persisted `granted` roots from disk (merging with live `configured` roots and honoring
+   * any in-memory `pendingRevocations`), notifying revocation listeners and pruning stale capabilities
+   * whenever another worker sharing `dataDir` revoked or downgraded a grant.
+   */
+  private async reloadPersistedGrantsFromDisk(): Promise<void> {
     const raw = await readPrivateJson<unknown>(this.grantsFilePath);
+    const sig = await this.readGrantsFileSignature();
+    const diskGranted = new Map<string, StoredRootGrant>();
+    const nextInactive = new Map<string, z.infer<typeof PersistedGrantSchema>>();
     if (raw !== null) {
       const parsed = PersistedGrantsFileSchema.safeParse(raw);
       if (!parsed.success) {
         throw new Error(`Persisted root-grants.json is corrupted: ${parsed.error.message}`);
       }
       for (const item of parsed.data.grants) {
+        if (this.pendingRevocations.has(item.rootId)) continue;
         if (!isAbsolute(item.canonicalPath) || isUnsafeWindowsNamespace(item.canonicalPath)) continue;
         const verified = await realpath(item.canonicalPath).catch(() => null);
-        if (!verified || verified !== resolve(item.canonicalPath)) {
-          // Persisted path changed symlink destination -> require renewed user consent.
+        if (!verified) {
+          const rawStat = await lstat(item.canonicalPath).catch(() => null);
+          if (!rawStat) {
+            // Path is temporarily unavailable (e.g. unmounted volume): keep excluded from live auth,
+            // but preserve in persisted set until it reconnects or is explicitly revoked.
+            nextInactive.set(item.rootId, item);
+          }
           continue;
         }
+        if (verified !== resolve(item.canonicalPath)) continue;
         const currentId = await readDirIdentity(verified);
-        if (item.identity && currentId && (item.identity.dev !== currentId.dev || item.identity.ino !== currentId.ino)) {
-          // Directory identity changed across restart -> require renewed consent.
-          continue;
+        if (item.identity) {
+          if (!currentId || item.identity.dev !== currentId.dev || item.identity.ino !== currentId.ino) {
+            // Either identity lookup failed transiently or the mount-point directory is present with a
+            // different (dev, ino) while the original volume is unmounted: keep inactive & preserved on disk
+            // until the exact original identity is verified again or the grant is explicitly revoked.
+            nextInactive.set(item.rootId, item);
+            continue;
+          }
         }
-        this.sharedRoots.set(item.rootId, {
+        diskGranted.set(item.rootId, {
           rootId: item.rootId,
           label: item.label || basename(verified) || verified,
           canonicalPath: verified,
@@ -313,6 +346,140 @@ export class RootManager {
         });
       }
     }
+    this.inactivePersistedGrants.clear();
+    for (const [id, inactive] of nextInactive) {
+      this.inactivePersistedGrants.set(id, inactive);
+    }
+    this.lastInactiveRevalidateAtMs = Date.now();
+
+    let revokedAny = false;
+    for (const [id, existing] of this.sharedRoots) {
+      if (existing.origin !== "granted") continue;
+      const updated = diskGranted.get(id);
+      if (!updated) {
+        this.sharedRoots.delete(id);
+        this.notifyRevoked(id, existing.canonicalPath);
+        revokedAny = true;
+      } else if (existing.mode === "write" && updated.mode === "read") {
+        this.sharedRoots.set(id, updated);
+        this.notifyRevoked(id, existing.canonicalPath);
+        revokedAny = true;
+      } else {
+        this.sharedRoots.set(id, updated);
+      }
+    }
+    for (const [id, added] of diskGranted) {
+      if (!this.sharedRoots.has(id)) {
+        this.sharedRoots.set(id, added);
+      }
+    }
+    this.lastGrantsFileSig = sig;
+    if (revokedAny) {
+      this.pruneInvalidCaps();
+    }
+  }
+
+  /**
+   * Lightweight revalidation of ONLY preserved offline/unmounted grants when `root-grants.json`
+   * itself has not changed on disk (avoids rereading the file or statting active grants).
+   * Before promoting any newly verified record, rechecks the grants-file signature under the
+   * cross-worker file lock so a concurrent sibling-worker revocation can never be resurrected.
+   */
+  private async revalidateInactiveGrantsOnly(): Promise<void> {
+    this.lastInactiveRevalidateAtMs = Date.now();
+    const verifiedToPromote: Array<{ id: string; grant: StoredRootGrant }> = [];
+    for (const [id, item] of [...this.inactivePersistedGrants.entries()]) {
+      if (this.pendingRevocations.has(id)) {
+        this.inactivePersistedGrants.delete(id);
+        continue;
+      }
+      const verified = await realpath(item.canonicalPath).catch(() => null);
+      if (!verified || verified !== resolve(item.canonicalPath)) continue;
+      const currentId = await readDirIdentity(verified);
+      if (item.identity && (!currentId || item.identity.dev !== currentId.dev || item.identity.ino !== currentId.ino)) {
+        continue;
+      }
+      verifiedToPromote.push({
+        id,
+        grant: {
+          rootId: item.rootId,
+          label: item.label || basename(verified) || verified,
+          canonicalPath: verified,
+          mode: item.mode,
+          origin: "granted",
+          removable: true,
+          identity: currentId,
+        },
+      });
+    }
+    if (verifiedToPromote.length === 0) {
+      // Even when no offline grant reactivated, recheck `root-grants.json` after the scan so a
+      // sibling-worker revocation that occurred during slow offline-mount I/O is never missed!
+      const postSig = await this.readGrantsFileSignature();
+      if (postSig !== this.lastGrantsFileSig) {
+        await withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+          await this.reloadPersistedGrantsFromDisk();
+        });
+      }
+      return;
+    }
+
+    await withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+      const lockedSig = await this.readGrantsFileSignature();
+      if (lockedSig !== this.lastGrantsFileSig) {
+        await this.reloadPersistedGrantsFromDisk();
+        return;
+      }
+      for (const { id, grant } of verifiedToPromote) {
+        if (this.pendingRevocations.has(id) || !this.inactivePersistedGrants.has(id)) continue;
+        this.inactivePersistedGrants.delete(id);
+        if (!this.sharedRoots.has(id)) {
+          this.sharedRoots.set(id, grant);
+        }
+      }
+    });
+  }
+
+  /**
+   * Fast O(1) stat check synchronizing sibling worker grant revocations/downgrades before authorization,
+   * plus bounded revalidation of preserved offline/unmounted grants so remounted volumes reactivate cleanly.
+   */
+  async syncPersistedGrantsIfChanged(forceInactiveRevalidate = false): Promise<void> {
+    if (this.lastGrantsFileSig === null) return;
+    const sig = await this.readGrantsFileSignature();
+    const shouldRevalidateInactive =
+      this.inactivePersistedGrants.size > 0 &&
+      (forceInactiveRevalidate || Date.now() - this.lastInactiveRevalidateAtMs >= 2_000);
+    if (sig === this.lastGrantsFileSig && !shouldRevalidateInactive) return;
+    await this.mutex.run("grants", async () => {
+      const recheck = await this.readGrantsFileSignature();
+      if (recheck !== this.lastGrantsFileSig) {
+        await withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+          await this.reloadPersistedGrantsFromDisk();
+        });
+        return;
+      }
+      const recheckInactive =
+        this.inactivePersistedGrants.size > 0 &&
+        (forceInactiveRevalidate || Date.now() - this.lastInactiveRevalidateAtMs >= 2_000);
+      if (recheckInactive) {
+        await this.revalidateInactiveGrantsOnly();
+      }
+    });
+  }
+
+  private async initializeInternal(): Promise<void> {
+    // Ensure plugin data dir exists with strict owner-only permissions and exclude BOTH lexical
+    // and canonical paths of active, default, and any legacy FilePort state directories!
+    await ensurePrivateDir(this.dataDir);
+    for (const dir of await getAllPluginDataExclusionDirs(this.dataDir)) {
+      this.excludedDirs.add(dir);
+    }
+
+    // Fail closed on I/O or JSON corruption errors (readPrivateJson returns null ONLY on ENOENT).
+    await withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+      await this.reloadPersistedGrantsFromDisk();
+    });
     await this.reconcileConfiguredRoots(this.getHostSettings());
   }
 
@@ -425,16 +592,33 @@ export class RootManager {
   }
 
   private async saveGrantsSnapshot(grantsMap: Map<string, StoredRootGrant>): Promise<void> {
-    const persisted = [...grantsMap.values()]
-      .filter((grant) => grant.origin === "granted")
-      .map((grant) => ({
-        rootId: grant.rootId,
-        label: grant.label,
-        canonicalPath: grant.canonicalPath,
-        mode: grant.mode,
-        ...(grant.identity ? { identity: grant.identity } : {}),
-      }));
+    const activeGranted = [...grantsMap.values()].filter((grant) => grant.origin === "granted");
+    const activePaths = new Set(activeGranted.map((grant) => grant.canonicalPath));
+    const persisted = activeGranted.map((grant) => ({
+      rootId: grant.rootId,
+      label: grant.label,
+      canonicalPath: grant.canonicalPath,
+      mode: grant.mode,
+      ...(grant.identity ? { identity: grant.identity } : {}),
+    }));
+    for (const inactive of this.inactivePersistedGrants.values()) {
+      if (
+        grantsMap.has(inactive.rootId) ||
+        this.pendingRevocations.has(inactive.rootId) ||
+        activePaths.has(inactive.canonicalPath)
+      ) {
+        continue;
+      }
+      persisted.push({
+        rootId: inactive.rootId,
+        label: inactive.label,
+        canonicalPath: inactive.canonicalPath,
+        mode: inactive.mode,
+        ...(inactive.identity ? { identity: inactive.identity } : {}),
+      });
+    }
     await writePrivateJsonAtomic(this.grantsFilePath, { version: 1, grants: persisted });
+    this.lastGrantsFileSig = await this.readGrantsFileSignature();
   }
 
   /** Returns true if `targetPath` is inside FilePort's private plugin-data dir or is an internal staging artifact. */
@@ -657,6 +841,7 @@ export class RootManager {
     if (this.policyInvalidError) {
       throw new Error(`Host policy configuration is invalid: ${this.policyInvalidError}`);
     }
+    await this.syncPersistedGrantsIfChanged();
     const resolvedLexical = resolve(targetLexicalPath);
     if (this.isExcludedInternalPath(resolvedLexical)) {
       throw new Error("Access to FilePort private plugin data is forbidden");
@@ -1023,6 +1208,7 @@ export class RootManager {
     roots: RootGrant[];
   }> {
     await this.ensureInitialized();
+    await this.syncPersistedGrantsIfChanged(true);
     if (!isAbsolute(workspaceDirectory) || isUnsafeWindowsNamespace(workspaceDirectory)) {
       throw new Error("Workspace directory must be a valid absolute path");
     }
@@ -1200,10 +1386,11 @@ export class RootManager {
     if (this.isExcludedInternalPath(canonical)) {
       throw new Error("FilePort private plugin data directory cannot be granted");
     }
-    const st = await lstat(canonical);
+    const st = await lstat(canonical, { bigint: true });
     if (!st.isDirectory()) {
       throw new Error("Granted root must be an existing directory");
     }
+    const preGrantIdentity = { dev: String(st.dev), ino: String(st.ino) };
     await access(canonical, constants.R_OK);
 
     // Do not allow bypassing an enclosing read-only configured host policy (even if previously unavailable).
@@ -1212,52 +1399,85 @@ export class RootManager {
       throw new Error("Configured host policy restricts this directory to read-only access");
     }
 
-    // Serialize & persist candidate grants BEFORE activating in live `this.sharedRoots`!
-    const activeGrant = await this.mutex.run("grants", async () => {
-      let existingGrant: StoredRootGrant | null = null;
-      for (const existing of this.sharedRoots.values()) {
-        if (existing.canonicalPath === canonical && existing.origin === "granted") {
-          existingGrant = existing;
-          break;
-        }
-      }
+    // Serialize & merge with latest persisted grants under cross-worker file lock BEFORE activating!
+    const activeGrant = await this.mutex.run("grants", async () =>
+      withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+        await this.reloadPersistedGrantsFromDisk();
 
-      const candidateMap = new Map(this.sharedRoots);
-      let nextGrant: StoredRootGrant;
-      let downgradedWriteToRead = false;
-
-      if (existingGrant) {
-        if (existingGrant.mode === mode) {
-          return existingGrant;
+        // Perform ALL awaited filesystem lookups BEFORE the final serialized policy check & persistence!
+        const lockedCanonical = await realpath(expanded).catch(() => null);
+        const lockedIdentity = lockedCanonical === canonical ? await readDirIdentity(lockedCanonical) : undefined;
+        if (
+          lockedCanonical !== canonical ||
+          !lockedIdentity ||
+          lockedIdentity.dev !== preGrantIdentity.dev ||
+          lockedIdentity.ino !== preGrantIdentity.ino
+        ) {
+          throw new Error("Directory changed or remounted during grant authorization; retry");
         }
-        downgradedWriteToRead = existingGrant.mode === "write" && mode === "read";
-        nextGrant = { ...existingGrant, mode };
-        candidateMap.set(nextGrant.rootId, nextGrant);
-      } else {
-        const rootId = randomCap();
         const homeCanonical = await realpath(homedir()).catch(() => homedir());
-        nextGrant = {
-          rootId,
-          label: label?.trim() || (canonical === homeCanonical ? "Home" : basename(canonical) || canonical),
-          canonicalPath: canonical,
-          mode,
-          origin: "granted",
-          removable: true,
-          identity: await readDirIdentity(canonical),
-        };
-        candidateMap.set(rootId, nextGrant);
-      }
 
-      // Persist FIRST: if disk write fails, live `this.sharedRoots` remains completely unchanged!
-      await this.saveGrantsSnapshot(candidateMap);
-      this.sharedRoots.set(nextGrant.rootId, nextGrant);
-      // Saving succeeded cleanly, so any prior pending revocations are now also durably excluded.
-      this.pendingRevocations.clear();
-      if (downgradedWriteToRead) {
-        this.notifyRevoked(nextGrant.rootId, nextGrant.canonicalPath);
-      }
-      return nextGrant;
-    });
+        // Serialize live policy validation with persistence so concurrent policy updates cannot race!
+        return this.mutex.run("reconcile-policy", async () => {
+          const liveSettings = this.getHostSettings();
+          if (!liveSettings.allowWiderRootGrants) {
+            throw new Error("Host policy disables granting wider filesystem roots");
+          }
+          const liveEnclosingPolicy = this.findMostSpecificConfiguredPolicy(canonical);
+          if (liveEnclosingPolicy && liveEnclosingPolicy.mode === "read" && mode === "write") {
+            throw new Error("Configured host policy restricts this directory to read-only access");
+          }
+
+          let existingGrant: StoredRootGrant | null = null;
+          for (const existing of this.sharedRoots.values()) {
+            if (existing.canonicalPath === canonical && existing.origin === "granted") {
+              existingGrant = existing;
+              break;
+            }
+          }
+
+          const candidateMap = new Map(this.sharedRoots);
+          let nextGrant: StoredRootGrant;
+          let downgradedWriteToRead = false;
+
+          if (existingGrant) {
+            if (existingGrant.mode === mode) {
+              return existingGrant;
+            }
+            downgradedWriteToRead = existingGrant.mode === "write" && mode === "read";
+            nextGrant = { ...existingGrant, mode };
+            candidateMap.set(nextGrant.rootId, nextGrant);
+          } else {
+            const rootId = randomCap();
+            nextGrant = {
+              rootId,
+              label: label?.trim() || (canonical === homeCanonical ? "Home" : basename(canonical) || canonical),
+              canonicalPath: canonical,
+              mode,
+              origin: "granted",
+              removable: true,
+              identity: lockedIdentity,
+            };
+            candidateMap.set(rootId, nextGrant);
+          }
+
+          // Persist FIRST: if disk write fails, live `this.sharedRoots` remains completely unchanged!
+          await this.saveGrantsSnapshot(candidateMap);
+          for (const [inactiveId, inactive] of this.inactivePersistedGrants) {
+            if (inactive.canonicalPath === canonical) {
+              this.inactivePersistedGrants.delete(inactiveId);
+            }
+          }
+          this.sharedRoots.set(nextGrant.rootId, nextGrant);
+          // Saving succeeded cleanly, so any prior pending revocations are now also durably excluded.
+          this.pendingRevocations.clear();
+          if (downgradedWriteToRead) {
+            this.notifyRevoked(nextGrant.rootId, nextGrant.canonicalPath);
+          }
+          return nextGrant;
+        });
+      }),
+    );
 
     const directory = await this.buildDirectoryContext(session, activeGrant, canonical, canonical);
     return {
@@ -1273,27 +1493,34 @@ export class RootManager {
     if (rootId === session.workspaceGrant.rootId) {
       throw new Error("Workspace root cannot be revoked");
     }
-    return this.mutex.run("grants", async () => {
-      const grant = this.sharedRoots.get(rootId);
-      const pending = this.pendingRevocations.get(rootId);
-      if (!grant && !pending) {
-        return { revoked: false, roots: this.listPublicGrants(session) };
-      }
-      if (grant && !grant.removable) {
-        throw new Error("Preconfigured host policy roots cannot be revoked from client");
-      }
-      // Fail-closed: immediately deny in memory and track as a pending durable revocation until
-      // `root-grants.json` excludes the grant. Retries repair disk state instead of returning false!
-      if (grant) {
-        this.sharedRoots.delete(rootId);
-        this.pendingRevocations.set(rootId, { rootId, canonicalPath: grant.canonicalPath });
-        this.notifyRevoked(rootId, grant.canonicalPath);
-        this.pruneInvalidCaps();
-      }
-      await this.saveGrantsSnapshot(this.sharedRoots);
-      this.pendingRevocations.clear();
-      return { revoked: true, roots: this.listPublicGrants(session) };
-    });
+    return this.mutex.run("grants", async () =>
+      withPrivateFileLock(this.grantsLockPath, this.workerId, ACTIVE_ROOT_WORKERS, async () => {
+        await this.reloadPersistedGrantsFromDisk();
+        const grant = this.sharedRoots.get(rootId);
+        const inactive = this.inactivePersistedGrants.get(rootId);
+        const pending = this.pendingRevocations.get(rootId);
+        if (!grant && !inactive && !pending) {
+          return { revoked: false, roots: this.listPublicGrants(session) };
+        }
+        if (grant && !grant.removable) {
+          throw new Error("Preconfigured host policy roots cannot be revoked from client");
+        }
+        // Fail-closed: immediately deny in memory and track as a pending durable revocation until
+        // `root-grants.json` excludes the grant. Retries repair disk state instead of returning false!
+        if (grant) {
+          this.sharedRoots.delete(rootId);
+          this.pendingRevocations.set(rootId, { rootId, canonicalPath: grant.canonicalPath });
+          this.notifyRevoked(rootId, grant.canonicalPath);
+          this.pruneInvalidCaps();
+        } else if (inactive) {
+          this.inactivePersistedGrants.delete(rootId);
+          this.pendingRevocations.set(rootId, { rootId, canonicalPath: inactive.canonicalPath });
+        }
+        await this.saveGrantsSnapshot(this.sharedRoots);
+        this.pendingRevocations.clear();
+        return { revoked: true, roots: this.listPublicGrants(session) };
+      }),
+    );
   }
 
   private pruneInvalidCaps(): void {
@@ -1396,6 +1623,8 @@ export class RootManager {
   }
 
   dispose(): void {
+    ACTIVE_ROOT_WORKERS.delete(this.workerId);
+    this.inactivePersistedGrants.clear();
     this.sessions.clear();
     this.caps.clear();
     this.revokeListeners.clear();

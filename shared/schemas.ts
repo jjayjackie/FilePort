@@ -386,6 +386,7 @@ export const DeviceSettingsSchema = z.strictObject({
   preferredDesktopHostId: z.string().max(256).default(""),
   enableSameWindowHandoff: z.boolean().default(true),
   showPreviewPaneOnWide: z.boolean().default(true),
+  autoRevealActiveFile: z.boolean().default(true),
 });
 export type DeviceSettings = z.infer<typeof DeviceSettingsSchema>;
 
@@ -403,10 +404,39 @@ export const PanelTabStateSchema = z.strictObject({
   showHidden: z.boolean().optional(),
   sortField: SortFieldSchema.optional(),
   sortDirection: SortDirectionSchema.optional(),
+  autoReveal: z.boolean().optional(),
 });
 export type PanelTabState = z.infer<typeof PanelTabStateSchema>;
 
 export const DEFAULT_PANEL_TAB_STATE: PanelTabState = {
   version: 1,
   currentPath: null,
+};
+
+/** Persisted state for the dedicated full-tab Folder Compare workspace panel. */
+export const CompareTabStateSchema = z.strictObject({
+  version: z.literal(1),
+  leftHostId: z.string().max(256).nullable(),
+  leftWorkspaceId: z.string().max(256).nullable(),
+  leftPath: z.string().max(4096).nullable(),
+  leftName: z.string().max(512).nullable(),
+  rightHostId: z.string().max(256).nullable(),
+  rightWorkspaceId: z.string().max(256).nullable(),
+  rightPath: z.string().max(4096).nullable(),
+  rightName: z.string().max(512).nullable(),
+  viewMode: z.enum(["split", "unified"]).optional(),
+  collapseUnchanged: z.boolean().optional(),
+});
+export type CompareTabState = z.infer<typeof CompareTabStateSchema>;
+
+export const DEFAULT_COMPARE_TAB_STATE: CompareTabState = {
+  version: 1,
+  leftHostId: null,
+  leftWorkspaceId: null,
+  leftPath: null,
+  leftName: null,
+  rightHostId: null,
+  rightWorkspaceId: null,
+  rightPath: null,
+  rightName: null,
 };

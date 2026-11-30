@@ -8,6 +8,7 @@ import type {
   FileEntry,
   HostCapabilities,
   HostOs,
+  LinkTargetKind,
   MountMapping,
   MutationConflict,
   PlatformFlavor,
@@ -121,6 +122,18 @@ export interface CrossHostWorkspaceRpc {
     length: number,
   ): Promise<{ data: string; bytesRead: number; eof: boolean }>;
   downloadClose(transfer: string): Promise<void>;
+  entryReadText?(
+    session: string,
+    entry: string,
+    maxBytes?: number,
+  ): Promise<{
+    mode: "text" | "binary";
+    content: string;
+    revision: string;
+    size: number;
+    truncated: boolean;
+    writable: boolean;
+  }>;
   trashPut(
     session: string,
     entries: Array<{
@@ -2411,4 +2424,910 @@ export async function findBestDesktopBridge(
 
   // Fallback to the first available online GUI desktop host in this window
   return { bridge: guiBridges[0], isLocalSelf: false };
+}
+
+// --- Rich Extension & Folder Role SVG Icon System + Theme-Aware Diff Palette ---
+
+/** Detects whether a Paseo theme surface color (`#rgb`, `#rrggbb`, or `rgb(...)`) is dark. */
+export function isDarkSurfaceColor(surfaceColor: string | undefined | null): boolean {
+  if (!surfaceColor || typeof surfaceColor !== "string") return true;
+  const s = surfaceColor.trim();
+  let r: number | null = null;
+  let g: number | null = null;
+  let b: number | null = null;
+  if (s.startsWith("#")) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      r = Number.parseInt(hex[0] + hex[0], 16);
+      g = Number.parseInt(hex[1] + hex[1], 16);
+      b = Number.parseInt(hex[2] + hex[2], 16);
+    } else if (hex.length === 6 || hex.length === 8) {
+      r = Number.parseInt(hex.slice(0, 2), 16);
+      g = Number.parseInt(hex.slice(2, 4), 16);
+      b = Number.parseInt(hex.slice(4, 6), 16);
+    }
+  } else {
+    const m = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(s);
+    if (m) {
+      r = Number(m[1]);
+      g = Number(m[2]);
+      b = Number(m[3]);
+    }
+  }
+  if (r === null || g === null || b === null || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+    return true;
+  }
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance < 140;
+}
+
+const FOLDER_ROLE_BY_NAME: Readonly<Record<string, string>> = {
+  src: "dir-src",
+  client: "dir-src",
+  app: "dir-src",
+  components: "dir-src",
+  ui: "dir-src",
+  pages: "dir-src",
+  views: "dir-src",
+  hooks: "dir-src",
+  web: "dir-src",
+  frontend: "dir-src",
+  server: "dir-server",
+  api: "dir-server",
+  backend: "dir-server",
+  daemon: "dir-server",
+  services: "dir-server",
+  routes: "dir-server",
+  shared: "dir-shared",
+  common: "dir-shared",
+  core: "dir-shared",
+  lib: "dir-shared",
+  libs: "dir-shared",
+  packages: "dir-shared",
+  utils: "dir-shared",
+  schemas: "dir-shared",
+  types: "dir-shared",
+  tests: "dir-test",
+  test: "dir-test",
+  __tests__: "dir-test",
+  spec: "dir-test",
+  specs: "dir-test",
+  e2e: "dir-test",
+  docs: "dir-docs",
+  doc: "dir-docs",
+  guides: "dir-docs",
+  wiki: "dir-docs",
+  scripts: "dir-config",
+  bin: "dir-config",
+  tools: "dir-config",
+  config: "dir-config",
+  ".github": "dir-config",
+  ".vscode": "dir-config",
+  ".husky": "dir-config",
+  assets: "dir-assets",
+  public: "dir-assets",
+  static: "dir-assets",
+  images: "dir-assets",
+  img: "dir-assets",
+  icons: "dir-assets",
+  screenshots: "dir-assets",
+  media: "dir-assets",
+  fonts: "dir-assets",
+  node_modules: "dir-build",
+  dist: "dir-build",
+  build: "dir-build",
+  out: "dir-build",
+  coverage: "dir-build",
+  ".next": "dir-build",
+  ".turbo": "dir-build",
+  target: "dir-build",
+  vendor: "dir-build",
+  ".git": "dir-git",
+};
+
+/** Classifies any filesystem entry into a fine-grained semantic icon kind for distinct icons and colors. */
+export function classifyEntryIconKind(entry: {
+  name: string;
+  kind: EntryKind;
+  linkTargetKind?: LinkTargetKind;
+}): string {
+  const lower = entry.name.toLowerCase();
+  if (entry.kind === "link" && entry.linkTargetKind === "directory") {
+    return "dir-symlink";
+  }
+  if (entry.kind === "directory") {
+    if (Object.hasOwn(FOLDER_ROLE_BY_NAME, lower)) {
+      return FOLDER_ROLE_BY_NAME[lower];
+    }
+    if (lower.startsWith(".")) return "dir-hidden";
+    return "dir-default";
+  }
+  if (entry.kind === "link") {
+    return "symlink";
+  }
+
+  // Exact & special filename matches first
+  if (lower === "package.json") return "package-json";
+  if (
+    lower === "package-lock.json" ||
+    lower === "pnpm-lock.yaml" ||
+    lower === "yarn.lock" ||
+    lower === "bun.lock" ||
+    lower === "bun.lockb" ||
+    lower === "cargo.lock" ||
+    lower === "poetry.lock" ||
+    lower.endsWith(".lock")
+  ) {
+    return "lock";
+  }
+  if (lower === "tsconfig.json" || /^tsconfig\..+\.json$/.test(lower) || lower === "jsconfig.json") {
+    return "tsconfig";
+  }
+  if (lower === "paseo-plugin.json") return "plugin-json";
+  if (
+    lower.startsWith("eslint.config.") ||
+    lower.startsWith(".eslintrc") ||
+    lower === "biome.json" ||
+    lower.startsWith(".prettier") ||
+    lower === ".editorconfig"
+  ) {
+    return "lint-config";
+  }
+  if (lower === "license" || lower.startsWith("license.") || lower === "copying" || lower.startsWith("copying.")) {
+    return "license";
+  }
+  if (
+    lower === "dockerfile" ||
+    lower.startsWith("dockerfile.") ||
+    lower.startsWith("docker-compose") ||
+    lower === "compose.yml" ||
+    lower === "compose.yaml"
+  ) {
+    return "docker";
+  }
+  if (lower === ".gitignore" || lower === ".gitattributes" || lower === ".gitmodules" || lower === ".gitkeep") {
+    return "git";
+  }
+  if (lower === ".env" || lower.startsWith(".env.") || lower === ".npmrc" || lower === ".nvmrc") {
+    return "env";
+  }
+  if (lower === "makefile" || lower === "gnumakefile") return "shell";
+  if (lower === "go.mod" || lower === "go.sum") return "go";
+  if (lower === "cargo.toml") return "rust";
+
+  // Compound & extension matches
+  if (/\.(d\.ts|d\.mts|d\.cts)$/.test(lower)) return "dts";
+  if (/\.(ts|mts|cts)$/.test(lower)) return "ts";
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (/\.(js|mjs|cjs)$/.test(lower)) return "js";
+  if (/\.(json|jsonc|json5)$/.test(lower)) return "json";
+  if (
+    /\.(md|mdx|markdown)$/.test(lower) ||
+    lower.startsWith("readme") ||
+    lower.startsWith("overview") ||
+    lower.startsWith("release_notes") ||
+    lower.startsWith("changelog")
+  ) {
+    return "markdown";
+  }
+  if (/\.(yml|yaml|toml|ini|conf|cfg|xml|plist)$/.test(lower)) return "yaml";
+  if (/\.(sh|bash|zsh|fish|ps1|bat|cmd)$/.test(lower)) return "shell";
+  if (/\.(html|htm)$/.test(lower)) return "html";
+  if (/\.(css|scss|sass|less)$/.test(lower)) return "css";
+  if (lower.endsWith(".vue")) return "vue";
+  if (lower.endsWith(".svelte")) return "svelte";
+  if (/\.(py|pyi|ipynb)$/.test(lower)) return "python";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".swift")) return "swift";
+  if (/\.(c|h|cpp|hpp|cc|cxx|cs)$/.test(lower)) return "c-cpp";
+  if (/\.(java|kt|kts|gradle|scala)$/.test(lower)) return "jvm";
+  if (lower.endsWith(".svg")) return "svg";
+  if (/\.(png|jpg|jpeg|webp|gif|bmp|ico|avif|heic|tiff?)$/.test(lower)) return "image";
+  if (/\.(mp3|wav|flac|ogg|m4a|mp4|mov|webm|mkv|avi)$/.test(lower)) return "media";
+  if (/\.(zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|dmg|deb|rpm)$/.test(lower)) return "archive";
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (/\.(sql|sqlite|sqlite3|db|prisma)$/.test(lower)) return "database";
+  if (/\.(csv|tsv)$/.test(lower)) return "csv";
+  if (/\.(txt|log|rst)$/.test(lower)) return "text";
+  return "file";
+}
+
+interface IconPaletteSpec {
+  dark: string;
+  light: string;
+}
+
+const ENTRY_ICON_COLORS: Readonly<Record<string, IconPaletteSpec>> = {
+  "dir-default": { dark: "#60a5fa", light: "#2563eb" },
+  "dir-src": { dark: "#38bdf8", light: "#0284c7" },
+  "dir-server": { dark: "#818cf8", light: "#4f46e5" },
+  "dir-shared": { dark: "#2dd4bf", light: "#0d9488" },
+  "dir-test": { dark: "#34d399", light: "#059669" },
+  "dir-docs": { dark: "#60a5fa", light: "#2563eb" },
+  "dir-config": { dark: "#fbbf24", light: "#d97706" },
+  "dir-assets": { dark: "#fb7185", light: "#e11d48" },
+  "dir-build": { dark: "#94a3b8", light: "#64748b" },
+  "dir-git": { dark: "#fb923c", light: "#ea580c" },
+  "dir-hidden": { dark: "#94a3b8", light: "#64748b" },
+  "dir-symlink": { dark: "#22d3ee", light: "#0891b2" },
+  ts: { dark: "#3b82f6", light: "#2563eb" },
+  dts: { dark: "#60a5fa", light: "#0284c7" },
+  tsx: { dark: "#22d3ee", light: "#0891b2" },
+  jsx: { dark: "#38bdf8", light: "#0284c7" },
+  js: { dark: "#facc15", light: "#ca8a04" },
+  json: { dark: "#fbbf24", light: "#d97706" },
+  "package-json": { dark: "#f87171", light: "#dc2626" },
+  lock: { dark: "#f59e0b", light: "#b45309" },
+  tsconfig: { dark: "#60a5fa", light: "#2563eb" },
+  "plugin-json": { dark: "#818cf8", light: "#4f46e5" },
+  "lint-config": { dark: "#a78bfa", light: "#7c3aed" },
+  markdown: { dark: "#60a5fa", light: "#2563eb" },
+  license: { dark: "#f59e0b", light: "#b45309" },
+  yaml: { dark: "#f472b6", light: "#db2777" },
+  env: { dark: "#eab308", light: "#a16207" },
+  shell: { dark: "#4ade80", light: "#16a34a" },
+  html: { dark: "#fb923c", light: "#ea580c" },
+  css: { dark: "#c084fc", light: "#9333ea" },
+  vue: { dark: "#4ade80", light: "#16a34a" },
+  svelte: { dark: "#f97316", light: "#ea580c" },
+  python: { dark: "#60a5fa", light: "#2563eb" },
+  rust: { dark: "#fb923c", light: "#c2410c" },
+  go: { dark: "#22d3ee", light: "#0891b2" },
+  swift: { dark: "#f97316", light: "#ea580c" },
+  "c-cpp": { dark: "#818cf8", light: "#4f46e5" },
+  jvm: { dark: "#f87171", light: "#dc2626" },
+  svg: { dark: "#fbbf24", light: "#d97706" },
+  image: { dark: "#34d399", light: "#059669" },
+  media: { dark: "#f472b6", light: "#db2777" },
+  archive: { dark: "#fb923c", light: "#c2410c" },
+  pdf: { dark: "#f87171", light: "#dc2626" },
+  database: { dark: "#38bdf8", light: "#0284c7" },
+  csv: { dark: "#4ade80", light: "#16a34a" },
+  git: { dark: "#f87171", light: "#dc2626" },
+  docker: { dark: "#38bdf8", light: "#0284c7" },
+  text: { dark: "#94a3b8", light: "#64748b" },
+  symlink: { dark: "#22d3ee", light: "#0891b2" },
+  file: { dark: "#94a3b8", light: "#64748b" },
+};
+
+function buildFolderSvg(color: string, expanded: boolean, kindKey: string): string {
+  const fillOpacity = expanded ? "0.24" : "0.18";
+  const base = expanded
+    ? `<path d="M3 6.8A2.3 2.3 0 0 1 5.3 4.5h3.7a1.8 1.8 0 0 1 1.35.6l1.05 1.15a1.2 1.2 0 0 0 .9.4h6.4A2.3 2.3 0 0 1 21 8.95v1.35H6.1a2 2 0 0 0-1.92 1.45L3 16.2V6.8Z" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/><path d="M3.4 17.75 4.85 11.9A1.7 1.7 0 0 1 6.5 10.6h13.7a1.5 1.5 0 0 1 1.46 1.85l-1.35 5.4A2.1 2.1 0 0 1 18.28 19.5H5.15a1.8 1.8 0 0 1-1.75-1.75Z" fill="${color}" fill-opacity="${fillOpacity}" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/>`
+    : `<path d="M3 7a2.3 2.3 0 0 1 2.3-2.3h3.65a1.8 1.8 0 0 1 1.35.6l1.1 1.2a1.2 1.2 0 0 0 .9.4h6.4A2.3 2.3 0 0 1 21 9.2v8.1a2.3 2.3 0 0 1-2.3 2.3H5.3A2.3 2.3 0 0 1 3 17.3V7Z" fill="${color}" fill-opacity="${fillOpacity}" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/>`;
+
+  let badge = "";
+  if (kindKey === "dir-symlink") {
+    badge = `<path d="M13 15.5h3.5V12M16.5 12 12 16.5" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (kindKey === "dir-src") {
+    badge = `<path d="M10.5 12.2 8.7 14l1.8 1.8M13.5 12.2 15.3 14l-1.8 1.8" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (kindKey === "dir-test") {
+    badge = `<path d="M9.5 14.2 11.3 16l3.4-3.6" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (kindKey === "dir-assets") {
+    badge = `<circle cx="10.2" cy="13.2" r="1.2" fill="${color}"/><path d="M10.5 16.3 13 13.5l2.5 2.8" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`;
+  } else if (kindKey === "dir-server") {
+    badge = `<path d="M9 12.5h6M9 15.5h6" stroke="${color}" stroke-width="1.6" stroke-linecap="round"/>`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">${base}${badge}</svg>`;
+}
+
+function buildFileSvg(kindKey: string, color: string): string {
+  const wrap = (inner: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">${inner}</svg>`;
+
+  switch (kindKey) {
+    case "ts":
+    case "dts":
+      return wrap(
+        `<rect x="3" y="3" width="18" height="18" rx="3.5" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7"/><path d="M7.2 10.2h4.4M9.4 10.2v6.6" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><path d="M16.8 11.4c-.4-.8-1.1-1.2-2-1.2-1.1 0-1.9.6-1.9 1.5 0 2.1 4.1 1.2 4.1 3.5 0 1.1-.9 1.8-2.2 1.8-1 0-1.9-.4-2.3-1.2" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "js":
+      return wrap(
+        `<rect x="3" y="3" width="18" height="18" rx="3.5" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7"/><path d="M10.5 10.2v4.9c0 1.1-.7 1.8-1.7 1.8-.8 0-1.4-.4-1.7-1" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/><path d="M16.9 11.4c-.4-.8-1.1-1.2-2-1.2-1.1 0-1.8.6-1.8 1.5 0 2.1 4 1.2 4 3.5 0 1.1-.9 1.8-2.2 1.8-1 0-1.8-.4-2.2-1.2" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "tsx":
+    case "jsx":
+      return wrap(
+        `<circle cx="12" cy="12" r="2.1" fill="${color}"/><ellipse cx="12" cy="12" rx="9" ry="3.8" stroke="${color}" stroke-width="1.5"/><ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(60 12 12)" stroke="${color}" stroke-width="1.5"/><ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(120 12 12)" stroke="${color}" stroke-width="1.5"/>`,
+      );
+    case "json":
+      return wrap(
+        `<path d="M8.5 5.5C6.8 5.5 6.2 6.5 6.2 8v2.2c0 1-.6 1.8-1.7 1.8 1.1 0 1.7.8 1.7 1.8V16c0 1.5.6 2.5 2.3 2.5" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 5.5c1.7 0 2.3 1 2.3 2.5v2.2c0 1 .6 1.8 1.7 1.8-1.1 0-1.7.8-1.7 1.8V16c0 1.5-.6 2.5-2.3 2.5" stroke="${color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="10.2" cy="12" r="1.1" fill="${color}"/><circle cx="13.8" cy="12" r="1.1" fill="${color}"/>`,
+      );
+    case "tsconfig":
+      return wrap(
+        `<circle cx="12" cy="12" r="3.4" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.7"/><path d="M12 3.8v2.2M12 18v2.2M3.8 12H6M18 12h2.2M6.2 6.2l1.6 1.6M16.2 16.2l1.6 1.6M17.8 6.2l-1.6 1.6M7.8 16.2l-1.6 1.6" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>`,
+      );
+    case "package-json":
+      return wrap(
+        `<path d="M12 3.2 19.5 7.4v9.2L12 20.8 4.5 16.6V7.4L12 3.2Z" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/><path d="M4.8 7.6 12 11.8l7.2-4.2M12 11.8v8.8" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/>`,
+      );
+    case "lock":
+      return wrap(
+        `<rect x="5" y="10.5" width="14" height="10" rx="2.5" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7"/><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7" stroke="${color}" stroke-width="1.75" stroke-linecap="round"/><circle cx="12" cy="15.4" r="1.4" fill="${color}"/>`,
+      );
+    case "plugin-json":
+      return wrap(
+        `<path d="M12 3.5 14.3 9l5.7 2.2-5.7 2.3L12 19.5l-2.3-6L4 11.2 9.7 9 12 3.5Z" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/>`,
+      );
+    case "lint-config":
+      return wrap(
+        `<path d="M12 3.5 19.4 7.75v8.5L12 20.5l-7.4-4.25v-8.5L12 3.5Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.7" stroke="${color}" stroke-width="1.7"/>`,
+      );
+    case "markdown":
+      return wrap(
+        `<rect x="2.8" y="5" width="18.4" height="14" rx="2.6" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><path d="M6.2 15.2V8.8l2.6 3.2 2.6-3.2v6.4" stroke="${color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.2 8.8v6.2m0 0-2-2.1m2 2.1 2-2.1" stroke="${color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "license":
+      return wrap(
+        `<path d="M12 3.2 19 6v5.5c0 4.6-3 7.6-7 9.3-4-1.7-7-4.7-7-9.3V6l7-2.8Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.2 12l2 2 3.8-4" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "yaml":
+      return wrap(
+        `<path d="M5 7h14M5 12h14M5 17h14" stroke="${color}" stroke-width="1.75" stroke-linecap="round"/><circle cx="9" cy="7" r="2.1" fill="${color}"/><circle cx="15" cy="12" r="2.1" fill="${color}"/><circle cx="10.5" cy="17" r="2.1" fill="${color}"/>`,
+      );
+    case "env":
+      return wrap(
+        `<circle cx="8.8" cy="12" r="3.6" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.75"/><path d="M12.4 12h7.6m-2.4 0v2.6m-2.8-2.6v1.8" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>`,
+      );
+    case "shell":
+      return wrap(
+        `<rect x="3" y="4.5" width="18" height="15" rx="2.8" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><path d="M7 9.3 10.2 12 7 14.7M12.2 14.8h4.5" stroke="${color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "html":
+      return wrap(
+        `<path d="M8.5 7.2 3.8 12l4.7 4.8M15.5 7.2l4.7 4.8-4.7 4.8M13.5 5.8l-3 12.4" stroke="${color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "css":
+      return wrap(
+        `<path d="M9.8 4.8 7.8 19.2M16.2 4.8l-2 14.4M5 9.2h14.5M4.5 14.8H19" stroke="${color}" stroke-width="1.85" stroke-linecap="round"/>`,
+      );
+    case "vue":
+      return wrap(
+        `<path d="M3.5 5.5h3.8L12 13.8l4.7-8.3h3.8L12 20 3.5 5.5Z" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/>`,
+      );
+    case "svelte":
+      return wrap(
+        `<path d="M15.8 6.4c-1.8-1.4-4.7-1.4-6.3.2-1.4 1.4-1.2 3.7.5 4.7l4 2.2c1.6.9 1.8 3.2.4 4.5-1.6 1.5-4.4 1.5-6.2.1" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "python":
+      return wrap(
+        `<path d="M8 9V6.8C8 5.2 9.4 4 12 4s4 1.2 4 2.8v3.4c0 1.3-1 2.3-2.4 2.3h-3.2C8.9 12.5 8 13.5 8 14.9v2.3C8 18.8 9.4 20 12 20s4-1.2 4-2.8V15" stroke="${color}" stroke-width="1.75" stroke-linecap="round"/><circle cx="10.2" cy="6.8" r="1" fill="${color}"/><circle cx="13.8" cy="17.2" r="1" fill="${color}"/>`,
+      );
+    case "rust":
+      return wrap(
+        `<circle cx="12" cy="12" r="4.6" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.8"/><path d="M12 3.5v2.3M12 18.2v2.3M3.5 12h2.3M18.2 12h2.3M5.9 5.9l1.7 1.7M16.4 16.4l1.7 1.7M18.1 5.9l-1.7 1.7M7.6 16.4l-1.7 1.7" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>`,
+      );
+    case "go":
+      return wrap(
+        `<path d="M3.5 9.5h4.2M2.8 12.5h4.6M4.2 15.5h3.5" stroke="${color}" stroke-width="1.7" stroke-linecap="round"/><circle cx="14.8" cy="12" r="5.2" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.8"/><path d="M14.8 12h3.4" stroke="${color}" stroke-width="1.75" stroke-linecap="round"/>`,
+      );
+    case "swift":
+      return wrap(
+        `<path d="M18.8 17.6c-2.6 1.8-6.4 1.9-9.8-.2-2.2-1.3-3.8-3.2-4.6-5.2 2.4 1.7 5.2 2.4 7.7 1.8-2.6-2-4.7-4.7-5.6-7.4 2.4 1.9 5 3.3 7.6 4.1-1.3-1.8-2.2-3.7-2.6-5.7 3.9 2.6 6.7 6.8 6.4 10.6.8.9 1.2 1.6.9 2Z" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.55" stroke-linejoin="round"/>`,
+      );
+    case "c-cpp":
+    case "jvm":
+      return wrap(
+        `<path d="M12 3.2 19.6 7.6v8.8L12 20.8 4.4 16.4V7.6L12 3.2Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/><path d="M14.5 9.6a3.2 3.2 0 1 0 0 4.8" stroke="${color}" stroke-width="1.9" stroke-linecap="round"/>`,
+      );
+    case "svg":
+      return wrap(
+        `<path d="M4.5 18.5 11.2 5.8a1 1 0 0 1 1.6 0l6.7 12.7" stroke="${color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="5.5" r="1.8" fill="${color}"/><circle cx="4.8" cy="18.2" r="1.8" fill="${color}"/><circle cx="19.2" cy="18.2" r="1.8" fill="${color}"/>`,
+      );
+    case "image":
+      return wrap(
+        `<rect x="3.2" y="4.2" width="17.6" height="15.6" rx="2.6" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><circle cx="8.6" cy="9.4" r="1.7" fill="${color}"/><path d="M4.2 17.2 9.4 12.4l3.3 3.1 2.7-2.4 4.4 4.1" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "media":
+      return wrap(
+        `<rect x="3.2" y="4.5" width="17.6" height="15" rx="2.6" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><path d="M10 9.1 15.8 12 10 14.9V9.1Z" fill="${color}"/>`,
+      );
+    case "archive":
+      return wrap(
+        `<rect x="4" y="4" width="16" height="16" rx="2.6" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><path d="M12 4.5v15M10.5 7.5h1.5M12 10.5h1.5M10.5 13.5h1.5M12 16.5h1.5" stroke="${color}" stroke-width="1.7" stroke-linecap="round"/>`,
+      );
+    case "pdf":
+      return wrap(
+        `<path d="M6 3.5h7.8L18.5 8.2V19a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19V5A1.5 1.5 0 0 1 6 3.5Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 3.8v4.7h4.7M8 13.5h8M8 16.5h5" stroke="${color}" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    case "database":
+      return wrap(
+        `<ellipse cx="12" cy="6.5" rx="7" ry="2.8" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.7"/><path d="M5 6.5v11c0 1.55 3.13 2.8 7 2.8s7-1.25 7-2.8v-11M5 12c0 1.55 3.13 2.8 7 2.8s7-1.25 7-2.8" stroke="${color}" stroke-width="1.7"/>`,
+      );
+    case "csv":
+      return wrap(
+        `<rect x="3.5" y="4.5" width="17" height="15" rx="2.4" fill="${color}" fill-opacity="0.16" stroke="${color}" stroke-width="1.7"/><path d="M3.8 9.5h16.4M3.8 14.5h16.4M9.5 4.8v14.4M14.8 4.8v14.4" stroke="${color}" stroke-width="1.5"/>`,
+      );
+    case "git":
+      return wrap(
+        `<circle cx="7" cy="6.5" r="2.2" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="1.7"/><circle cx="7" cy="17.5" r="2.2" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="1.7"/><circle cx="17" cy="9.5" r="2.2" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="1.7"/><path d="M7 8.7v6.6M17 11.7c0 3-2.5 5.3-7.8 5.8" stroke="${color}" stroke-width="1.7" stroke-linecap="round"/>`,
+      );
+    case "docker":
+      return wrap(
+        `<path d="M4.5 13h15c-.4 3.5-3.2 6-7.5 6s-7.1-2.5-7.5-6Z" fill="${color}" fill-opacity="0.2" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/><rect x="6.5" y="8.8" width="2.8" height="2.6" rx="0.5" stroke="${color}" stroke-width="1.5"/><rect x="10.6" y="8.8" width="2.8" height="2.6" rx="0.5" stroke="${color}" stroke-width="1.5"/><rect x="14.7" y="8.8" width="2.8" height="2.6" rx="0.5" stroke="${color}" stroke-width="1.5"/><rect x="10.6" y="5.1" width="2.8" height="2.6" rx="0.5" stroke="${color}" stroke-width="1.5"/>`,
+      );
+    case "symlink":
+      return wrap(
+        `<path d="M9.5 14.5 14.5 9.5M10.5 7.5l1.6-1.6a3.5 3.5 0 0 1 5 5l-1.6 1.6M13.5 16.5l-1.6 1.6a3.5 3.5 0 0 1-5-5l1.6-1.6" stroke="${color}" stroke-width="1.8" stroke-linecap="round"/>`,
+      );
+    case "text":
+      return wrap(
+        `<path d="M6.2 3.5h7.6L18.5 8.2V19a1.5 1.5 0 0 1-1.5 1.5H6.2A1.5 1.5 0 0 1 4.7 19V5a1.5 1.5 0 0 1 1.5-1.5Z" fill="${color}" fill-opacity="0.14" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/><path d="M13.5 3.8v4.5h4.5M8 12h8M8 15.5h5.5" stroke="${color}" stroke-width="1.6" stroke-linecap="round"/>`,
+      );
+    default:
+      return wrap(
+        `<path d="M6.2 3.5h7.6L18.5 8.2V19a1.5 1.5 0 0 1-1.5 1.5H6.2A1.5 1.5 0 0 1 4.7 19V5a1.5 1.5 0 0 1 1.5-1.5Z" fill="${color}" fill-opacity="0.12" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/><path d="M13.5 3.8v4.5h4.5" stroke="${color}" stroke-width="1.65" stroke-linejoin="round"/>`,
+      );
+  }
+}
+
+export interface ResolvedEntryVisual {
+  kindKey: string;
+  icon: { svg: string };
+  color: string;
+}
+
+const entryVisualCache = new Map<string, ResolvedEntryVisual>();
+
+/**
+ * Resolves a cached, theme-calibrated inline SVG icon + semantic color for any file or folder entry.
+ * All SVGs are pure geometric vectors compliant with Paseo's `findSvgIconProblem` contract.
+ */
+export function resolveEntryVisual(
+  entry: { name: string; kind: EntryKind; hidden?: boolean; linkTargetKind?: LinkTargetKind },
+  expanded = false,
+  surfaceColor = "#0d0f12",
+): ResolvedEntryVisual {
+  const kindKey = classifyEntryIconKind(entry);
+  const dark = isDarkSurfaceColor(surfaceColor);
+  const isFolder = kindKey.startsWith("dir-");
+  const cacheKey = `${kindKey}|${dark ? 1 : 0}|${isFolder && expanded ? 1 : 0}`;
+  const hit = entryVisualCache.get(cacheKey);
+  if (hit) return hit;
+
+  const spec = Object.hasOwn(ENTRY_ICON_COLORS, kindKey)
+    ? ENTRY_ICON_COLORS[kindKey]
+    : ENTRY_ICON_COLORS.file;
+  const color = dark ? spec.dark : spec.light;
+  const svg = isFolder ? buildFolderSvg(color, expanded, kindKey) : buildFileSvg(kindKey, color);
+  const visual: ResolvedEntryVisual = { kindKey, icon: { svg }, color };
+  if (entryVisualCache.size < 256) {
+    entryVisualCache.set(cacheKey, visual);
+  }
+  return visual;
+}
+
+export interface DiffColorPalette {
+  addRowBg: string;
+  delRowBg: string;
+  addWordBg: string;
+  delWordBg: string;
+  addGutterBg: string;
+  delGutterBg: string;
+  hunkBarBg: string;
+  emptySideBg: string;
+}
+
+/** Returns subtle, high-contrast diff row & inline-word tint colors adapted to dark or light themes. */
+export function resolveDiffPalette(surfaceColor: string): DiffColorPalette {
+  const dark = isDarkSurfaceColor(surfaceColor);
+  if (dark) {
+    return {
+      addRowBg: "rgba(34, 197, 94, 0.12)",
+      delRowBg: "rgba(239, 68, 68, 0.13)",
+      addWordBg: "rgba(34, 197, 94, 0.30)",
+      delWordBg: "rgba(239, 68, 68, 0.32)",
+      addGutterBg: "rgba(34, 197, 94, 0.18)",
+      delGutterBg: "rgba(239, 68, 68, 0.20)",
+      hunkBarBg: "rgba(56, 189, 248, 0.10)",
+      emptySideBg: "rgba(148, 163, 184, 0.06)",
+    };
+  }
+  return {
+    addRowBg: "rgba(22, 163, 74, 0.10)",
+    delRowBg: "rgba(220, 38, 38, 0.10)",
+    addWordBg: "rgba(22, 163, 74, 0.26)",
+    delWordBg: "rgba(220, 38, 38, 0.24)",
+    addGutterBg: "rgba(22, 163, 74, 0.16)",
+    delGutterBg: "rgba(220, 38, 38, 0.15)",
+    hunkBarBg: "rgba(2, 132, 199, 0.08)",
+    emptySideBg: "rgba(100, 116, 139, 0.07)",
+  };
+}
+
+// --- Smart Responsive Breadcrumb Truncation & Tooltip ---
+
+export type BreadcrumbDisplayItem<T> =
+  | { kind: "segment"; segment: T; index: number; isCurrent: boolean }
+  | { kind: "ellipsis"; hiddenSegments: T[] };
+
+/** Estimates rendered pixel width of a breadcrumb segment (accounting for CJK characters and lock icon). */
+export function estimateBreadcrumbLabelWidth(label: string, hasLock: boolean): number {
+  let textPx = 0;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    textPx += code >= 0x2e80 ? 11.5 : 6.6;
+  }
+  const clampedText = Math.min(textPx, 160);
+  return Math.ceil(clampedText) + 12 + (hasLock ? 13 : 0);
+}
+
+/**
+ * Computes responsive breadcrumbs that ALWAYS keep the trailing current directory visible
+ * and collapse overflowed middle ancestor segments into an interactive `…` dropdown item.
+ */
+export function computeVisibleBreadcrumbs<T extends { label: string; displayPath: string; authorized?: boolean }>(
+  segments: readonly T[],
+  availableWidthPx: number,
+): BreadcrumbDisplayItem<T>[] {
+  const count = segments.length;
+  if (count === 0) return [];
+  if (count === 1) {
+    return [{ kind: "segment", segment: segments[0], index: 0, isCurrent: true }];
+  }
+
+  const CHEVRON_PX = 14;
+  const ELLIPSIS_PX = 26;
+  const budget = Math.max(80, availableWidthPx);
+  const widths = segments.map((seg) => estimateBreadcrumbLabelWidth(seg.label, seg.authorized === false));
+  const totalWidth = widths.reduce((sum, w) => sum + w, 0) + CHEVRON_PX * (count - 1);
+
+  if (totalWidth <= budget) {
+    return segments.map((segment, index) => ({
+      kind: "segment",
+      segment,
+      index,
+      isCurrent: index === count - 1,
+    }));
+  }
+
+  const lastIdx = count - 1;
+  const lastWidth = Math.min(widths[lastIdx], Math.max(54, budget - ELLIPSIS_PX - CHEVRON_PX));
+  let used = lastWidth + ELLIPSIS_PX + CHEVRON_PX;
+
+  // Prefer keeping root segment[0] if it fits comfortably alongside `…` and current directory
+  const keepRoot = used + widths[0] + CHEVRON_PX <= budget;
+  if (keepRoot) {
+    used += widths[0] + CHEVRON_PX;
+  }
+
+  // Fill additional trailing ancestors from right to left while within budget
+  const tailIndices: number[] = [];
+  const stopIdx = keepRoot ? 1 : 0;
+  for (let i = lastIdx - 1; i >= stopIdx; i -= 1) {
+    const need = widths[i] + CHEVRON_PX;
+    if (used + need <= budget) {
+      tailIndices.unshift(i);
+      used += need;
+    } else {
+      break;
+    }
+  }
+
+  const firstTailIdx = tailIndices.length > 0 ? tailIndices[0] : lastIdx;
+  const hiddenStart = keepRoot ? 1 : 0;
+  const hiddenSegments = segments.slice(hiddenStart, firstTailIdx);
+
+  const result: BreadcrumbDisplayItem<T>[] = [];
+  if (keepRoot) {
+    result.push({ kind: "segment", segment: segments[0], index: 0, isCurrent: false });
+  }
+  if (hiddenSegments.length > 0) {
+    result.push({ kind: "ellipsis", hiddenSegments });
+  }
+  for (const idx of tailIndices) {
+    result.push({ kind: "segment", segment: segments[idx], index: idx, isCurrent: false });
+  }
+  result.push({ kind: "segment", segment: segments[lastIdx], index: lastIdx, isCurrent: true });
+  return result;
+}
+
+/** Attaches a native hover tooltip (`title` attribute) to a Web view node. */
+export function attachElementTitle(node: unknown, title: string): void {
+  if (Platform.OS !== "web" || !node) return;
+  try {
+    (node as EventTargetLike).setAttribute?.("title", title);
+  } catch {
+    // Ignore read-only mock nodes
+  }
+}
+
+/** Scrolls a tree row element cleanly into view (`block: "nearest"`) on Web/Electron. */
+export function scrollElementIntoViewNearest(node: unknown): void {
+  if (Platform.OS !== "web" || !node) return;
+  try {
+    const el = node as { scrollIntoView?(opts?: { block?: string; inline?: string }): void };
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  } catch {
+    // Ignore unsupported scrollIntoView environments
+  }
+}
+
+// --- Active Paseo Workspace File Tab Observer (Auto-Reveal / Follow Active File) ---
+
+/**
+ * Resolves a Paseo file tab path (relative or absolute, with optional `#L10` line fragment)
+ * into a clean absolute host path matching `flavor`.
+ */
+export function resolveWorkspaceTabFilePath(
+  rawPath: string,
+  workspaceRootPath: string | null,
+  flavor: PlatformFlavor = "posix",
+): string | null {
+  let clean = rawPath.trim();
+  if (!clean) return null;
+  // Strip ONLY recognized terminal line/column hash fragments (e.g. `#L42`, `#L10C2-L20C8`, `#line=12-20`)
+  // so filenames containing literal `#` characters (e.g. `report#final.md`) remain intact!
+  clean = clean.replace(/#(?:L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|line=\d+(?:-\d+)?)$/i, "");
+  if (!clean) return null;
+
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith("\\\\");
+  const isPosixAbs = clean.startsWith("/");
+  if (isWinAbs) {
+    return clean.replaceAll("/", "\\").replace(/\\+$/, "");
+  }
+  if (isPosixAbs) {
+    const collapsed = clean.replace(/\/+/g, "/");
+    return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+  }
+
+  if (!workspaceRootPath) return null;
+  const relSegments = clean
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".");
+  if (relSegments.length === 0 || relSegments.some((seg) => seg === "..")) {
+    return null;
+  }
+  if (flavor === "win32") {
+    const root = workspaceRootPath.replaceAll("/", "\\").replace(/\\+$/, "");
+    return `${root}\\${relSegments.join("\\")}`;
+  }
+  const root = workspaceRootPath.replaceAll("\\", "/").replace(/\/+$/, "");
+  return `${root || ""}/${relSegments.join("/")}`;
+}
+
+interface PersistedWorkspaceTabLike {
+  tabId?: unknown;
+  target?: {
+    kind?: unknown;
+    path?: unknown;
+  } | null;
+}
+
+interface PersistedWorkspacePaneLike {
+  id?: unknown;
+  focusedTabId?: unknown;
+  tabs?: PersistedWorkspaceTabLike[];
+  hidden?: unknown;
+}
+
+interface PersistedLayoutNodeLike {
+  kind?: unknown;
+  pane?: PersistedWorkspacePaneLike;
+  group?: {
+    children?: PersistedLayoutNodeLike[];
+  };
+}
+
+function collectVisiblePanesFromLayoutNode(
+  node: PersistedLayoutNodeLike | null | undefined,
+  out: PersistedWorkspacePaneLike[],
+): void {
+  if (!node || typeof node !== "object") return;
+  if (node.kind === "pane" && node.pane && typeof node.pane === "object") {
+    if (node.pane.hidden !== true) {
+      out.push(node.pane);
+    }
+    return;
+  }
+  if (node.kind === "group" && Array.isArray(node.group?.children)) {
+    for (const child of node.group.children) {
+      collectVisiblePanesFromLayoutNode(child, out);
+    }
+  }
+}
+
+function readFocusedFileFromPane(pane: PersistedWorkspacePaneLike): { tabId: string; path: string } | null {
+  const focusedId = typeof pane.focusedTabId === "string" ? pane.focusedTabId : null;
+  if (!focusedId || !Array.isArray(pane.tabs)) return null;
+  const tab = pane.tabs.find((t) => t && t.tabId === focusedId);
+  if (tab?.target?.kind === "file" && typeof tab.target.path === "string" && tab.target.path.trim().length > 0) {
+    return { tabId: focusedId, path: tab.target.path.trim() };
+  }
+  return null;
+}
+
+export interface ActiveWorkspaceFileSnapshot {
+  filePath: string | null;
+  editorFocused: boolean;
+  selectionKey: string;
+}
+
+/**
+ * Pure parser for Paseo's persisted `workspace-layout-state` JSON in `localStorage`.
+ * Returns the active open file tab for `(hostId, workspaceId)` while excluding the Explorer sidebar pane.
+ */
+export function extractActiveFileFromWorkspaceLayoutJson(
+  rawJson: string | null,
+  hostId: string,
+  workspaceId: string,
+): ActiveWorkspaceFileSnapshot {
+  const empty: ActiveWorkspaceFileSnapshot = { filePath: null, editorFocused: false, selectionKey: "" };
+  if (!rawJson) return empty;
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      state?: Record<string, unknown>;
+      layoutByWorkspace?: Record<string, unknown>;
+    } | null;
+    const state = (parsed && typeof parsed.state === "object" && parsed.state !== null
+      ? parsed.state
+      : parsed) as Record<string, unknown> | null;
+    if (!state || typeof state !== "object") return empty;
+
+    const layoutMap = state.layoutByWorkspace as Record<
+      string,
+      { root?: PersistedLayoutNodeLike; focusedPaneId?: unknown }
+    > | undefined;
+    if (!layoutMap || typeof layoutMap !== "object") return empty;
+
+    const exactKey = `${hostId}:${workspaceId}`;
+    let workspaceKey: string | null = exactKey in layoutMap ? exactKey : null;
+    if (!workspaceKey) {
+      const suffix = `:${workspaceId}`;
+      workspaceKey = Object.keys(layoutMap).find((k) => k.endsWith(suffix)) ?? null;
+    }
+    if (!workspaceKey) return empty;
+
+    const layout = layoutMap[workspaceKey];
+    if (!layout || !layout.root) return empty;
+
+    const explorerMap = (state.explorerSidebarPaneIdByWorkspace ??
+      state.explorerPaneIdByWorkspace) as Record<string, unknown> | undefined;
+    const explorerPaneId = typeof explorerMap?.[workspaceKey] === "string" ? (explorerMap[workspaceKey] as string) : null;
+    const focusedPaneId = typeof layout.focusedPaneId === "string" ? layout.focusedPaneId : null;
+
+    const panes: PersistedWorkspacePaneLike[] = [];
+    collectVisiblePanesFromLayoutNode(layout.root, panes);
+    const editorPanes = panes.filter((p) => typeof p.id === "string" && p.id !== explorerPaneId);
+
+    // 1. Prioritize the currently focused editor pane
+    if (focusedPaneId && focusedPaneId !== explorerPaneId) {
+      const focusedPane = editorPanes.find((p) => p.id === focusedPaneId);
+      if (focusedPane) {
+        const focusedFile = readFocusedFileFromPane(focusedPane);
+        if (focusedFile) {
+          return {
+            filePath: focusedFile.path,
+            editorFocused: true,
+            selectionKey: `1:${focusedPaneId}:${focusedFile.tabId}:${focusedFile.path}`,
+          };
+        }
+      }
+    }
+
+    // 2. Fallback: another visible non-explorer pane currently displaying a focused file tab
+    for (const pane of editorPanes) {
+      const file = readFocusedFileFromPane(pane);
+      if (file) {
+        const pid = String(pane.id ?? "");
+        return {
+          filePath: file.path,
+          editorFocused: false,
+          selectionKey: `0:${pid}:${file.tabId}:${file.path}`,
+        };
+      }
+    }
+
+    return empty;
+  } catch {
+    return empty;
+  }
+}
+
+const PASEO_WORKSPACE_LAYOUT_STORAGE_KEY = "workspace-layout-state";
+
+/**
+ * Observes Paseo's active editor file tab for `(hostId, workspaceId)` with O(1) idle overhead.
+ * Emits `onActiveFile` initially (if a file tab is open) and whenever the active file path changes
+ * or focus returns from the Explorer sidebar to an open file editor pane.
+ */
+export function subscribeActiveWorkspaceFile(input: {
+  hostId: string;
+  workspaceId: string;
+  onActiveFile(info: { path: string; editorFocused: boolean; selectionKey: string }): void;
+}): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const store = getLocalStorage();
+  if (!store) return () => {};
+
+  let lastRaw: string | null | undefined;
+  let lastPath: string | null = null;
+  let lastEditorFocused = false;
+  let lastSelectionKey = "";
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const checkNow = (forceEmitIfFile = false) => {
+    let raw: string | null = null;
+    try {
+      raw = store.getItem(PASEO_WORKSPACE_LAYOUT_STORAGE_KEY);
+    } catch {
+      return;
+    }
+    if (!forceEmitIfFile && raw === lastRaw) return;
+    lastRaw = raw;
+    const snap = extractActiveFileFromWorkspaceLayoutJson(raw, input.hostId, input.workspaceId);
+    if (!snap.filePath) {
+      lastPath = null;
+      lastEditorFocused = false;
+      lastSelectionKey = "";
+      return;
+    }
+    const pathChanged = snap.filePath !== lastPath;
+    const refocusedEditor = snap.editorFocused && !lastEditorFocused;
+    const keyChanged = snap.selectionKey !== lastSelectionKey;
+    lastPath = snap.filePath;
+    lastEditorFocused = snap.editorFocused;
+    lastSelectionKey = snap.selectionKey;
+    if (forceEmitIfFile || pathChanged || (refocusedEditor && keyChanged)) {
+      input.onActiveFile({
+        path: snap.filePath,
+        editorFocused: snap.editorFocused,
+        selectionKey: snap.selectionKey,
+      });
+    }
+  };
+
+  const scheduleCheck = () => {
+    for (const delayMs of [20, 100]) {
+      const id = setTimeout(() => {
+        pendingTimers.delete(id);
+        checkNow(false);
+      }, delayMs);
+      pendingTimers.add(id);
+    }
+  };
+
+  checkNow(true);
+
+  const doc = (globalThis as { document?: EventTargetLike }).document;
+  const win = globalThis as unknown as EventTargetLike;
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("pointerup", scheduleCheck, true);
+    doc.addEventListener("click", scheduleCheck, true);
+    doc.addEventListener("keyup", scheduleCheck, true);
+  }
+  if (typeof win.addEventListener === "function") {
+    win.addEventListener("focus", scheduleCheck);
+    win.addEventListener("popstate", scheduleCheck);
+    win.addEventListener("storage", scheduleCheck);
+  }
+  const setInt = (globalThis as { setInterval?: (fn: () => void, ms: number) => unknown }).setInterval;
+  const clearInt = (globalThis as { clearInterval?: (id: unknown) => void }).clearInterval;
+  const intervalId = typeof setInt === "function" ? setInt(() => checkNow(false), 400) : null;
+
+  return () => {
+    for (const id of pendingTimers) {
+      clearTimeout(id);
+    }
+    pendingTimers.clear();
+    if (intervalId !== null && typeof clearInt === "function") {
+      clearInt(intervalId);
+    }
+    if (doc && typeof doc.removeEventListener === "function") {
+      doc.removeEventListener("pointerup", scheduleCheck, true);
+      doc.removeEventListener("click", scheduleCheck, true);
+      doc.removeEventListener("keyup", scheduleCheck, true);
+    }
+    if (typeof win.removeEventListener === "function") {
+      win.removeEventListener("focus", scheduleCheck);
+      win.removeEventListener("popstate", scheduleCheck);
+      win.removeEventListener("storage", scheduleCheck);
+    }
+  };
 }

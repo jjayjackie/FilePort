@@ -120,6 +120,8 @@ async function loadClientModules(
     URL,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     crypto: globalThis.crypto,
     ...(options.documentMock ? { document: options.documentMock } : {}),
     ...(options.withLocalStorage
@@ -172,13 +174,17 @@ async function loadClientModules(
             return client;
           },
           useSettings: () => ({ status: "loading" }),
+          useTabState: (_tab: unknown, _schema: unknown, def: unknown) => [def, () => {}],
+          useWorkspace: () => "",
           SettingsCard: () => null,
           SettingsRow: () => null,
           SettingsSection: () => null,
           SettingsSelect: () => null,
           SettingsSwitch: () => null,
           Icon: () => null,
+          FlatList: () => null,
           Loading: () => null,
+          Markdown: () => null,
           Modal: Object.assign(() => null, { Content: () => null }),
           ScrollView: () => null,
           TextInput: () => null,
@@ -2482,4 +2488,244 @@ test("Universal OS clipboard extraction (Win+V screenshots/HTML/text/JSON, macOS
   assert.equal(closedId, "");
   await stagedFile.close();
   assert.equal(closedId, "f".repeat(64));
+});
+
+test("resolveEntryVisual provides distinct extension/folder icons & Paseo-safe SVGs across themes", async () => {
+  const { web } = await loadClientModules();
+
+  const samples: Array<{
+    name: string;
+    kind: "file" | "directory" | "link";
+    expectedKind: string;
+    linkTargetKind?: "file" | "directory";
+  }> = [
+    { name: "client", kind: "directory", expectedKind: "dir-src" },
+    { name: "server", kind: "directory", expectedKind: "dir-server" },
+    { name: "shared", kind: "directory", expectedKind: "dir-shared" },
+    { name: "tests", kind: "directory", expectedKind: "dir-test" },
+    { name: "docs", kind: "directory", expectedKind: "dir-docs" },
+    { name: "scripts", kind: "directory", expectedKind: "dir-config" },
+    { name: "assets", kind: "directory", expectedKind: "dir-assets" },
+    { name: "index.server.ts", kind: "file", expectedKind: "ts" },
+    { name: "index.client.tsx", kind: "file", expectedKind: "tsx" },
+    { name: "eslint.config.mjs", kind: "file", expectedKind: "lint-config" },
+    { name: "package.json", kind: "file", expectedKind: "package-json" },
+    { name: "package-lock.json", kind: "file", expectedKind: "lock" },
+    { name: "tsconfig.json", kind: "file", expectedKind: "tsconfig" },
+    { name: "paseo-plugin.json", kind: "file", expectedKind: "plugin-json" },
+    { name: "README.zh-CN.md", kind: "file", expectedKind: "markdown" },
+    { name: "LICENSE", kind: "file", expectedKind: "license" },
+    { name: "config.yaml", kind: "file", expectedKind: "yaml" },
+    { name: "banner.png", kind: "file", expectedKind: "image" },
+    { name: "deploy.sh", kind: "file", expectedKind: "shell" },
+    { name: "main.py", kind: "file", expectedKind: "python" },
+    { name: "lib.rs", kind: "file", expectedKind: "rust" },
+    { name: "server.go", kind: "file", expectedKind: "go" },
+    { name: "archive.tar.gz", kind: "file", expectedKind: "archive" },
+    { name: "alias-dir", kind: "link", linkTargetKind: "directory", expectedKind: "dir-symlink" },
+  ];
+
+  const distinctDarkColors = new Set<string>();
+  const distinctSvgs = new Set<string>();
+  for (const sample of samples) {
+    assert.equal(web.classifyEntryIconKind(sample), sample.expectedKind);
+    const darkVis = web.resolveEntryVisual(sample, false, "#0d0f12");
+    const lightVis = web.resolveEntryVisual(sample, false, "#ffffff");
+    assert.equal(darkVis.kindKey, sample.expectedKind);
+    assert.notEqual(darkVis.color, lightVis.color, `Expected theme-adapted color for ${sample.name}`);
+    assert.ok(darkVis.icon.svg.startsWith("<svg "));
+    assert.equal(/<(script|style|foreignObject)/i.test(darkVis.icon.svg), false);
+    assert.equal(/\son[a-z]+\s*=|javascript:/i.test(darkVis.icon.svg), false);
+    distinctDarkColors.add(darkVis.color);
+    distinctSvgs.add(darkVis.icon.svg);
+  }
+  assert.ok(distinctDarkColors.size >= 10, "Expected rich multi-color differentiation across entry types");
+  assert.ok(distinctSvgs.size >= 18, "Expected distinct vector glyphs across entry types");
+
+  // Expanded folder SVG differs visually from collapsed folder SVG
+  const closedFolder = web.resolveEntryVisual({ name: "client", kind: "directory" }, false, "#0d0f12");
+  const openFolder = web.resolveEntryVisual({ name: "client", kind: "directory" }, true, "#0d0f12");
+  assert.notEqual(closedFolder.icon.svg, openFolder.icon.svg);
+
+  // Prototype-property folder names must NEVER crash or leak Object.prototype methods!
+  for (const protoName of ["constructor", "__proto__", "toString", "valueOf"]) {
+    const visual = web.resolveEntryVisual({ name: protoName, kind: "directory" }, false, "#0d0f12");
+    assert.equal(visual.kindKey, "dir-default");
+    assert.ok(visual.icon.svg.startsWith("<svg "));
+  }
+
+  // Diff palette adapts cleanly between dark and light themes
+  const darkDiff = web.resolveDiffPalette("#0d0f12");
+  const lightDiff = web.resolveDiffPalette("#ffffff");
+  assert.notEqual(darkDiff.addRowBg, lightDiff.addRowBg);
+});
+
+test("computeVisibleBreadcrumbs keeps current directory visible and collapses middle ancestors into ellipsis", async () => {
+  const { web } = await loadClientModules();
+  const segs = [
+    { label: "/", displayPath: "/", authorized: false },
+    { label: "Users", displayPath: "/Users", authorized: false },
+    { label: "victel", displayPath: "/Users/victel", authorized: false },
+    { label: "Downloads", displayPath: "/Users/victel/Downloads", authorized: true },
+    { label: "File", displayPath: "/Users/victel/Downloads/File", authorized: true },
+  ];
+
+  // Wide bar shows every segment without ellipsis
+  const wide = web.computeVisibleBreadcrumbs(segs, 600);
+  assert.equal(wide.length, 5);
+  assert.equal(wide.some((item) => item.kind === "ellipsis"), false);
+  const wideLast = wide[wide.length - 1];
+  assert.equal(wideLast.kind, "segment");
+  assert.equal(wideLast.segment.label, "File");
+
+  // Narrow sidebar bar collapses middle segments while keeping `File` ALWAYS visible!
+  const narrow = web.computeVisibleBreadcrumbs(segs, 165);
+  const ellipsis = narrow.find((item) => item.kind === "ellipsis");
+  assert.ok(ellipsis && ellipsis.kind === "ellipsis", "Expected middle ellipsis on narrow width");
+  assert.ok(ellipsis.hiddenSegments.length >= 1);
+  const last = narrow[narrow.length - 1];
+  assert.equal(last.kind, "segment");
+  assert.equal(last.segment.label, "File");
+  assert.equal(last.isCurrent, true);
+
+  // Ultra-narrow bar still keeps `…` + current directory cleanly
+  const tiny = web.computeVisibleBreadcrumbs(segs, 85);
+  const tinyLast = tiny[tiny.length - 1];
+  assert.equal(tinyLast.kind, "segment");
+  assert.equal(tinyLast.segment.label, "File");
+});
+
+test("extractActiveFileFromWorkspaceLayoutJson and subscribeActiveWorkspaceFile track Paseo editor tabs accurately", async () => {
+  const docHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+  const docMock = {
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (docHandlers[type] ??= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      docHandlers[type] = (docHandlers[type] ?? []).filter((f) => f !== fn);
+    },
+  };
+  const { web } = await loadClientModules({ withLocalStorage: true, documentMock: docMock });
+
+  assert.equal(
+    web.resolveWorkspaceTabFilePath("client/panel.tsx#L42", "/Users/victel/Downloads/File", "posix"),
+    "/Users/victel/Downloads/File/client/panel.tsx",
+  );
+  assert.equal(
+    web.resolveWorkspaceTabFilePath("docs/report#final.md", "/Users/victel/Downloads/File", "posix"),
+    "/Users/victel/Downloads/File/docs/report#final.md",
+  );
+  assert.equal(
+    web.resolveWorkspaceTabFilePath("docs/report#final.md#L12-L24", "/Users/victel/Downloads/File", "posix"),
+    "/Users/victel/Downloads/File/docs/report#final.md",
+  );
+  assert.equal(
+    web.resolveWorkspaceTabFilePath("/Users/victel/Downloads/File/README.zh-CN.md", "/Users/victel/Downloads/File", "posix"),
+    "/Users/victel/Downloads/File/README.zh-CN.md",
+  );
+  assert.equal(
+    web.resolveWorkspaceTabFilePath("src/index.ts", "C:\\Users\\alice\\repo", "win32"),
+    "C:\\Users\\alice\\repo\\src\\index.ts",
+  );
+
+  const makeLayout = (focusedPaneId: string, mainFocusedTabId: string) =>
+    JSON.stringify({
+      state: {
+        explorerSidebarPaneIdByWorkspace: { "srv_local:wks_1": "pane_explorer" },
+        layoutByWorkspace: {
+          "srv_local:wks_1": {
+            focusedPaneId,
+            root: {
+              kind: "group",
+              group: {
+                id: "g_root",
+                direction: "horizontal",
+                sizes: [0.25, 0.75],
+                children: [
+                  {
+                    kind: "pane",
+                    pane: {
+                      id: "pane_explorer",
+                      tabIds: ["tab_folder"],
+                      focusedTabId: "tab_folder",
+                      tabs: [
+                        {
+                          tabId: "tab_folder",
+                          target: { kind: "plugin", pluginId: "folder", panelId: "browser", context: "workspace" },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    kind: "pane",
+                    pane: {
+                      id: "pane_main",
+                      tabIds: ["tab_1", "tab_2", "tab_chat"],
+                      focusedTabId: mainFocusedTabId,
+                      tabs: [
+                        { tabId: "tab_1", target: { kind: "file", path: "tsconfig.json" } },
+                        { tabId: "tab_2", target: { kind: "file", path: "README.zh-CN.md" } },
+                        { tabId: "tab_chat", target: { kind: "agent", agentId: "agt_1" } },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+      version: 1,
+    });
+
+  // Direct parsing: active editor tab `README.zh-CN.md`
+  const snap1 = web.extractActiveFileFromWorkspaceLayoutJson(makeLayout("pane_main", "tab_2"), "srv_local", "wks_1");
+  assert.equal(snap1.filePath, "README.zh-CN.md");
+  assert.equal(snap1.editorFocused, true);
+
+  // Explorer sidebar focused: still resolves the open editor pane's focused file tab with editorFocused=false
+  const snap2 = web.extractActiveFileFromWorkspaceLayoutJson(makeLayout("pane_explorer", "tab_2"), "srv_local", "wks_1");
+  assert.equal(snap2.filePath, "README.zh-CN.md");
+  assert.equal(snap2.editorFocused, false);
+
+  // Non-file tab focused in main pane -> returns null
+  const snap3 = web.extractActiveFileFromWorkspaceLayoutJson(makeLayout("pane_main", "tab_chat"), "srv_local", "wks_1");
+  assert.equal(snap3.filePath, null);
+});
+
+test("buildAlignedDiffRows pairs modifications side-by-side, computes inline spans, and collapses unchanged blocks", async () => {
+  const { editor } = await loadClientModules();
+
+  const span = editor.computeInlineChangeSpan("const version = '0.1.0';", "const version = '0.2.0';");
+  assert.ok(span);
+  assert.equal("const version = '0.1.0';".slice(span.prefixLen, span.leftChangeEnd), "1");
+  assert.equal("const version = '0.2.0';".slice(span.prefixLen, span.rightChangeEnd), "2");
+
+  const leftLines = Array.from({ length: 25 }, (_, i) => `line ${i + 1}`);
+  const rightLines = [...leftLines];
+  rightLines[2] = "line 3 UPDATED";
+  rightLines[22] = "line 23 CHANGED";
+
+  const diff = editor.computeLineDiff(leftLines.join("\n"), rightLines.join("\n"));
+  const collapsed = editor.buildAlignedDiffRows(diff, { collapseUnchanged: true, contextLines: 2 });
+  assert.equal(collapsed.hunkCount, 2);
+  assert.equal(collapsed.added, 2);
+  assert.equal(collapsed.removed, 2);
+  const collapsedRow = collapsed.rows.find((r) => r.kind === "collapsed");
+  assert.ok(collapsedRow && collapsedRow.kind === "collapsed");
+  assert.ok(collapsedRow.hiddenCount >= 10);
+
+  // Expanding that specific collapsed block reveals its hidden lines
+  const expanded = editor.buildAlignedDiffRows(diff, {
+    collapseUnchanged: true,
+    contextLines: 2,
+    expandedBlocks: new Set([collapsedRow.blockId]),
+  });
+  assert.equal(
+    expanded.rows.some((r) => r.kind === "collapsed" && r.blockId === collapsedRow.blockId),
+    false,
+  );
+  const changeRows = expanded.rows.filter((r) => r.kind === "change");
+  assert.equal(changeRows.length, 2);
+  assert.ok(changeRows[0].kind === "change" && changeRows[0].left && changeRows[0].right && changeRows[0].inlineSpan);
 });

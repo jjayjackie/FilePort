@@ -346,6 +346,7 @@ export class FilePortService {
     this.jobs.dispose();
     await this.transfers.dispose();
     this.journal.dispose();
+    this.mappings.dispose();
     this.roots.dispose();
   }
 }

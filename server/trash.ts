@@ -1540,7 +1540,7 @@ export class TrashService {
 
     if (sameVolume) {
       if (input.exclusivePrivateDestParent) {
-        // Parent dir was exclusively created by Vela (`0700`); single atomic rename preserves all inodes & metadata!
+        // Parent dir was exclusively created by Folder (`0700`); single atomic rename preserves all inodes & metadata!
         await rename(input.sourcePath, input.destPath);
         await syncDirectory(dirname(input.destPath)).catch(() => {});
         await syncDirectory(dirname(input.sourcePath)).catch(() => {});

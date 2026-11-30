@@ -512,6 +512,7 @@ export class FilesystemService {
     if (!st || !st.isDirectory()) {
       return { status: "not_found", reason: "Target is not a directory" };
     }
+    await this.roots.syncPersistedGrantsIfChanged();
     const authorizingRoot = this.roots.findAuthorizingRoot(session, canonical);
     if (!authorizingRoot) {
       return {

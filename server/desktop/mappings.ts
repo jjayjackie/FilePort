@@ -2,7 +2,17 @@ import { join } from "node:path";
 import { z } from "zod";
 import { isAbsolutePathForFlavor, normalizePrefixPath } from "../../shared/frames";
 import { MountMappingSchema, type MountMapping } from "../../shared/schemas";
-import { ensurePrivateDir, KeyedMutex, readPrivateJson, sha256Hex, writePrivateJsonAtomic } from "../storage";
+import {
+  ensurePrivateDir,
+  KeyedMutex,
+  randomCap,
+  readPrivateJson,
+  sha256Hex,
+  withPrivateFileLock,
+  writePrivateJsonAtomic,
+} from "../storage";
+
+const ACTIVE_MAPPING_WORKERS = new Set<string>();
 
 const MappingsFileV2Schema = z.strictObject({
   version: z.literal(2),
@@ -29,6 +39,8 @@ const MappingsFileLegacyV1Schema = z.strictObject({
 export class MountMappingStore {
   private readonly dataDir: string;
   private readonly filePath: string;
+  private readonly lockPath: string;
+  private readonly workerId = randomCap();
   private readonly mutex = new KeyedMutex();
   private counter = 0;
   private revision = "rev-0-empty";
@@ -41,6 +53,12 @@ export class MountMappingStore {
   ) {
     this.dataDir = dataDir;
     this.filePath = join(dataDir, "mount-mappings.json");
+    this.lockPath = join(dataDir, ".mount-mappings.lock");
+    ACTIVE_MAPPING_WORKERS.add(this.workerId);
+  }
+
+  dispose(): void {
+    ACTIVE_MAPPING_WORKERS.delete(this.workerId);
   }
 
   async ensureLoaded(): Promise<void> {
@@ -55,9 +73,20 @@ export class MountMappingStore {
 
   private async loadInternal(): Promise<void> {
     await ensurePrivateDir(this.dataDir);
+    await withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_MAPPING_WORKERS, async () => {
+      await this.reloadFromDiskLocked();
+    });
+  }
+
+  private async reloadFromDiskLocked(): Promise<void> {
     // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY for ENOENT).
     const raw = await readPrivateJson<unknown>(this.filePath);
-    if (raw === null) return;
+    if (raw === null) {
+      this.counter = 0;
+      this.revision = "rev-0-empty";
+      this.mappings = [];
+      return;
+    }
 
     const parsedV2 = MappingsFileV2Schema.safeParse(raw);
     if (parsedV2.success) {
@@ -113,7 +142,12 @@ export class MountMappingStore {
 
   async list(): Promise<{ revision: string; mappings: MountMapping[] }> {
     await this.ensureLoaded();
-    return { revision: this.revision, mappings: [...this.mappings] };
+    return this.mutex.run("mappings", async () => {
+      await withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_MAPPING_WORKERS, async () => {
+        await this.reloadFromDiskLocked();
+      });
+      return { revision: this.revision, mappings: [...this.mappings] };
+    });
   }
 
   async save(
@@ -134,34 +168,37 @@ export class MountMappingStore {
       throw new Error(`Local mount prefix must be a valid absolute ${localFlavor} path`);
     }
 
-    return this.mutex.run("mappings", async () => {
-      if (expectedRevision !== this.revision) {
+    return this.mutex.run("mappings", async () =>
+      withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_MAPPING_WORKERS, async () => {
+        await this.reloadFromDiskLocked();
+        if (expectedRevision !== this.revision) {
+          return {
+            status: "conflict" as const,
+            revision: this.revision,
+            mappings: [...this.mappings],
+            error: "Mount mappings changed on disk; reload and retry",
+          };
+        }
+        const normalized: MountMapping = {
+          ...inputMapping,
+          remotePrefix: normalizePrefixPath(inputMapping.remotePrefix, inputMapping.remoteFlavor),
+          localPrefix: normalizePrefixPath(inputMapping.localPrefix, localFlavor),
+        };
+        const nextMappings = [...this.mappings];
+        const idx = nextMappings.findIndex((item) => item.id === normalized.id);
+        if (idx >= 0) {
+          nextMappings[idx] = normalized;
+        } else {
+          nextMappings.push(normalized);
+        }
+        await this.commitNextState(nextMappings);
         return {
-          status: "conflict",
+          status: "saved" as const,
           revision: this.revision,
           mappings: [...this.mappings],
-          error: "Mount mappings changed on disk; reload and retry",
         };
-      }
-      const normalized: MountMapping = {
-        ...inputMapping,
-        remotePrefix: normalizePrefixPath(inputMapping.remotePrefix, inputMapping.remoteFlavor),
-        localPrefix: normalizePrefixPath(inputMapping.localPrefix, localFlavor),
-      };
-      const nextMappings = [...this.mappings];
-      const idx = nextMappings.findIndex((item) => item.id === normalized.id);
-      if (idx >= 0) {
-        nextMappings[idx] = normalized;
-      } else {
-        nextMappings.push(normalized);
-      }
-      await this.commitNextState(nextMappings);
-      return {
-        status: "saved",
-        revision: this.revision,
-        mappings: [...this.mappings],
-      };
-    });
+      }),
+    );
   }
 
   async remove(
@@ -174,24 +211,27 @@ export class MountMappingStore {
     error?: string;
   }> {
     await this.ensureLoaded();
-    return this.mutex.run("mappings", async () => {
-      if (expectedRevision !== this.revision) {
+    return this.mutex.run("mappings", async () =>
+      withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_MAPPING_WORKERS, async () => {
+        await this.reloadFromDiskLocked();
+        if (expectedRevision !== this.revision) {
+          return {
+            status: "conflict" as const,
+            revision: this.revision,
+            mappings: [...this.mappings],
+            error: "Mount mappings changed on disk; reload and retry",
+          };
+        }
+        const nextMappings = this.mappings.filter((item) => item.id !== mappingId);
+        if (nextMappings.length !== this.mappings.length) {
+          await this.commitNextState(nextMappings);
+        }
         return {
-          status: "conflict",
+          status: "saved" as const,
           revision: this.revision,
           mappings: [...this.mappings],
-          error: "Mount mappings changed on disk; reload and retry",
         };
-      }
-      const nextMappings = this.mappings.filter((item) => item.id !== mappingId);
-      if (nextMappings.length !== this.mappings.length) {
-        await this.commitNextState(nextMappings);
-      }
-      return {
-        status: "saved",
-        revision: this.revision,
-        mappings: [...this.mappings],
-      };
-    });
+      }),
+    );
   }
 }

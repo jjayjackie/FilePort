@@ -1182,7 +1182,7 @@ function createZeroInstallBridge(
           handle = await api.terminals.create({
             workspaceId: fullState.workspaceId,
             cwd: fullState.cwd,
-            name: "Vela ClipRead",
+            name: "Folder ClipRead",
             command: cmd,
             args: cmdArgs,
             size: { rows: 64, cols: 512 },
@@ -1490,7 +1490,7 @@ function createZeroInstallBridge(
             const h = await api.terminals.create({
               workspaceId: fullState.workspaceId,
               cwd: fullState.cwd,
-              name: "Vela ClipStream",
+              name: "Folder ClipStream",
               command: cmd,
               args: cmdArgs,
               size: { rows: 64, cols: 512 },

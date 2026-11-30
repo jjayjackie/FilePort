@@ -275,11 +275,11 @@ try {
   });
   assert.equal(resolved.status, "ok");
 
-  // Confirm Paseo v0.18.1 `require`-only bundle factory used stable `$PASEO_HOME/plugin-data/vela`!
+  // Confirm Paseo v0.18.1 `require`-only bundle factory used stable `$PASEO_HOME/plugin-data/folder`!
   const { stat } = await import("node:fs/promises");
-  const expectedStableDataDir = join(tempPaseoHome, "plugin-data", "vela");
+  const expectedStableDataDir = join(tempPaseoHome, "plugin-data", "folder");
   const stableStat = await stat(expectedStableDataDir);
-  assert.equal(stableStat.isDirectory(), true, "Expected stable $PASEO_HOME/plugin-data/vela store");
+  assert.equal(stableStat.isDirectory(), true, "Expected stable $PASEO_HOME/plugin-data/folder store");
 } finally {
   if (typeof serverDispose === "function") {
     await serverDispose();
@@ -438,15 +438,21 @@ const clientDispose = clientContribute({
   },
 });
 
-assert.equal(registeredPanels.length, 1, "Only Vela Explorer panel should be registered (native Paseo editor opens files)");
+assert.equal(
+  registeredPanels.length,
+  2,
+  "Folder Explorer panel and full-tab Folder Compare panel should be registered (native Paseo editor still opens regular files)",
+);
 assert.equal(registeredPanels[0].id, "browser");
 assert.deepEqual(Array.from(registeredPanels[0].locations), ["explorer", "workspace"]);
+assert.equal(registeredPanels[1].id, "compare");
+assert.deepEqual(Array.from(registeredPanels[1].locations), ["workspace"]);
 assert.equal(registeredScreens.length, 0, "Zero standalone plugin screens (no pairing/Connections jump!)");
 assert.equal(registeredSidebarItems.length, 0, "Zero global sidebar items");
 assert.equal(registeredSettings.length, 1);
 assert.equal(registeredSettings[0].id, "settings");
 assert.equal(registeredCommands.length, 1);
-assert.equal(registeredCommands[0].id, "open-vela-explorer");
+assert.equal(registeredCommands[0].id, "open-folder-explorer");
 
 // Exercise the REAL registered zero-pairing Desktop RPC Bridge from index.client.tsx!
 const desktopRegistry = clientSandbox.__filePortDesktopBridgeV2__;

@@ -383,6 +383,7 @@ export class JobManager {
     session: string;
     sourceSession?: string;
     entries: string[];
+    expectedRevs?: string[];
     destination: string;
     policy: ConflictPolicy;
     op: string;
@@ -421,6 +422,7 @@ export class JobManager {
       sourcePaths: sourcePathsForHash,
       destDir,
       policy: input.policy,
+      ...(input.expectedRevs ? { expectedRevs: input.expectedRevs } : {}),
     });
     const rawRequestHash = this.journal.hashRequest(`job.${input.mode}.raw`, {
       workspacePath: destResolved.session.workspaceGrant.canonicalPath,
@@ -428,6 +430,7 @@ export class JobManager {
       entries: input.entries,
       destination: input.destination,
       policy: input.policy,
+      ...(input.expectedRevs ? { expectedRevs: input.expectedRevs } : {}),
     });
 
     const admitted = await this.mutex.run(`op:${input.op}`, async (): Promise<{
@@ -666,7 +669,24 @@ export class JobManager {
             continue;
           }
 
-          await this.fsService.targetMutex.run(`entry:${destDir}:${sourceName}`, async () => {
+          const itemExpectedRev =
+            input.mode === "move" && input.expectedRevs && itemIndex - 1 < input.expectedRevs.length
+              ? input.expectedRevs[itemIndex - 1]
+              : undefined;
+
+          const destLockKey = `entry:${destDir}:${sourceName}`;
+          const sourceLockKey = `entry:${sourceParentDir}:${sourceName}`;
+          const runWithOrderedEntryLocks = async (fn: () => Promise<void>): Promise<void> => {
+            if (input.mode === "move" && sourceLockKey !== destLockKey) {
+              const [firstKey, secondKey] =
+                sourceLockKey < destLockKey ? [sourceLockKey, destLockKey] : [destLockKey, sourceLockKey];
+              await this.fsService.targetMutex.run(firstKey, () => this.fsService.targetMutex.run(secondKey, fn));
+              return;
+            }
+            await this.fsService.targetMutex.run(destLockKey, fn);
+          };
+
+          await runWithOrderedEntryLocks(async () => {
             if (controller.signal.aborted) return;
             await this.roots.assertConfinedNoSymlinkAncestors(session, destDir);
             if (!this.roots.hasWriteAccess(session, destDir)) {
@@ -680,6 +700,24 @@ export class JobManager {
               );
               controller.abort();
               return;
+            }
+            if (itemExpectedRev) {
+              const liveSrcStat = await statOptional(sourcePath);
+              if (!liveSrcStat) {
+                job.conflicts.push(makeConflict({ code: "not_found", message: `Source entry missing: ${sourceName}` }));
+                return;
+              }
+              if (formatRevision(liveSrcStat) !== itemExpectedRev) {
+                job.conflicts.push(
+                  makeConflict({
+                    code: "revision_mismatch",
+                    message: `Source entry changed since it was cut: ${sourceName}`,
+                    affectedNames: [sourceName],
+                    affectedCount: 1,
+                  }),
+                );
+                return;
+              }
             }
 
             const decision = await this.fsService.resolveDestinationForPolicy({
@@ -913,6 +951,7 @@ export class JobManager {
                       // Isolate source before link+unlink so a competing save at sourcePath can NEVER be unlinked!
                       const pub = await moveFileSameVolumeIsolated(sourcePath, decision.destPath, {
                         expectedSrcStat: srcStat,
+                        expectedRev: itemExpectedRev ?? formatRevision(srcStat),
                         mode: Number(srcStat.mode) & 0o7777,
                         checkAuthority: () =>
                           !controller.signal.aborted &&
@@ -1046,6 +1085,21 @@ export class JobManager {
                       return;
                     }
                     const code = (error as NodeJS.ErrnoException)?.code;
+                    if (code === "REVISION_MISMATCH") {
+                      await restoreDisplacedBackupIfNeeded();
+                      job.conflicts.push(
+                        makeConflict({
+                          code: "revision_mismatch",
+                          message:
+                            error instanceof Error
+                              ? error.message
+                              : `Source entry changed concurrently before move: ${sourceName}`,
+                          affectedNames: [sourceName],
+                          affectedCount: 1,
+                        }),
+                      );
+                      return;
+                    }
                     if (code === "EEXIST") {
                       await restoreDisplacedBackupIfNeeded();
                       job.conflicts.push(
@@ -1687,7 +1741,7 @@ export class JobManager {
         status: job.status,
         scannedCount: job.scannedCount,
         processedCount: job.processedCount,
-        totalCount: job.totalCount,
+        totalCount: job.searchHits.length,
         truncated: job.truncated,
         searchHits: slice,
         nextCursor,

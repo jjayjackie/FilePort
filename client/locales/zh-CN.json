@@ -14,11 +14,11 @@
     "other": "特殊链接"
   },
   "app": {
-    "name": "Vela",
-    "panelTitle": "Vela",
-    "editorTitle": "Vela 文件对比",
-    "settingsTitle": "Vela",
-    "openInExplorer": "在资源管理器侧栏打开 Vela"
+    "name": "Folder",
+    "panelTitle": "Folder",
+    "editorTitle": "Folder 文件对比",
+    "settingsTitle": "Folder",
+    "openInExplorer": "在资源管理器侧栏打开 Folder"
   },
   "nav": {
     "up": "返回上一级目录",
@@ -38,7 +38,9 @@
     "grantRead": "仅授权只读",
     "grantReadWrite": "授权读写",
     "readOnlyBadge": "只读",
-    "readWriteBadge": "读写"
+    "readWriteBadge": "读写",
+    "pathInputPlaceholder": "输入目标路径并按回车跳转…",
+    "goToPath": "跳转到路径"
   },
   "toolbar": {
     "uploadFiles": "上传文件",
@@ -47,6 +49,10 @@
     "newFolder": "新建文件夹",
     "showHidden": "显示隐藏文件",
     "hideHidden": "隐藏点文件",
+    "autoRevealOn": "自动跟随当前打开文件（已开启）",
+    "autoRevealOff": "自动跟随当前打开文件（已关闭）",
+    "editPath": "编辑路径",
+    "collapsedParents": "查看已折叠的上级目录",
     "filterPlaceholder": "过滤当前目录（/）…",
     "searchRecursive": "在目录下递归搜索",
     "searchPlaceholder": "按文件名递归搜索…",
@@ -88,14 +94,29 @@
   },
   "editor": {
     "emptyTitle": "尚未打开文件",
-    "emptyHint": "在 Vela 文件树中双击任意文件，或右键点击「在侧边打开」。",
+    "emptyHint": "在 Folder 文件树中双击任意文件，或右键点击「在侧边打开」。",
     "save": "保存",
     "saved": "文件已保存",
     "saveFailed": "无法保存文件。",
     "viewText": "文本",
     "viewHex": "十六进制",
     "truncatedReadOnly": "文件超过 1 MiB 在线编辑上限，当前以只读预览模式显示。",
-    "compareTitle": "文件对比：{{left}} ↔ {{right}}"
+    "compareTitle": "文件对比：{{left}} ↔ {{right}}",
+    "emptyCompareTitle": "尚未选择要对比的文件",
+    "emptyCompareHint": "在 Folder 文件树中右键第一个文件点击「选择以进行比较」，再右键第二个文件点击「与所选文件进行比较」。",
+    "splitView": "并排视图",
+    "unifiedView": "统一视图",
+    "collapseUnchanged": "折叠未变更行",
+    "expandUnchanged": "展开全部行",
+    "hiddenLines": "展开 {{count}} 行未变更代码",
+    "prevChange": "上一处差异",
+    "nextChange": "下一处差异",
+    "swapSides": "交换左右文件",
+    "identicalTitle": "两个文件内容完全一致",
+    "identicalHint": "未检测到任何行级差异。",
+    "changesCount": "{{count}} 处变更",
+    "openLeftNative": "在标签页中打开左侧文件",
+    "openRightNative": "在标签页中打开右侧文件"
   },
   "transfer": {
     "dropOverlayTitle": "松开鼠标即可上传文件或文件夹",
@@ -204,6 +225,8 @@
     "preferredTerminal": "首选外部终端",
     "deviceSection": "文件树偏好设置",
     "showHiddenDefault": "默认显示隐藏文件",
+    "autoRevealActiveFile": "自动跟随聚焦当前打开的文件",
+    "autoRevealActiveFileHint": "切换 Paseo 编辑器标签页时，Folder 自动定位并高亮对应的文件。",
     "rememberRecents": "在本设备记住最近访问路径",
     "showPreviewOnWide": "宽屏布局显示右侧属性预览栏",
     "preferredDesktopHost": "本机桌面主机（用于资源管理器/外部终端）",

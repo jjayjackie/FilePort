@@ -35,11 +35,12 @@ import {
   sessionOpen,
   trashPut,
 } from "../shared/contracts";
-import { formatByteSize, formatNativeFileMarkdownLink } from "../shared/frames";
+import { dirnameForFlavor, formatByteSize, formatNativeFileMarkdownLink, matchRemotePrefix } from "../shared/frames";
 import {
   DEFAULT_PANEL_TAB_STATE,
   deviceSettingsDefinition,
   PanelTabStateSchema,
+  type BreadcrumbSegment,
   type DesktopActionKind,
   type DesktopCandidate,
   type DirectoryContext,
@@ -63,7 +64,7 @@ import {
 } from "./actions";
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
-import { FileCompareModal } from "./editor";
+import { setSharedCompareSource, setWorkspaceCompareRequest, useSharedCompareSource } from "./editor";
 import { autoMaterializeMountMappings, resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
 import { executeCrossHostEntryTransfer, StagedClipboardBrowserFile, useTransferQueue } from "./transfers";
@@ -81,10 +82,12 @@ import {
   acquireSaveTargetOnGesture,
   attachContainerContextMenu,
   attachDropAndPasteTarget,
+  attachElementTitle,
   attachPanelContextMenuGuard,
   attachRowWebHandlers,
   attachTreeKeyboardHandler,
   canDropInternalPayload,
+  computeVisibleBreadcrumbs,
   detectClientMacLike,
   extractHtmlDataImageItem,
   findDesktopHostBridgeById,
@@ -96,7 +99,11 @@ import {
   readAsyncSystemClipboard,
   readStoredJson,
   rememberHostCapabilitiesMeta,
+  resolveEntryVisual,
+  resolveWorkspaceTabFilePath,
+  scrollElementIntoViewNearest,
   setSharedFileClipboard,
+  subscribeActiveWorkspaceFile,
   subscribeSharedFileClipboard,
   subscribeWorkspaceFsMutated,
   syncSystemClipboardText,
@@ -130,7 +137,11 @@ interface ExpandedDirBranch {
   dirCap: string;
   displayPath: string;
   loading: boolean;
+  loadingMore?: boolean;
   items: FileEntry[];
+  nextCursor: string | null;
+  branchGen: number;
+  querySig: string;
 }
 
 interface InlineCreateState {
@@ -177,24 +188,48 @@ type VisibleTreeNode =
       kind: "loading";
       key: string;
       depth: number;
+    }
+  | {
+      kind: "load-more-branch";
+      key: string;
+      dirPath: string;
+      dirCap: string;
+      cursor: string;
+      depth: number;
+      loading: boolean;
     };
 
 function isFolderLikeEntry(entry: FileEntry): boolean {
   return entry.kind === "directory" || (entry.kind === "link" && entry.linkTargetKind === "directory");
 }
 
-function entryIconName(entry: FileEntry, expanded = false): string {
-  if (entry.kind === "directory") return expanded ? "FolderOpen" : "Folder";
-  if (entry.kind === "link") {
-    return entry.linkTargetKind === "directory" ? "FolderSymlink" : "Link2";
-  }
-  const lower = entry.name.toLowerCase();
-  if (/\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|cc|h|hpp|s|asm|sh|zsh)$/.test(lower)) return "FileCode2";
-  if (/\.(json|yaml|yml|toml|ini|env|xml)$/.test(lower)) return "FileJson";
-  if (/\.(md|mdx|txt|rst|used|log)$/.test(lower)) return "FileText";
-  if (/\.(png|jpg|jpeg|webp|gif|svg|ico)$/.test(lower)) return "FileImage";
-  if (/\.(zip|tar|gz|tgz|bz2|xz|7z)$/.test(lower)) return "FileArchive";
-  return "File";
+function TreeIndentGuides({ depth, borderColor }: { depth: number; borderColor: string }) {
+  if (depth <= 0) return null;
+  const cols: number[] = [];
+  for (let i = 0; i < depth; i += 1) cols.push(i);
+  return (
+    <View style={{ flexDirection: "row", alignSelf: "stretch" }}>
+      {cols.map((i) => (
+        <View
+          key={i}
+          style={{
+            width: 14,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <View
+            style={{
+              width: 1,
+              flex: 1,
+              backgroundColor: borderColor,
+              opacity: 0.45,
+            }}
+          />
+        </View>
+      ))}
+    </View>
+  );
 }
 
 function formatShortDate(iso: string): string {
@@ -215,6 +250,8 @@ function linkKindLabelKey(kind: LinkTargetKind): `linkKind.${LinkTargetKind}` {
 function InlineNameRow({
   depth,
   icon,
+  svgIcon,
+  iconColor,
   initialValue,
   placeholder,
   theme,
@@ -222,7 +259,9 @@ function InlineNameRow({
   onCancel,
 }: {
   depth: number;
-  icon: string;
+  icon?: string;
+  svgIcon?: { svg: string };
+  iconColor?: string;
   initialValue: string;
   placeholder: string;
   theme: PluginWorkspacePanelProps["theme"];
@@ -249,17 +288,24 @@ function InlineNameRow({
     <View
       style={{
         height: 28,
+        marginHorizontal: 4,
+        borderRadius: 5,
         flexDirection: "row",
         alignItems: "center",
-        paddingLeft: 8 + depth * 14,
-        paddingRight: 8,
+        paddingLeft: 6,
+        paddingRight: 6,
         gap: 6,
         backgroundColor: c.surface2,
-        borderLeftWidth: 2,
-        borderLeftColor: c.accent,
+        borderWidth: 1,
+        borderColor: c.accent,
       }}
     >
-      <Icon name={icon} size={14} color={c.accent} />
+      <TreeIndentGuides depth={depth} borderColor={c.border} />
+      {svgIcon ? (
+        <Icon icon={svgIcon} size={15} color={iconColor ?? c.accent} />
+      ) : (
+        <Icon name={icon ?? "File"} size={14} color={iconColor ?? c.accent} />
+      )}
       <TextInput
         value={draft}
         onChangeText={setDraft}
@@ -273,12 +319,12 @@ function InlineNameRow({
         }}
         style={{
           flex: 1,
-          height: 22,
+          height: 21,
           paddingHorizontal: 6,
           paddingVertical: 1,
           borderWidth: 1,
-          borderColor: c.accent,
-          borderRadius: 3,
+          borderColor: c.border,
+          borderRadius: 4,
           color: c.foreground,
           backgroundColor: c.surface0,
           fontSize: 12,
@@ -311,6 +357,7 @@ function InlineNameRow({
 
 function UpDropRow({
   label,
+  parentHint,
   lockedLabel,
   locked,
   compact,
@@ -321,6 +368,7 @@ function UpDropRow({
   canAcceptInternalDrop,
 }: {
   label: string;
+  parentHint?: string;
   lockedLabel: string;
   locked: boolean;
   compact: boolean;
@@ -333,39 +381,48 @@ function UpDropRow({
   const c = theme.colors;
   const tx = useText(theme);
   const rowRef = useRef<unknown>(null);
+  const [hovered, setHovered] = useState(false);
   const handlersRef = useRef({ onDragHoverChange, canAcceptInternalDrop });
   handlersRef.current = { onDragHoverChange, canAcceptInternalDrop };
   const hasDrop = Boolean(onDragHoverChange);
 
   useEffect(() => {
-    if (!hasDrop) return () => {};
     return attachRowWebHandlers(rowRef.current, {
-      onDragHoverChange: (hovered) => handlersRef.current.onDragHoverChange?.(hovered),
-      canAcceptInternalDrop: (payload) => handlersRef.current.canAcceptInternalDrop?.(payload) ?? true,
+      onHoverChange: setHovered,
+      onDragHoverChange: hasDrop ? (h) => handlersRef.current.onDragHoverChange?.(h) : undefined,
+      canAcceptInternalDrop: hasDrop
+        ? (payload) => handlersRef.current.canAcceptInternalDrop?.(payload) ?? true
+        : undefined,
     });
   }, [hasDrop]);
 
   return (
-    <View ref={rowRef as never}>
+    <View ref={rowRef as never} style={{ marginHorizontal: 4, marginTop: 3, marginBottom: 2 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label}
         onPress={onPress}
         style={({ pressed }) => ({
-          height: compact ? 38 : 26,
+          height: compact ? 34 : 24,
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: 10,
+          paddingHorizontal: 8,
           gap: 7,
-          borderLeftWidth: 2,
-          borderLeftColor: dropHovered ? c.accent : "transparent",
-          backgroundColor: dropHovered ? c.surface2 : pressed ? c.surface1 : "transparent",
-          borderBottomWidth: 1,
-          borderBottomColor: c.border,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: dropHovered ? c.accent : "transparent",
+          backgroundColor: dropHovered ? c.surface2 : hovered || pressed ? c.surface1 : "transparent",
         })}
       >
         <Icon name="CornerLeftUp" size={13} color={c.accent} />
-        <Text style={[tx.body, { color: c.foregroundMuted, fontWeight: "600" }]}>{label}</Text>
+        <Text numberOfLines={1} style={[tx.body, { color: c.foregroundMuted, fontWeight: "600", flex: 1 }]}>
+          {label}
+        </Text>
+        {parentHint ? (
+          <Text numberOfLines={1} style={[tx.monoMuted, { maxWidth: 110, opacity: 0.7 }]}>
+            {parentHint}
+          </Text>
+        ) : null}
         {locked ? <Badge theme={theme} label={lockedLabel} icon="Lock" tone="warning" /> : null}
       </Pressable>
     </View>
@@ -378,6 +435,8 @@ function TreeRow({
   isFolderLike,
   isExpanded,
   selected,
+  isCompareSource,
+  scrollIntoViewSeq,
   dropHovered,
   compact,
   showColumns,
@@ -397,6 +456,8 @@ function TreeRow({
   isFolderLike: boolean;
   isExpanded: boolean;
   selected: boolean;
+  isCompareSource?: boolean;
+  scrollIntoViewSeq?: number;
   dropHovered: boolean;
   compact: boolean;
   showColumns: boolean;
@@ -417,6 +478,10 @@ function TreeRow({
   const lastTapRef = useRef<number>(0);
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const visual = useMemo(
+    () => resolveEntryVisual(entry, isExpanded, c.surface0),
+    [c.surface0, entry, isExpanded],
+  );
 
   const handlersRef = useRef({
     onSelect,
@@ -436,6 +501,7 @@ function TreeRow({
   const isDropTarget = Boolean(onDragHoverChange);
 
   useEffect(() => {
+    attachElementTitle(rowRef.current, entry.displayPath);
     return attachRowWebHandlers(rowRef.current, {
       onContextMenu: (coords) => {
         handlersRef.current.onSelect();
@@ -451,7 +517,15 @@ function TreeRow({
         ? (payload) => handlersRef.current.canAcceptInternalDrop?.(payload) ?? true
         : undefined,
     });
-  }, [isDraggable, isDropTarget]);
+  }, [entry.displayPath, isDraggable, isDropTarget]);
+
+  useEffect(() => {
+    if (!scrollIntoViewSeq || !selected) return;
+    const timer = setTimeout(() => {
+      scrollElementIntoViewNearest(rowRef.current);
+    }, 16);
+    return () => clearTimeout(timer);
+  }, [scrollIntoViewSeq, selected]);
 
   const handlePress = () => {
     const now = Date.now();
@@ -474,7 +548,7 @@ function TreeRow({
   };
 
   return (
-    <View ref={rowRef as never}>
+    <View ref={rowRef as never} style={{ marginHorizontal: 4, marginVertical: 0.5 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={entry.name}
@@ -484,15 +558,16 @@ function TreeRow({
           onOpenMenuAt();
         }}
         style={({ pressed }) => ({
-          height: compact ? 38 : 26,
+          height: compact ? 36 : 26,
           flexDirection: "row",
           alignItems: "center",
-          paddingLeft: 6 + depth * 14,
-          paddingRight: 8,
+          paddingLeft: 4,
+          paddingRight: 6,
           gap: 5,
-          opacity: dragging ? 0.55 : 1,
-          borderLeftWidth: 2,
-          borderLeftColor: dropHovered || selected ? c.accent : "transparent",
+          borderRadius: 5,
+          opacity: dragging ? 0.5 : entry.hidden ? 0.78 : 1,
+          borderWidth: 1,
+          borderColor: dropHovered ? c.accent : selected ? c.border : "transparent",
           backgroundColor: dropHovered
             ? c.surface2
             : selected
@@ -502,6 +577,16 @@ function TreeRow({
                 : "transparent",
         })}
       >
+        <View
+          style={{
+            width: 2,
+            height: 14,
+            borderRadius: 1,
+            backgroundColor: dropHovered || selected ? c.accent : "transparent",
+            marginRight: 1,
+          }}
+        />
+        <TreeIndentGuides depth={depth} borderColor={c.border} />
         <View style={{ width: 14, alignItems: "center", justifyContent: "center" }}>
           {isFolderLike && onToggleExpand ? (
             <Icon
@@ -511,22 +596,21 @@ function TreeRow({
             />
           ) : null}
         </View>
-        <Icon
-          name={entryIconName(entry, isExpanded)}
-          size={14}
-          color={entry.kind === "directory" ? c.accent : entry.hidden ? c.foregroundMuted : c.foreground}
-        />
+        <Icon icon={visual.icon} size={15} color={visual.color} />
         <Text
           numberOfLines={1}
           style={{
             flex: 1,
             color: entry.hidden ? c.foregroundMuted : c.foreground,
-            fontSize: 12,
-            fontWeight: entry.kind === "directory" ? "600" : "400",
+            fontSize: 12.5,
+            fontWeight: entry.kind === "directory" ? "500" : selected ? "500" : "400",
           }}
         >
           {entry.name}
         </Text>
+        {isCompareSource ? (
+          <Icon name="GitCompare" size={12} color={c.accent} />
+        ) : null}
         {entry.kind === "link" && entry.linkTargetKind ? (
           <Badge
             theme={theme}
@@ -570,7 +654,8 @@ export function FilePortPanel({
   layout,
   workspaceId,
   tab,
-}: PluginWorkspacePanelProps) {
+  onOpenComparePanel,
+}: PluginWorkspacePanelProps & { onOpenComparePanel?: () => void }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const tx = useText(theme);
@@ -614,6 +699,7 @@ export function FilePortPanel({
   const prefSortDirection: SortDirection = prefsReady ? devicePrefs.values.sortDirection : "asc";
   const prefRememberRecents = prefsReady ? devicePrefs.values.rememberRecentPaths : true;
   const prefShowPreviewWide = !prefsReady || devicePrefs.values.showPreviewPaneOnWide;
+  const prefAutoReveal = prefsReady ? devicePrefs.values.autoRevealActiveFile : true;
   const preferredDesktopHostId = prefsReady ? devicePrefs.values.preferredDesktopHostId.trim() : "";
 
   // Panel layout bounds (used for responsive columns AND floating menu clamping)
@@ -640,6 +726,9 @@ export function FilePortPanel({
   const mountedRef = useRef(true);
   const activeSessionRef = useRef<string | null>(null);
   const loadGenRef = useRef(0);
+  const navGenRef = useRef(0);
+  const branchGenCounterRef = useRef(0);
+  const branchRefreshSeqRef = useRef<Map<string, number>>(new Map());
   const currentDirPathRef = useRef<string | null>(null);
   const currentDirCapRef = useRef<string | null>(null);
   const uploadRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -676,15 +765,27 @@ export function FilePortPanel({
   const [sortDirection, setSortDirection] = useState<SortDirection>(
     () => tabState.sortDirection ?? (prefsReady ? prefSortDirection : "asc"),
   );
+  const [autoReveal, setAutoReveal] = useState<boolean>(
+    () => tabState.autoReveal ?? (prefsReady ? prefAutoReveal : true),
+  );
   const userToggledViewRef = useRef(
     tabState.showHidden !== undefined || tabState.sortField !== undefined || tabState.sortDirection !== undefined,
   );
+  const userToggledAutoRevealRef = useRef(tabState.autoReveal !== undefined);
   const prevPrefsSnapshotRef = useRef<{
     showHidden: boolean;
     sortField: SortField;
     sortDirection: SortDirection;
+    autoReveal: boolean;
   } | null>(
-    prefsReady ? { showHidden: prefShowHidden, sortField: prefSortField, sortDirection: prefSortDirection } : null,
+    prefsReady
+      ? {
+          showHidden: prefShowHidden,
+          sortField: prefSortField,
+          sortDirection: prefSortDirection,
+          autoReveal: prefAutoReveal,
+        }
+      : null,
   );
 
   useEffect(() => {
@@ -694,12 +795,16 @@ export function FilePortPanel({
       showHidden: prefShowHidden,
       sortField: prefSortField,
       sortDirection: prefSortDirection,
+      autoReveal: prefAutoReveal,
     };
     if (!prev) {
       if (!userToggledViewRef.current) {
         setShowHidden(prefShowHidden);
         setSortField(prefSortField);
         setSortDirection(prefSortDirection);
+      }
+      if (!userToggledAutoRevealRef.current) {
+        setAutoReveal(prefAutoReveal);
       }
       return;
     }
@@ -716,7 +821,11 @@ export function FilePortPanel({
       userToggledViewRef.current = false;
       setSortDirection(prefSortDirection);
     }
-  }, [prefShowHidden, prefSortDirection, prefSortField, prefsReady]);
+    if (prev.autoReveal !== prefAutoReveal) {
+      userToggledAutoRevealRef.current = false;
+      setAutoReveal(prefAutoReveal);
+    }
+  }, [prefAutoReveal, prefShowHidden, prefSortDirection, prefSortField, prefsReady]);
 
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
@@ -725,12 +834,22 @@ export function FilePortPanel({
   viewQueryRef.current = { showHidden, sortField, sortDirection, filterText };
   const loadedViewSigRef = useRef<string | null>(null);
 
-  // Selection, inline editing, compare source & inspector
+  // Selection, inline editing, cross-workspace compare source & inspector
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(null);
   const [selectedParentPath, setSelectedParentPath] = useState<string | null>(null);
   const [selectedParentCap, setSelectedParentCap] = useState<string | null>(null);
-  const [compareSource, setCompareSource] = useState<FileEntry | null>(null);
-  const [comparePair, setComparePair] = useState<{ left: FileEntry; right: FileEntry } | null>(null);
+  const compareSource = useSharedCompareSource();
+  const [scrollTarget, setScrollTarget] = useState<{ path: string; seq: number } | null>(null);
+  const scrollTargetSeqRef = useRef(0);
+  const revealSeqRef = useRef(0);
+  const [breadcrumbWidth, setBreadcrumbWidth] = useState(180);
+  const breadcrumbBarRef = useRef<unknown>(null);
+  const [collapsedBreadcrumbsMenu, setCollapsedBreadcrumbsMenu] = useState<{
+    anchor: { x: number; y: number };
+    segments: BreadcrumbSegment[];
+  } | null>(null);
+  const [pathBarEditing, setPathBarEditing] = useState(false);
+  const [pathBarDraft, setPathBarDraft] = useState("");
   const [nativeFileOpenReq, setNativeFileOpenReq] = useState<{ seq: number; markdown: string } | null>(null);
   const nativeOpenSeqRef = useRef(0);
   const nativeOpenHostRef = useRef<unknown>(null);
@@ -836,9 +955,25 @@ export function FilePortPanel({
     async (
       sess: string,
       dirCap: string,
-      options: { pushHistory?: boolean; cursor?: string; append?: boolean; bypassCache?: boolean } = {},
-    ) => {
+      options: {
+        pushHistory?: boolean;
+        cursor?: string;
+        append?: boolean;
+        bypassCache?: boolean;
+        revealSeq?: number;
+        isRefresh?: boolean;
+      } = {},
+    ): Promise<{ directory: DirectoryContext; items: FileEntry[] } | null> => {
+      if (options.revealSeq !== undefined && (!autoRevealRef.current || options.revealSeq !== revealSeqRef.current)) {
+        return null;
+      }
       const gen = ++loadGenRef.current;
+      if (!options.append && !options.isRefresh) {
+        navGenRef.current += 1;
+      }
+      if (!options.append && options.revealSeq === undefined) {
+        revealSeqRef.current += 1;
+      }
       const {
         showHidden: reqHidden,
         sortField: reqSort,
@@ -861,19 +996,30 @@ export function FilePortPanel({
           filter: reqFilter || undefined,
           bypassCache: options.bypassCache,
         });
-        if (!mountedRef.current || gen !== loadGenRef.current || sess !== activeSessionRef.current) {
-          return;
+        if (
+          !mountedRef.current ||
+          gen !== loadGenRef.current ||
+          sess !== activeSessionRef.current ||
+          (options.revealSeq !== undefined && (!autoRevealRef.current || options.revealSeq !== revealSeqRef.current))
+        ) {
+          return null;
         }
         const prevDirPath = currentDirPathRef.current;
         currentDirPathRef.current = res.directory.displayPath;
         currentDirCapRef.current = res.directory.dir;
         loadedViewSigRef.current = reqSig;
         setCurrentDir(res.directory);
-        setEntries((prev) => (options.append ? [...prev, ...res.items] : res.items));
+        setEntries((prev) => {
+          if (!options.append) return res.items;
+          const seen = new Set(prev.map((item) => item.displayPath));
+          const extra = res.items.filter((item) => !seen.has(item.displayPath));
+          return extra.length > 0 ? [...prev, ...extra] : prev;
+        });
         setNextCursor(res.nextCursor);
 
         if (!options.append) {
           if (prevDirPath !== res.directory.displayPath) {
+            branchRefreshSeqRef.current.clear();
             setExpandedDirs({});
             setRenamingNode(null);
             setInlineCreate(null);
@@ -895,10 +1041,12 @@ export function FilePortPanel({
                 showHidden: reqHidden,
                 sortField: reqSort,
                 sortDirection: reqDirection,
+                ...(userToggledAutoRevealRef.current ? { autoReveal } : {}),
               }
             : {
                 version: 1,
                 currentPath: res.directory.displayPath,
+                ...(userToggledAutoRevealRef.current ? { autoReveal } : {}),
               },
         );
         if (options.pushHistory !== false) {
@@ -910,10 +1058,16 @@ export function FilePortPanel({
             return next;
           });
         }
+        return { directory: res.directory, items: res.items };
       } catch (error) {
-        if (mountedRef.current && gen === loadGenRef.current) {
+        if (
+          mountedRef.current &&
+          gen === loadGenRef.current &&
+          (options.revealSeq === undefined || (autoRevealRef.current && options.revealSeq === revealSeqRef.current))
+        ) {
           setErrorMsg(error instanceof Error ? error.message : String(error));
         }
+        return null;
       } finally {
         if (mountedRef.current && gen === loadGenRef.current) {
           setLoading(false);
@@ -921,6 +1075,7 @@ export function FilePortPanel({
       }
     },
     [
+      autoReveal,
       callDirList,
       historyIndex,
       recordRecentPath,
@@ -932,44 +1087,76 @@ export function FilePortPanel({
 
   // Refresh a specific expanded child branch OR root directory after a mutation
   const refreshBranchOrRoot = useCallback(
-    async (targetParentPath?: string | null) => {
+    async (
+      targetParentPath?: string | null,
+      guard?: { expectedSession?: string; expectedNavGen?: number },
+    ) => {
       if (!sessionId || !currentDir) return;
+      if (activeSessionRef.current !== sessionId) return;
+      if (guard?.expectedSession && activeSessionRef.current !== guard.expectedSession) return;
+      if (guard?.expectedNavGen !== undefined && navGenRef.current !== guard.expectedNavGen) return;
+      if (currentDirPathRef.current !== currentDir.displayPath) return;
+
       if (targetParentPath && targetParentPath !== currentDir.displayPath) {
-        const branch = expandedDirs[targetParentPath];
-        if (branch) {
-          try {
-            const res = await callDirList({
-              session: sessionId,
-              dir: branch.dirCap,
-              limit: 200,
-              hidden: showHidden,
-              sort: sortField,
-              direction: sortDirection,
-              bypassCache: true,
+        const branch = expandedDirsRef.current[targetParentPath];
+        if (!branch) return;
+        const reqSession = sessionId;
+        const reqQuerySig = `${showHidden}|${sortField}|${sortDirection}`;
+        const expectedDirPath = currentDir.displayPath;
+        const reqNavGen = navGenRef.current;
+        const refreshSeq = ++branchGenCounterRef.current;
+        branchRefreshSeqRef.current.set(targetParentPath, refreshSeq);
+        try {
+          const res = await callDirList({
+            session: reqSession,
+            dir: branch.dirCap,
+            limit: 200,
+            hidden: showHidden,
+            sort: sortField,
+            direction: sortDirection,
+            bypassCache: true,
+          });
+          if (
+            mountedRef.current &&
+            activeSessionRef.current === reqSession &&
+            currentDirPathRef.current === expectedDirPath &&
+            branchRefreshSeqRef.current.get(targetParentPath) === refreshSeq
+          ) {
+            setExpandedDirs((prev) => {
+              const cur = prev[targetParentPath];
+              if (!cur || cur.querySig !== reqQuerySig) return prev;
+              return {
+                ...prev,
+                [targetParentPath]: {
+                  dirCap: res.directory.dir,
+                  displayPath: res.directory.displayPath,
+                  loading: false,
+                  loadingMore: false,
+                  items: res.items,
+                  nextCursor: res.nextCursor,
+                  branchGen: ++branchGenCounterRef.current,
+                  querySig: reqQuerySig,
+                },
+              };
             });
-            if (mountedRef.current) {
-              setExpandedDirs((prev) => {
-                if (!prev[targetParentPath]) return prev;
-                return {
-                  ...prev,
-                  [targetParentPath]: {
-                    dirCap: res.directory.dir,
-                    displayPath: res.directory.displayPath,
-                    loading: false,
-                    items: res.items,
-                  },
-                };
-              });
-            }
+          }
+          return;
+        } catch {
+          // Only fall through to root refresh if no navigation started and this refresh is still current!
+          if (
+            !mountedRef.current ||
+            activeSessionRef.current !== reqSession ||
+            currentDirPathRef.current !== expectedDirPath ||
+            navGenRef.current !== reqNavGen ||
+            branchRefreshSeqRef.current.get(targetParentPath) !== refreshSeq
+          ) {
             return;
-          } catch {
-            // Fall through to root refresh.
           }
         }
       }
-      await loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
+      await loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true, isRefresh: true });
     },
-    [callDirList, currentDir, expandedDirs, loadDirectory, sessionId, showHidden, sortDirection, sortField],
+    [callDirList, currentDir, loadDirectory, sessionId, showHidden, sortDirection, sortField],
   );
 
   const toggleExpandDir = useCallback(
@@ -977,6 +1164,13 @@ export function FilePortPanel({
       if (!sessionId || !isFolderLikeEntry(entry)) return;
       const key = entry.displayPath;
       if (expandedDirs[key]) {
+        // Collapsing a folder cancels any pending auto-reveal and prunes bounded refresh tracking for that subtree.
+        revealSeqRef.current += 1;
+        for (const k of [...branchRefreshSeqRef.current.keys()]) {
+          if (k === key || k.startsWith(`${key}/`) || k.startsWith(`${key}\\`)) {
+            branchRefreshSeqRef.current.delete(k);
+          }
+        }
         setExpandedDirs((prev) => {
           const next = { ...prev };
           for (const k of Object.keys(next)) {
@@ -988,35 +1182,54 @@ export function FilePortPanel({
         });
         return;
       }
+      branchRefreshSeqRef.current.delete(key);
+      const reqSession = sessionId;
+      const openGen = ++branchGenCounterRef.current;
+      const reqQuerySig = `${showHidden}|${sortField}|${sortDirection}`;
       setExpandedDirs((prev) => ({
         ...prev,
-        [key]: { dirCap: entry.id, displayPath: key, loading: true, items: [] },
+        [key]: {
+          dirCap: entry.id,
+          displayPath: key,
+          loading: true,
+          loadingMore: false,
+          items: [],
+          nextCursor: null,
+          branchGen: openGen,
+          querySig: reqQuerySig,
+        },
       }));
       try {
         const res = await callDirList({
-          session: sessionId,
+          session: reqSession,
           dir: entry.id,
           limit: 200,
           hidden: showHidden,
           sort: sortField,
           direction: sortDirection,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeSessionRef.current !== reqSession) return;
         setExpandedDirs((prev) => {
-          if (!prev[key]) return prev;
+          const cur = prev[key];
+          if (!cur || cur.branchGen !== openGen) return prev;
           return {
             ...prev,
             [key]: {
               dirCap: res.directory.dir,
               displayPath: res.directory.displayPath,
               loading: false,
+              loadingMore: false,
               items: res.items,
+              nextCursor: res.nextCursor,
+              branchGen: openGen,
+              querySig: reqQuerySig,
             },
           };
         });
       } catch (error) {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeSessionRef.current === reqSession) {
           setExpandedDirs((prev) => {
+            if (prev[key]?.branchGen !== openGen) return prev;
             const next = { ...prev };
             delete next[key];
             return next;
@@ -1028,15 +1241,89 @@ export function FilePortPanel({
     [callDirList, expandedDirs, sessionId, showHidden, sortDirection, sortField, toast],
   );
 
+  const loadMoreBranch = useCallback(
+    async (dirPath: string) => {
+      if (!sessionId) return;
+      const branch = expandedDirsRef.current[dirPath];
+      if (!branch || branch.loading || !branch.nextCursor || branch.loadingMore) return;
+      const reqSession = sessionId;
+      const reqBranchGen = branch.branchGen;
+      const reqCursor = branch.nextCursor;
+      const reqQuerySig = `${showHidden}|${sortField}|${sortDirection}`;
+      if (branch.querySig !== reqQuerySig) return;
+      setExpandedDirs((prev) => {
+        const cur = prev[dirPath];
+        if (!cur || cur.branchGen !== reqBranchGen || cur.nextCursor !== reqCursor) return prev;
+        return { ...prev, [dirPath]: { ...cur, loadingMore: true } };
+      });
+      try {
+        const res = await callDirList({
+          session: reqSession,
+          dir: branch.dirCap,
+          cursor: reqCursor,
+          limit: 200,
+          hidden: showHidden,
+          sort: sortField,
+          direction: sortDirection,
+        });
+        if (!mountedRef.current || activeSessionRef.current !== reqSession) return;
+        setExpandedDirs((prev) => {
+          const cur = prev[dirPath];
+          if (
+            !cur ||
+            cur.loading ||
+            cur.branchGen !== reqBranchGen ||
+            cur.nextCursor !== reqCursor ||
+            cur.querySig !== reqQuerySig
+          ) {
+            return prev;
+          }
+          const seen = new Set(cur.items.map((it) => it.displayPath));
+          const merged = [...cur.items];
+          for (const item of res.items) {
+            if (!seen.has(item.displayPath)) {
+              merged.push(item);
+            }
+          }
+          return {
+            ...prev,
+            [dirPath]: {
+              dirCap: res.directory.dir,
+              displayPath: res.directory.displayPath,
+              loading: false,
+              loadingMore: false,
+              items: merged,
+              nextCursor: res.nextCursor,
+              branchGen: reqBranchGen,
+              querySig: reqQuerySig,
+            },
+          };
+        });
+      } catch (error) {
+        if (mountedRef.current && activeSessionRef.current === reqSession) {
+          setExpandedDirs((prev) => {
+            const cur = prev[dirPath];
+            if (!cur || cur.branchGen !== reqBranchGen) return prev;
+            return { ...prev, [dirPath]: { ...cur, loadingMore: false } };
+          });
+          toast.error(error instanceof Error ? error.message : String(error));
+        }
+      }
+    },
+    [callDirList, sessionId, showHidden, sortDirection, sortField, toast],
+  );
+
   // Initialize FilePort session for active workspace.
   useEffect(() => {
     let active = true;
     loadGenRef.current += 1;
+    navGenRef.current += 1;
     loadedViewSigRef.current = null;
     setLoading(true);
     setErrorMsg(null);
     setSelectedEntry(null);
     setSelectedParentPath(null);
+    branchRefreshSeqRef.current.clear();
     setExpandedDirs({});
     void (async () => {
       try {
@@ -1091,6 +1378,7 @@ export function FilePortPanel({
   useEffect(() => {
     if (!sessionId || !currentDirCap) return;
     if (loadedViewSigRef.current === desiredViewSig) return;
+    branchRefreshSeqRef.current.clear();
     setExpandedDirs({});
     void loadDirectory(sessionId, currentDirCap, { pushHistory: false });
   }, [currentDirCap, desiredViewSig, loadDirectory, sessionId]);
@@ -1360,7 +1648,7 @@ export function FilePortPanel({
     };
   }, [nativeFileOpenReq]);
 
-  // Direct 1-click native Paseo multi-tab file open (NO FilePort Editor panel, never overwrites open tabs!)
+  // Direct 1-click native Paseo multi-tab file open (NO custom editor panel, never overwrites open tabs!)
   const openFileDirectly = useCallback(
     (entry: FileEntry) => {
       const seq = ++nativeOpenSeqRef.current;
@@ -1372,6 +1660,392 @@ export function FilePortPanel({
     },
     [capabilities?.pathFlavor],
   );
+
+  const requestScrollToPath = useCallback((displayPath: string) => {
+    setScrollTarget({ path: displayPath, seq: ++scrollTargetSeqRef.current });
+  }, []);
+
+  const toggleAutoReveal = useCallback(() => {
+    const next = !autoReveal;
+    userToggledAutoRevealRef.current = true;
+    setAutoReveal(next);
+    setTabState({
+      ...tabState,
+      version: 1,
+      autoReveal: next,
+    });
+    if (devicePrefs.status === "ready") {
+      void devicePrefs.save({ ...devicePrefs.values, autoRevealActiveFile: next }, devicePrefs.revision);
+    }
+  }, [autoReveal, devicePrefs, setTabState, tabState]);
+
+  // Keep native hover tooltip updated with full untruncated directory path
+  useEffect(() => {
+    if (currentDir?.displayPath) {
+      attachElementTitle(breadcrumbBarRef.current, currentDir.displayPath);
+    }
+  }, [currentDir?.displayPath]);
+
+  // Auto-reveal & focus the active open Paseo file tab inside Folder when `autoReveal` is enabled
+  const currentDirRef = useRef(currentDir);
+  currentDirRef.current = currentDir;
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const autoRevealRef = useRef(autoReveal);
+  autoRevealRef.current = autoReveal;
+  const searchActiveRef = useRef(false);
+  searchActiveRef.current = searchOpen && (searchHits.length > 0 || searchMeta.running);
+
+  useEffect(() => {
+    if (!autoReveal) {
+      revealSeqRef.current += 1;
+    }
+  }, [autoReveal]);
+
+  const revealFilePathInTree = useCallback(
+    async (absPath: string) => {
+      const liveDir = currentDirRef.current;
+      if (!sessionId || !liveDir || !autoRevealRef.current || searchActiveRef.current) return;
+      const mySeq = ++revealSeqRef.current;
+      const flavor = capabilities?.pathFlavor ?? "posix";
+      const curEntries = entriesRef.current;
+      const reqQuerySig = `${showHidden}|${sortField}|${sortDirection}`;
+
+      const isRevealStillValid = (expectedDirPath: string): boolean =>
+        mountedRef.current &&
+        autoRevealRef.current &&
+        mySeq === revealSeqRef.current &&
+        activeSessionRef.current === sessionId &&
+        currentDirPathRef.current === expectedDirPath;
+
+      const expandAndSelectUnder = async (
+        baseDirCap: string,
+        baseDisplayPath: string,
+        baseItems: FileEntry[],
+        relSegments: string[],
+      ): Promise<"revealed" | "fallback" | "cancelled"> => {
+        if (relSegments.length === 0 || relSegments.length > 8) return "fallback";
+        let curCap = baseDirCap;
+        let curPath = baseDisplayPath;
+        let curItems = baseItems;
+        const newlyOpenedBranches: Record<string, ExpandedDirBranch> = {};
+        const branchEntriesToMerge = new Map<string, FileEntry[]>();
+        const requiredOpenBranches = new Map<string, number>();
+        const missingBaseEntries: FileEntry[] = [];
+
+        const ensureVisibleInParent = (parentPath: string, found: FileEntry): void => {
+          if (parentPath === baseDisplayPath) {
+            if (
+              !baseItems.some((it) => it.displayPath === found.displayPath) &&
+              !missingBaseEntries.some((it) => it.displayPath === found.displayPath)
+            ) {
+              missingBaseEntries.push(found);
+            }
+            return;
+          }
+          const newlyOpened = newlyOpenedBranches[parentPath];
+          if (newlyOpened) {
+            if (!newlyOpened.items.some((it) => it.displayPath === found.displayPath)) {
+              newlyOpenedBranches[parentPath] = {
+                ...newlyOpened,
+                items: [...newlyOpened.items, found],
+              };
+            }
+            return;
+          }
+          const list = branchEntriesToMerge.get(parentPath) ?? [];
+          if (!list.some((it) => it.displayPath === found.displayPath)) {
+            list.push(found);
+            branchEntriesToMerge.set(parentPath, list);
+          }
+        };
+
+        for (let i = 0; i < relSegments.length - 1; i += 1) {
+          if (!isRevealStillValid(baseDisplayPath)) {
+            return "cancelled";
+          }
+          const seg = relSegments[i];
+          let folderEntry = curItems.find((it) => it.name === seg && isFolderLikeEntry(it));
+          if (!folderEntry) {
+            const exact = await callDirList({
+              session: sessionId,
+              dir: curCap,
+              exactName: seg,
+              limit: 20,
+              hidden: true,
+              sort: sortField,
+              direction: sortDirection,
+            }).catch(() => null);
+            if (!isRevealStillValid(baseDisplayPath)) return "cancelled";
+            folderEntry = exact?.items.find((it) => it.name === seg && isFolderLikeEntry(it));
+            if (folderEntry) {
+              ensureVisibleInParent(curPath, folderEntry);
+            }
+          }
+          if (!folderEntry) return "fallback";
+
+          const existingBranch = expandedDirsRef.current[folderEntry.displayPath];
+          if (existingBranch && !existingBranch.loading && existingBranch.querySig === reqQuerySig) {
+            requiredOpenBranches.set(folderEntry.displayPath, existingBranch.branchGen);
+            curCap = existingBranch.dirCap;
+            curPath = existingBranch.displayPath;
+            curItems = existingBranch.items;
+          } else {
+            const listed = await callDirList({
+              session: sessionId,
+              dir: folderEntry.id,
+              limit: 200,
+              hidden: showHidden,
+              sort: sortField,
+              direction: sortDirection,
+            }).catch(() => null);
+            if (!isRevealStillValid(baseDisplayPath)) return "cancelled";
+            if (!listed) return "fallback";
+            newlyOpenedBranches[folderEntry.displayPath] = {
+              dirCap: listed.directory.dir,
+              displayPath: listed.directory.displayPath,
+              loading: false,
+              loadingMore: false,
+              items: listed.items,
+              nextCursor: listed.nextCursor,
+              branchGen: ++branchGenCounterRef.current,
+              querySig: reqQuerySig,
+            };
+            curCap = listed.directory.dir;
+            curPath = listed.directory.displayPath;
+            curItems = listed.items;
+          }
+        }
+
+        if (!isRevealStillValid(baseDisplayPath)) {
+          return "cancelled";
+        }
+        const leafName = relSegments[relSegments.length - 1];
+        let leafEntry = curItems.find((it) => it.name === leafName);
+        if (!leafEntry) {
+          const exact = await callDirList({
+            session: sessionId,
+            dir: curCap,
+            exactName: leafName,
+            limit: 20,
+            hidden: true,
+            sort: sortField,
+            direction: sortDirection,
+          }).catch(() => null);
+          if (!isRevealStillValid(baseDisplayPath)) return "cancelled";
+          leafEntry = exact?.items.find((it) => it.name === leafName);
+          if (leafEntry) {
+            ensureVisibleInParent(curPath, leafEntry);
+          }
+        }
+        if (!isRevealStillValid(baseDisplayPath)) return "cancelled";
+        if (!leafEntry) return "fallback";
+
+        // Treat collapse/replacement of any pre-existing traversed branch as cancellation (never navigate away!)
+        for (const [branchPath, expectedGen] of requiredOpenBranches) {
+          const liveBranch = expandedDirsRef.current[branchPath];
+          if (!liveBranch || liveBranch.loading || liveBranch.branchGen !== expectedGen || liveBranch.querySig !== reqQuerySig) {
+            return "cancelled";
+          }
+        }
+
+        // If Load More inserted the target row while `exactName` was awaiting, select the retained live handle!
+        const liveParentItems =
+          curPath === baseDisplayPath ? entriesRef.current : expandedDirsRef.current[curPath]?.items;
+        const selectedTarget =
+          liveParentItems?.find((it) => it.displayPath === leafEntry.displayPath) ?? leafEntry;
+
+        if (missingBaseEntries.length > 0) {
+          setEntries((prev) => {
+            if (currentDirPathRef.current !== baseDisplayPath) return prev;
+            const seen = new Set(prev.map((it) => it.displayPath));
+            const extra = missingBaseEntries.filter((it) => !seen.has(it.displayPath));
+            return extra.length > 0 ? [...prev, ...extra] : prev;
+          });
+        }
+        if (Object.keys(newlyOpenedBranches).length > 0 || branchEntriesToMerge.size > 0) {
+          setExpandedDirs((prev) => {
+            if (currentDirPathRef.current !== baseDisplayPath) return prev;
+            for (const [branchPath, expectedGen] of requiredOpenBranches) {
+              const curBranch = prev[branchPath];
+              if (!curBranch || curBranch.loading || curBranch.branchGen !== expectedGen || curBranch.querySig !== reqQuerySig) {
+                return prev;
+              }
+            }
+            let changed = false;
+            const next = { ...prev };
+            for (const [branchPath, newBranch] of Object.entries(newlyOpenedBranches)) {
+              if (!next[branchPath]) {
+                next[branchPath] = newBranch;
+                changed = true;
+              }
+            }
+            for (const [branchPath, extraEntries] of branchEntriesToMerge) {
+              const curBranch = next[branchPath];
+              if (!curBranch || curBranch.loading || curBranch.querySig !== reqQuerySig) continue;
+              const seen = new Set(curBranch.items.map((it) => it.displayPath));
+              const toAdd = extraEntries.filter((it) => !seen.has(it.displayPath));
+              if (toAdd.length > 0) {
+                next[branchPath] = {
+                  ...curBranch,
+                  items: [...curBranch.items, ...toAdd],
+                };
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+        setSelectedEntry(selectedTarget);
+        setSelectedParentPath(curPath);
+        setSelectedParentCap(curCap);
+        requestScrollToPath(selectedTarget.displayPath);
+        return "revealed";
+      };
+
+      // Case 1: target is inside currentDir (direct child or nested subfolder up to depth 8)
+      const underCurrent = matchRemotePrefix(liveDir.displayPath, absPath, flavor);
+      if (underCurrent.matched && underCurrent.relativeSegments.length > 0) {
+        const outcome = await expandAndSelectUnder(
+          liveDir.dir,
+          liveDir.displayPath,
+          curEntries,
+          underCurrent.relativeSegments,
+        );
+        if (
+          outcome !== "fallback" ||
+          !mountedRef.current ||
+          !autoRevealRef.current ||
+          mySeq !== revealSeqRef.current ||
+          activeSessionRef.current !== sessionId
+        ) {
+          return;
+        }
+      }
+
+      // Case 2: target is inside workspaceRoot while currentDir is elsewhere -> navigate to workspaceRoot & expand!
+      if (workspaceRoot && workspaceRoot.displayPath !== liveDir.displayPath) {
+        const underWorkspace = matchRemotePrefix(workspaceRoot.displayPath, absPath, flavor);
+        if (underWorkspace.matched && underWorkspace.relativeSegments.length > 0 && underWorkspace.relativeSegments.length <= 8) {
+          const loaded = await loadDirectory(sessionId, workspaceRoot.dirCap, {
+            pushHistory: false,
+            revealSeq: mySeq,
+          });
+          if (!loaded || !isRevealStillValid(loaded.directory.displayPath)) return;
+          const outcome = await expandAndSelectUnder(
+            loaded.directory.dir,
+            loaded.directory.displayPath,
+            loaded.items,
+            underWorkspace.relativeSegments,
+          );
+          if (
+            outcome !== "fallback" ||
+            !mountedRef.current ||
+            !autoRevealRef.current ||
+            mySeq !== revealSeqRef.current ||
+            activeSessionRef.current !== sessionId
+          ) {
+            return;
+          }
+        }
+      }
+
+      // Case 3: deep target (> 8 levels) or outside workspaceRoot (already authorized parent/root) -> silently navigate to its parent dir
+      const parentPath = dirnameForFlavor(absPath, flavor);
+      const resolved = await callDirResolvePath({ session: sessionId, path: parentPath }).catch(() => null);
+      if (
+        !mountedRef.current ||
+        !autoRevealRef.current ||
+        mySeq !== revealSeqRef.current ||
+        activeSessionRef.current !== sessionId ||
+        resolved?.status !== "ok" ||
+        !resolved.directory
+      ) {
+        return;
+      }
+      const loaded = await loadDirectory(sessionId, resolved.directory.dir, {
+        pushHistory: false,
+        revealSeq: mySeq,
+      });
+      if (!loaded || !isRevealStillValid(loaded.directory.displayPath)) return;
+      const leafMatch = matchRemotePrefix(loaded.directory.displayPath, absPath, flavor);
+      if (leafMatch.matched && leafMatch.relativeSegments.length === 1) {
+        const leafName = leafMatch.relativeSegments[0];
+        let hit = loaded.items.find((it) => it.name === leafName);
+        let fromExactLookup = false;
+        if (!hit) {
+          const listed = await callDirList({
+            session: sessionId,
+            dir: loaded.directory.dir,
+            exactName: leafName,
+            limit: 20,
+            hidden: true,
+            sort: sortField,
+            direction: sortDirection,
+          }).catch(() => null);
+          if (!isRevealStillValid(loaded.directory.displayPath)) return;
+          hit = listed?.items.find((it) => it.name === leafName);
+          fromExactLookup = Boolean(hit);
+        }
+        if (hit && isRevealStillValid(loaded.directory.displayPath)) {
+          const retainedHit =
+            entriesRef.current.find((it) => it.displayPath === hit.displayPath) ?? hit;
+          if (fromExactLookup) {
+            const matchedHit = hit;
+            setEntries((prev) => {
+              if (currentDirPathRef.current !== loaded.directory.displayPath) return prev;
+              return prev.some((it) => it.displayPath === matchedHit.displayPath) ? prev : [...prev, matchedHit];
+            });
+          }
+          setSelectedEntry(retainedHit);
+          setSelectedParentPath(loaded.directory.displayPath);
+          setSelectedParentCap(loaded.directory.dir);
+          requestScrollToPath(retainedHit.displayPath);
+        }
+      }
+    },
+    [
+      callDirList,
+      callDirResolvePath,
+      capabilities?.pathFlavor,
+      loadDirectory,
+      requestScrollToPath,
+      sessionId,
+      showHidden,
+      sortDirection,
+      sortField,
+      workspaceRoot,
+    ],
+  );
+
+  const revealFilePathInTreeRef = useRef(revealFilePathInTree);
+  revealFilePathInTreeRef.current = revealFilePathInTree;
+  const hasCurrentDir = Boolean(currentDir);
+
+  useEffect(() => {
+    if (!autoReveal || !sessionId || !hasCurrentDir) return;
+    const flavor = capabilities?.pathFlavor ?? "posix";
+    const rootPath = workspaceRoot?.displayPath ?? workspaceDir ?? null;
+    return subscribeActiveWorkspaceFile({
+      hostId: host.id,
+      workspaceId,
+      onActiveFile: ({ path }) => {
+        const abs = resolveWorkspaceTabFilePath(path, rootPath, flavor);
+        if (abs) {
+          void revealFilePathInTreeRef.current(abs);
+        }
+      },
+    });
+  }, [
+    autoReveal,
+    capabilities?.pathFlavor,
+    hasCurrentDir,
+    host.id,
+    sessionId,
+    workspaceDir,
+    workspaceId,
+    workspaceRoot?.displayPath,
+  ]);
 
   // Background pre-warm: keep local desktop mount table hot AND auto-materialize mount mappings
   // BEFORE the user ever right-clicks (works both with local plugin AND zero-install over SSH!).
@@ -1573,6 +2247,8 @@ export function FilePortPanel({
   const handleCreateEntry = useCallback(
     async (kind: "file" | "directory", parentCap: string, parentPath: string, name: string) => {
       if (!sessionId) return;
+      const expectedSession = sessionId;
+      const expectedNavGen = navGenRef.current;
       try {
         const res = await callEntryCreate({
           session: sessionId,
@@ -1583,7 +2259,7 @@ export function FilePortPanel({
         });
         if (res.status === "committed") {
           setInlineCreate(null);
-          await refreshBranchOrRoot(parentPath);
+          await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
         } else {
           toast.error(
             formatConflictForDisplay(
@@ -1606,6 +2282,8 @@ export function FilePortPanel({
         setRenamingNode(null);
         return;
       }
+      const expectedSession = sessionId;
+      const expectedNavGen = navGenRef.current;
       try {
         const res = await callEntryRename({
           session: sessionId,
@@ -1616,7 +2294,7 @@ export function FilePortPanel({
         });
         if (res.status === "committed") {
           setRenamingNode(null);
-          await refreshBranchOrRoot(parentPath);
+          await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
         } else {
           toast.error(
             formatConflictForDisplay(
@@ -1636,6 +2314,8 @@ export function FilePortPanel({
   const handleMoveToTrash = useCallback(
     async (entry: FileEntry, parentPath: string) => {
       if (!sessionId) return;
+      const expectedSession = sessionId;
+      const expectedNavGen = navGenRef.current;
       try {
         const opId = randomUuidClient();
         const res = await callTrashPut({
@@ -1667,7 +2347,7 @@ export function FilePortPanel({
               ),
             );
           }
-          await refreshBranchOrRoot(parentPath);
+          await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
           return;
         }
         if (res.conflicts.length > 0) {
@@ -1681,7 +2361,7 @@ export function FilePortPanel({
         } else {
           toast.show(t("menu.moveToTrash"), { variant: "success" });
         }
-        await refreshBranchOrRoot(parentPath);
+        await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
@@ -1691,6 +2371,8 @@ export function FilePortPanel({
 
   const handleConfirmPermanentDelete = useCallback(async () => {
     if (!sessionId || !permanentDeleteTarget) return;
+    const expectedSession = sessionId;
+    const expectedNavGen = navGenRef.current;
     setDeletingPermanent(true);
     try {
       const res = await callEntryDeletePermanent({
@@ -1711,7 +2393,7 @@ export function FilePortPanel({
       }
       const parent = permanentDeleteTarget.parentPath;
       setPermanentDeleteTarget(null);
-      await refreshBranchOrRoot(parent);
+      await refreshBranchOrRoot(parent, { expectedSession, expectedNavGen });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1804,9 +2486,24 @@ export function FilePortPanel({
           return msg.includes("unknown or expired") || msg.includes("unknown session") || msg.includes("expired session");
         };
 
-        const startSameHostJob = async (srcSessionId: string, entryCaps: string[], opId: string) => {
-          const rpc = mode === "cut" ? callEntryMove : callEntryCopy;
-          return rpc({
+        const startSameHostJob = async (
+          srcSessionId: string,
+          entryCaps: string[],
+          opId: string,
+          expectedRevs?: string[],
+        ) => {
+          if (mode === "cut") {
+            return callEntryMove({
+              session: sessionId,
+              sourceSession: srcSessionId !== sessionId ? srcSessionId : undefined,
+              entries: entryCaps,
+              expectedRevs,
+              destination: destCap,
+              policy: "keepBoth",
+              op: opId,
+            });
+          }
+          return callEntryCopy({
             session: sessionId,
             sourceSession: srcSessionId !== sessionId ? srcSessionId : undefined,
             entries: entryCaps,
@@ -1816,10 +2513,13 @@ export function FilePortPanel({
           });
         };
 
+        const pasteSession = sessionId;
+        const pasteNavGen = navGenRef.current;
         try {
           toast.show(t("common.jobRunning"), { variant: "info" });
           const isCrossWorkspace = payload.sourceSession !== sessionId;
           const initialOpId = randomUuidClient();
+          const expectedRevs = payload.entries.map((e) => e.revision);
           let finalStatus: Awaited<ReturnType<typeof pollSameHostJob>> = null;
           let needsReopenRetry = false;
           let startedJobId: string | null = null;
@@ -1829,6 +2529,7 @@ export function FilePortPanel({
               payload.sourceSession,
               payload.entries.map((e) => e.id),
               initialOpId,
+              expectedRevs,
             );
             startedJobId = started.jobId;
           } catch (startErr) {
@@ -1884,7 +2585,7 @@ export function FilePortPanel({
               throw new Error(t("conflict.revision_mismatch"));
             }
             const retryOpId = startedJobId ? randomUuidClient() : initialOpId;
-            const retried = await startSameHostJob(reopened.session, freshCaps, retryOpId);
+            const retried = await startSameHostJob(reopened.session, freshCaps, retryOpId, expectedRevs);
             finalStatus = await pollSameHostJob(retried.jobId);
           }
 
@@ -1919,13 +2620,22 @@ export function FilePortPanel({
           if (mode === "cut" && sameHostFullySucceeded) {
             clearInitiatingCutClipboard();
           }
-          await refreshBranchOrRoot(destPath);
-          if (mode === "cut" && normSrcParent !== normDest) {
+          await refreshBranchOrRoot(destPath, { expectedSession: pasteSession, expectedNavGen: pasteNavGen });
+          if (
+            mode === "cut" &&
+            normSrcParent !== normDest &&
+            activeSessionRef.current === pasteSession &&
+            navGenRef.current === pasteNavGen &&
+            currentDirPathRef.current === currentDir.displayPath
+          ) {
             if (
               expandedDirsRef.current[payload.sourceParentPath] ||
               normSrcParent === normalizePathForCompare(currentDir.displayPath)
             ) {
-              await refreshBranchOrRoot(payload.sourceParentPath);
+              await refreshBranchOrRoot(payload.sourceParentPath, {
+                expectedSession: pasteSession,
+                expectedNavGen: pasteNavGen,
+              });
             }
           }
           skipNextSelfMutatedRef.current = true;
@@ -2023,8 +2733,8 @@ export function FilePortPanel({
     [clipboard, currentDir, sessionId, transferEntriesToDestination],
   );
 
-  // Universal OS + Vela Smart Paste: supports Windows Win+V (images/HTML/text), macOS Finder/WeChat/Feishu/Preview
-  // files/folders/images/text, Windows Explorer files/folders, Linux Wayland/X11, AND Vela internal clipboard!
+  // Universal OS + Folder Smart Paste: supports Windows Win+V (images/HTML/text), macOS Finder/WeChat/Feishu/Preview
+  // files/folders/images/text, Windows Explorer files/folders, Linux Wayland/X11, AND Folder internal clipboard!
   const handleSmartPaste = useCallback(
     async (destCap?: string, destPath?: string, browserPayload?: ExtractedClipboardPayload) => {
       if (!sessionId || !currentDir) return;
@@ -2058,7 +2768,7 @@ export function FilePortPanel({
         return;
       }
 
-      // 2. Browser PasteEvent text matches Vela's own copy marker -> execute fast internal copy/move!
+      // 2. Browser PasteEvent text matches Folder's own copy marker -> execute fast internal copy/move!
       if (
         browserPayload &&
         internalClip?.systemClipboardEcho &&
@@ -2077,6 +2787,8 @@ export function FilePortPanel({
       const shouldQueryNativeOs =
         !browserPayload || browserPayload.items.length === 0 || browserPayload.hasOnlyGenericImage;
 
+      const expectedSession = sessionId;
+      const expectedNavGen = navGenRef.current;
       if (shouldQueryNativeOs) {
         try {
           const best = await resolveUnifiedDesktopBridge({
@@ -2099,7 +2811,7 @@ export function FilePortPanel({
                 return;
               }
               if (res.status === "committed" && res.count > 0) {
-                await refreshBranchOrRoot(targetPath);
+                await refreshBranchOrRoot(targetPath, { expectedSession, expectedNavGen });
                 if (res.skippedCount > 0) {
                   toast.show(t("transfer.droppedSkipped", { count: res.skippedCount }), { variant: "warning" });
                 }
@@ -2457,9 +3169,10 @@ export function FilePortPanel({
       currentSearchJobIdRef.current = jobId;
       setSearchJobId(jobId);
 
-      for (let attempt = 0; attempt < 300; attempt += 1) {
+      let pollDelayMs = 180;
+      while (mountedRef.current && myGen === searchGenRef.current) {
         await new Promise<void>((r) => {
-          setTimeout(() => r(), 180);
+          setTimeout(() => r(), pollDelayMs);
         });
         if (!mountedRef.current || myGen !== searchGenRef.current) return;
         const st = await callJobStatus({ session: sessionId, jobId, limit: 100 });
@@ -2467,12 +3180,18 @@ export function FilePortPanel({
         if (!searchPaginatedRef.current && st.searchHits && st.searchHits.length >= searchLoadedCountRef.current) {
           setSearchHits(st.searchHits);
           setSearchNextCursor(st.nextCursor ?? null);
+        } else if (searchPaginatedRef.current && !searchLoadingMoreRef.current) {
+          const reportedTotal = st.totalCount ?? st.searchHits?.length ?? 0;
+          if (reportedTotal > searchLoadedCountRef.current) {
+            setSearchNextCursor(String(searchLoadedCountRef.current));
+          }
         }
         setSearchMeta({ running: st.status === "running", scanned: st.scannedCount, truncated: st.truncated });
         if (st.status !== "running") {
           if (activeSearchJobRef.current?.jobId === jobId) activeSearchJobRef.current = null;
           break;
         }
+        pollDelayMs = Math.min(1000, Math.round(pollDelayMs * 1.15));
       }
     } catch (error) {
       if (mountedRef.current && myGen === searchGenRef.current) {
@@ -2555,6 +3274,17 @@ export function FilePortPanel({
             });
           } else {
             walk(branch.items, branch.displayPath, branch.dirCap, depth + 1);
+            if (branch.nextCursor) {
+              out.push({
+                kind: "load-more-branch",
+                key: `more:${entry.displayPath}`,
+                dirPath: branch.displayPath,
+                dirCap: branch.dirCap,
+                cursor: branch.nextCursor,
+                depth: depth + 1,
+                loading: Boolean(branch.loadingMore),
+              });
+            }
           }
         }
       }
@@ -2583,6 +3313,7 @@ export function FilePortPanel({
           setSelectedEntry(node.entry);
           setSelectedParentPath(node.parentPath);
           setSelectedParentCap(node.parentCap);
+          requestScrollToPath(node.entry.displayPath);
         }
       },
       onEnter: () => {
@@ -2670,6 +3401,8 @@ export function FilePortPanel({
       onEscape: () => {
         setFloatingMenu(null);
         setToolbarMenuOpen(false);
+        setCollapsedBreadcrumbsMenu(null);
+        setPathBarEditing(false);
         setRenamingNode(null);
         setInlineCreate(null);
         setFilterText("");
@@ -2686,6 +3419,7 @@ export function FilePortPanel({
     loadDirectory,
     openFileDirectly,
     panelWidth,
+    requestScrollToPath,
     selectedEntry,
     selectedParentCap,
     selectedParentPath,
@@ -2781,24 +3515,53 @@ export function FilePortPanel({
       });
     }
 
-    // Group 2: Compare (for files)
+    // Group 2: Compare (for files — opens full-workspace Split/Unified Folder Compare tab!)
     if (target && !isDir) {
       items.push({
         id: "select-for-compare",
         group: "compare",
         label: t("menu.selectForCompare"),
         onPress: () => {
-          setCompareSource(target);
+          setSharedCompareSource({
+            hostId: host.id,
+            workspaceId,
+            sessionId,
+            entry: target,
+            flavor: capabilities?.pathFlavor ?? "posix",
+          });
           toast.show(t("menu.selectedForCompareToast", { name: target.name }), { variant: "info" });
         },
       });
-      if (compareSource && compareSource.id !== target.id) {
+      if (
+        compareSource &&
+        (compareSource.hostId !== host.id || compareSource.entry.displayPath !== target.displayPath)
+      ) {
         items.push({
           id: "compare-with-selected",
           group: "compare",
-          label: t("menu.compareWithSelected", { name: compareSource.name }),
+          label: t("menu.compareWithSelected", { name: compareSource.entry.name }),
           onPress: () => {
-            setComparePair({ left: compareSource, right: target });
+            setWorkspaceCompareRequest(workspaceId, {
+              left: {
+                hostId: compareSource.hostId,
+                workspaceId: compareSource.workspaceId,
+                sessionId: compareSource.sessionId,
+                entryId: compareSource.entry.id,
+                path: compareSource.entry.displayPath,
+                name: compareSource.entry.name,
+                flavor: compareSource.flavor,
+              },
+              right: {
+                hostId: host.id,
+                workspaceId,
+                sessionId,
+                entryId: target.id,
+                path: target.displayPath,
+                name: target.name,
+                flavor: capabilities?.pathFlavor ?? "posix",
+              },
+            });
+            onOpenComparePanel?.();
           },
         });
       }
@@ -2959,6 +3722,7 @@ export function FilePortPanel({
 
     return items;
   }, [
+    capabilities?.pathFlavor,
     compareSource,
     currentDir,
     expandedDirs,
@@ -2967,8 +3731,10 @@ export function FilePortPanel({
     handleMoveToTrash,
     handlePickUpload,
     handleSmartPaste,
+    host.id,
     isMac,
     loadDirectory,
+    onOpenComparePanel,
     openConfigureMountModal,
     openFileDirectly,
     openPaseoTerminal,
@@ -2980,6 +3746,7 @@ export function FilePortPanel({
     toggleExpandDir,
     triggerDesktopAction,
     visibleNodes,
+    workspaceId,
     writeClipboard,
   ]);
 
@@ -2992,6 +3759,12 @@ export function FilePortPanel({
       setSortDirection(nextDir);
     };
     return [
+      {
+        id: "tb-auto-reveal",
+        group: "view",
+        label: autoReveal ? t("toolbar.autoRevealOn") : t("toolbar.autoRevealOff"),
+        onPress: toggleAutoReveal,
+      },
       {
         id: "tb-hidden",
         group: "view",
@@ -3076,6 +3849,7 @@ export function FilePortPanel({
       },
     ];
   }, [
+    autoReveal,
     currentDir,
     handlePickUpload,
     isMac,
@@ -3087,6 +3861,7 @@ export function FilePortPanel({
     sortDirection,
     sortField,
     t,
+    toggleAutoReveal,
     triggerDesktopAction,
   ]);
 
@@ -3188,6 +3963,15 @@ export function FilePortPanel({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
           <Button
             theme={theme}
+            label={autoReveal ? t("toolbar.autoRevealOn") : t("toolbar.autoRevealOff")}
+            icon={autoReveal ? "LocateFixed" : "Locate"}
+            iconOnly
+            compact
+            variant={autoReveal ? "primary" : "ghost"}
+            onPress={toggleAutoReveal}
+          />
+          <Button
+            theme={theme}
             label={t("toolbar.newFile")}
             icon="FilePlus"
             iconOnly
@@ -3224,16 +4008,6 @@ export function FilePortPanel({
           />
           <Button
             theme={theme}
-            label={t("toolbar.uploadFiles")}
-            icon="Upload"
-            iconOnly
-            compact
-            variant="ghost"
-            disabled={!currentDir || currentDir.mode !== "write"}
-            onPress={() => void handlePickUpload(false)}
-          />
-          <Button
-            theme={theme}
             label={t("toolbar.searchRecursive")}
             icon="Search"
             iconOnly
@@ -3256,97 +4030,254 @@ export function FilePortPanel({
             variant={toolbarMenuOpen ? "primary" : "ghost"}
             onPress={() => {
               setFloatingMenu(null);
+              setCollapsedBreadcrumbsMenu(null);
               setToolbarMenuOpen((v) => !v);
             }}
           />
         </View>
       </View>
 
-      {/* Breadcrumb bar (click any parent segment to step up!) */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 8,
-          paddingVertical: 4,
-          borderBottomWidth: 1,
-          borderBottomColor: c.border,
-          backgroundColor: c.surface0,
-          gap: 6,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("nav.roots")}
-          onPress={() => setRootsMenuOpen(true)}
+      {/* Smart Responsive Path / Breadcrumb Bar (auto-collapses middle parents into `…`, never clips current folder or RW/RO badge!) */}
+      {pathBarEditing ? (
+        <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 5,
-            paddingVertical: 2,
-            borderRadius: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderBottomWidth: 1,
+            borderBottomColor: c.border,
             backgroundColor: c.surface1,
-            borderWidth: 1,
-            borderColor: c.border,
+            gap: 6,
           }}
         >
-          <Icon name="HardDrive" size={11} color={c.accent} />
-          <Text numberOfLines={1} style={[tx.muted, { color: c.foreground, fontWeight: "600", maxWidth: 88 }]}>
-            {host.label}
-          </Text>
-        </Pressable>
+          <Icon name="FolderInput" size={13} color={c.accent} />
+          <TextInput
+            value={pathBarDraft}
+            onChangeText={setPathBarDraft}
+            placeholder={t("nav.pathInputPlaceholder")}
+            placeholderTextColor={c.foregroundMuted}
+            autoFocus
+            selectTextOnFocus
+            onSubmitEditing={() => {
+              const target = pathBarDraft.trim();
+              setPathBarEditing(false);
+              if (target && target !== currentDir?.displayPath) {
+                void handleNavigateToPath(target);
+              }
+            }}
+            style={{
+              flex: 1,
+              height: 22,
+              paddingHorizontal: 7,
+              paddingVertical: 1,
+              borderWidth: 1,
+              borderColor: c.accent,
+              borderRadius: 4,
+              color: c.foreground,
+              backgroundColor: c.surface0,
+              fontFamily: "monospace",
+              fontSize: 11,
+            }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("nav.goToPath")}
+            onPress={() => {
+              const target = pathBarDraft.trim();
+              setPathBarEditing(false);
+              if (target && target !== currentDir?.displayPath) {
+                void handleNavigateToPath(target);
+              }
+            }}
+            hitSlop={4}
+            style={{ padding: 2 }}
+          >
+            <Icon name="Check" size={13} color={c.statusSuccess} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("dialogs.cancel")}
+            onPress={() => setPathBarEditing(false)}
+            hitSlop={4}
+            style={{ padding: 2 }}
+          >
+            <Icon name="X" size={13} color={c.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : (
+        <View
+          ref={breadcrumbBarRef as never}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderBottomWidth: 1,
+            borderBottomColor: c.border,
+            backgroundColor: c.surface0,
+            gap: 5,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("nav.roots")}
+            onPress={() => setRootsMenuOpen(true)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              flexShrink: 0,
+              gap: 4,
+              paddingHorizontal: 5,
+              paddingVertical: 2,
+              borderRadius: 4,
+              backgroundColor: c.surface1,
+              borderWidth: 1,
+              borderColor: c.border,
+            }}
+          >
+            <Icon name="HardDrive" size={11} color={c.accent} />
+            <Text numberOfLines={1} style={[tx.muted, { color: c.foreground, fontWeight: "600", maxWidth: 78 }]}>
+              {host.label}
+            </Text>
+          </Pressable>
 
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-            {(currentDir?.breadcrumbs ?? []).map((seg, idx) => (
-              <View key={`${seg.displayPath}-${idx}`} style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-                {idx > 0 ? <Icon name="ChevronRight" size={11} color={c.foregroundMuted} /> : null}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={seg.label}
-                  onPress={() => {
-                    if (seg.authorized && seg.dirCap && sessionId) {
-                      void loadDirectory(sessionId, seg.dirCap);
-                    } else if (capabilities?.allowWiderRootGrants) {
-                      setGrantPrompt({ path: seg.displayPath });
-                    } else {
-                      toast.error(t("nav.permissionDenied"));
-                    }
-                  }}
+          <View
+            onLayout={(e) => {
+              const w = Math.round(e.nativeEvent.layout.width);
+              if (w > 0 && Math.abs(w - breadcrumbWidth) > 4) {
+                setBreadcrumbWidth(w);
+              }
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              overflow: "hidden",
+              gap: 1,
+            }}
+          >
+            {computeVisibleBreadcrumbs(currentDir?.breadcrumbs ?? [], breadcrumbWidth).map((item, idx) => {
+              if (item.kind === "ellipsis") {
+                return (
+                  <View key="bc-ellipsis" style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, gap: 1 }}>
+                    {idx > 0 ? <Icon name="ChevronRight" size={11} color={c.foregroundMuted} /> : null}
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("toolbar.collapsedParents")}
+                      onPress={() => {
+                        setFloatingMenu(null);
+                        setToolbarMenuOpen(false);
+                        setCollapsedBreadcrumbsMenu((prev) =>
+                          prev
+                            ? null
+                            : {
+                                anchor: { x: Math.min(96, Math.round(panelWidth * 0.28)), y: 66 },
+                                segments: item.hiddenSegments,
+                              },
+                        );
+                      }}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 5,
+                        paddingVertical: 1,
+                        borderRadius: 4,
+                        backgroundColor: pressed ? c.surface2 : c.surface1,
+                        borderWidth: 1,
+                        borderColor: c.border,
+                      })}
+                    >
+                      <Text style={[tx.muted, { color: c.foreground, fontWeight: "600", lineHeight: 14 }]}>…</Text>
+                    </Pressable>
+                  </View>
+                );
+              }
+              const seg = item.segment;
+              return (
+                <View
+                  key={`${seg.displayPath}-${item.index}`}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
-                    gap: 3,
-                    paddingHorizontal: 4,
-                    paddingVertical: 2,
-                    borderRadius: 4,
+                    flexShrink: item.isCurrent ? 1 : 0,
+                    minWidth: item.isCurrent ? 0 : undefined,
+                    gap: 1,
                   }}
                 >
-                  {!seg.authorized ? <Icon name="Lock" size={10} color={c.foregroundMuted} /> : null}
-                  <Text
-                    style={{
-                      color: idx === (currentDir?.breadcrumbs.length ?? 0) - 1 ? c.foreground : c.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: idx === (currentDir?.breadcrumbs.length ?? 0) - 1 ? "600" : "400",
+                  {idx > 0 ? <Icon name="ChevronRight" size={11} color={c.foregroundMuted} /> : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={seg.label}
+                    onPress={() => {
+                      if (item.isCurrent) {
+                        if (currentDir?.displayPath) {
+                          setPathBarDraft(currentDir.displayPath);
+                          setPathBarEditing(true);
+                        }
+                        return;
+                      }
+                      if (seg.authorized && seg.dirCap && sessionId) {
+                        void loadDirectory(sessionId, seg.dirCap);
+                      } else if (capabilities?.allowWiderRootGrants) {
+                        setGrantPrompt({ path: seg.displayPath });
+                      } else {
+                        toast.error(t("nav.permissionDenied"));
+                      }
                     }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      flexShrink: item.isCurrent ? 1 : 0,
+                      minWidth: item.isCurrent ? 0 : undefined,
+                      gap: 3,
+                      paddingHorizontal: 4,
+                      paddingVertical: 2,
+                      borderRadius: 4,
+                      backgroundColor: pressed ? c.surface1 : "transparent",
+                    })}
                   >
-                    {seg.label}
-                  </Text>
-                </Pressable>
-              </View>
-            ))}
+                    {!seg.authorized ? <Icon name="Lock" size={10} color={c.foregroundMuted} /> : null}
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                      style={{
+                        color: item.isCurrent ? c.foreground : c.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: item.isCurrent ? "600" : "400",
+                        flexShrink: item.isCurrent ? 1 : 0,
+                      }}
+                    >
+                      {seg.label}
+                    </Text>
+                  </Pressable>
+                </View>
+              );
+            })}
           </View>
-        </ScrollView>
 
-        {currentDir ? (
-          <Badge
-            theme={theme}
-            label={currentDir.mode === "write" ? t("nav.readWriteBadge") : t("nav.readOnlyBadge")}
-            tone={currentDir.mode === "write" ? "neutral" : "warning"}
-          />
-        ) : null}
-      </View>
+          {currentDir ? (
+            <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, gap: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("toolbar.editPath")}
+                onPress={() => {
+                  setPathBarDraft(currentDir.displayPath);
+                  setPathBarEditing(true);
+                }}
+                hitSlop={4}
+                style={{ padding: 2 }}
+              >
+                <Icon name="Pencil" size={11} color={c.foregroundMuted} />
+              </Pressable>
+              <Badge
+                theme={theme}
+                label={currentDir.mode === "write" ? t("nav.readWriteBadge") : t("nav.readOnlyBadge")}
+                tone={currentDir.mode === "write" ? "neutral" : "warning"}
+              />
+            </View>
+          ) : null}
+        </View>
+      )}
 
       {/* Filter bar */}
       {filterOpen ? (
@@ -3539,6 +4470,11 @@ export function FilePortPanel({
               {currentDir?.canGoUp ? (
                 <UpDropRow
                   label={t("nav.upRow")}
+                  parentHint={
+                    currentDir.breadcrumbs.length >= 2
+                      ? currentDir.breadcrumbs[currentDir.breadcrumbs.length - 2]?.label
+                      : undefined
+                  }
                   lockedLabel={t("nav.lockedBadge")}
                   locked={currentDir.upBoundaryReason === "grant_boundary"}
                   compact={layout.compact}
@@ -3571,6 +4507,28 @@ export function FilePortPanel({
                       </View>
                     );
                   }
+                  if (node.kind === "load-more-branch") {
+                    return (
+                      <View
+                        key={node.key}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingLeft: 12 + node.depth * 14,
+                          paddingVertical: 3,
+                        }}
+                      >
+                        <Button
+                          theme={theme}
+                          label={t("common.loadMore")}
+                          compact
+                          variant="ghost"
+                          busy={node.loading}
+                          onPress={() => void loadMoreBranch(node.dirPath)}
+                        />
+                      </View>
+                    );
+                  }
                   if (node.kind === "inline-create") {
                     return (
                       <InlineNameRow
@@ -3588,11 +4546,13 @@ export function FilePortPanel({
                     );
                   }
                   if (renamingNode && renamingNode.entry.id === node.entry.id) {
+                    const renameVisual = resolveEntryVisual(node.entry, node.isExpanded, c.surface0);
                     return (
                       <InlineNameRow
                         key={`rename:${node.key}`}
                         depth={node.depth}
-                        icon={entryIconName(node.entry, node.isExpanded)}
+                        svgIcon={renameVisual.icon}
+                        iconColor={renameVisual.color}
                         initialValue={node.entry.name}
                         placeholder={t("dialogs.namePlaceholder")}
                         theme={theme}
@@ -3601,6 +4561,11 @@ export function FilePortPanel({
                       />
                     );
                   }
+                  const isCompareStaged = Boolean(
+                    compareSource &&
+                      compareSource.hostId === host.id &&
+                      compareSource.entry.displayPath === node.entry.displayPath,
+                  );
                   return (
                     <TreeRow
                       key={node.key}
@@ -3608,7 +4573,14 @@ export function FilePortPanel({
                       depth={node.depth}
                       isFolderLike={node.isFolderLike}
                       isExpanded={node.isExpanded}
-                      selected={selectedEntry?.id === node.entry.id}
+                      selected={
+                        selectedEntry?.id === node.entry.id ||
+                        selectedEntry?.displayPath === node.entry.displayPath
+                      }
+                      isCompareSource={isCompareStaged}
+                      scrollIntoViewSeq={
+                        scrollTarget && scrollTarget.path === node.entry.displayPath ? scrollTarget.seq : undefined
+                      }
                       dropHovered={hoveredDropDir?.id === node.entry.id}
                       compact={layout.compact}
                       showColumns={showColumns}
@@ -3707,7 +4679,10 @@ export function FilePortPanel({
               <ScrollView style={{ flex: 1 }}>
                 <View style={{ gap: 8 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Icon name={entryIconName(selectedEntry)} size={16} color={c.accent} />
+                    {(() => {
+                      const selVisual = resolveEntryVisual(selectedEntry, false, c.surface1);
+                      return <Icon icon={selVisual.icon} size={17} color={selVisual.color} />;
+                    })()}
                     <Text numberOfLines={2} style={[tx.title, { flex: 1 }]}>
                       {selectedEntry.name}
                     </Text>
@@ -3901,6 +4876,30 @@ export function FilePortPanel({
         containerHeight={panelHeight}
         items={toolbarMenuItems}
         onClose={() => setToolbarMenuOpen(false)}
+      />
+
+      {/* Collapsed Breadcrumb Ancestors Floating Dropdown */}
+      <FloatingContextMenu
+        theme={theme}
+        open={Boolean(collapsedBreadcrumbsMenu)}
+        anchor={collapsedBreadcrumbsMenu?.anchor ?? null}
+        containerWidth={panelWidth}
+        containerHeight={panelHeight}
+        items={(collapsedBreadcrumbsMenu?.segments ?? []).map((seg, idx) => ({
+          id: `bc-hidden-${idx}-${seg.displayPath}`,
+          group: "parents",
+          label: seg.authorized ? seg.label : `🔒 ${seg.label}`,
+          onPress: () => {
+            if (seg.authorized && seg.dirCap && sessionId) {
+              void loadDirectory(sessionId, seg.dirCap);
+            } else if (capabilities?.allowWiderRootGrants) {
+              setGrantPrompt({ path: seg.displayPath });
+            } else {
+              toast.error(t("nav.permissionDenied"));
+            }
+          },
+        }))}
+        onClose={() => setCollapsedBreadcrumbsMenu(null)}
       />
 
       {/* Roots & Recent Directories Modal */}
@@ -4100,16 +5099,6 @@ export function FilePortPanel({
         onCancel={(id) => queue.cancel(id)}
         onClearDone={() => queue.clearCompleted()}
         onClose={() => setTransfersOpen(false)}
-      />
-
-      {/* On-demand Two-File Compare Diff Modal */}
-      <FileCompareModal
-        theme={theme}
-        open={Boolean(comparePair)}
-        sessionId={sessionId}
-        left={comparePair?.left ?? null}
-        right={comparePair?.right ?? null}
-        onClose={() => setComparePair(null)}
       />
 
       {/* Hidden 0x0 Paseo native Markdown link bridge: opens multiple files simultaneously in native Paseo tabs */}

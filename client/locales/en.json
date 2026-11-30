@@ -14,11 +14,11 @@
     "other": "Special"
   },
   "app": {
-    "name": "Vela",
-    "panelTitle": "Vela",
-    "editorTitle": "Vela Compare",
-    "settingsTitle": "Vela",
-    "openInExplorer": "Open Vela in Explorer"
+    "name": "Folder",
+    "panelTitle": "Folder",
+    "editorTitle": "Folder Compare",
+    "settingsTitle": "Folder",
+    "openInExplorer": "Open Folder in Explorer"
   },
   "nav": {
     "up": "Parent directory",
@@ -38,7 +38,9 @@
     "grantRead": "Allow read-only",
     "grantReadWrite": "Allow read & write",
     "readOnlyBadge": "RO",
-    "readWriteBadge": "RW"
+    "readWriteBadge": "RW",
+    "pathInputPlaceholder": "Enter path and press Enter…",
+    "goToPath": "Go to path"
   },
   "toolbar": {
     "uploadFiles": "Upload files",
@@ -47,6 +49,10 @@
     "newFolder": "New folder",
     "showHidden": "Show hidden files",
     "hideHidden": "Hide hidden files",
+    "autoRevealOn": "Following active file (click to pause)",
+    "autoRevealOff": "Follow active file (off)",
+    "editPath": "Edit path",
+    "collapsedParents": "Show parent folders",
     "filterPlaceholder": "Filter current folder (/)…",
     "searchRecursive": "Search under folder",
     "searchPlaceholder": "Search filenames recursively…",
@@ -88,14 +94,29 @@
   },
   "editor": {
     "emptyTitle": "No file open",
-    "emptyHint": "Double-click any file in Vela or right-click → Open to the Side.",
+    "emptyHint": "Double-click any file in Folder or right-click → Open to the Side.",
     "save": "Save",
     "saved": "File saved",
     "saveFailed": "Could not save file.",
     "viewText": "Text",
     "viewHex": "Hex",
     "truncatedReadOnly": "File exceeds the 1 MiB inline editor cap; showing read-only preview.",
-    "compareTitle": "Compare: {{left}} ↔ {{right}}"
+    "compareTitle": "Compare: {{left}} ↔ {{right}}",
+    "emptyCompareTitle": "No files selected for comparison",
+    "emptyCompareHint": "Right-click a file in Folder → Select for Compare, then right-click a second file → Compare with Selected.",
+    "splitView": "Split",
+    "unifiedView": "Unified",
+    "collapseUnchanged": "Collapse unchanged",
+    "expandUnchanged": "Show all lines",
+    "hiddenLines": "Show {{count}} unchanged line(s)",
+    "prevChange": "Previous change",
+    "nextChange": "Next change",
+    "swapSides": "Swap left and right",
+    "identicalTitle": "Files are identical",
+    "identicalHint": "No line differences were found between the two compared files.",
+    "changesCount": "{{count}} change(s)",
+    "openLeftNative": "Open left file in editor tab",
+    "openRightNative": "Open right file in editor tab"
   },
   "transfer": {
     "dropOverlayTitle": "Drop files or folders to upload",
@@ -204,6 +225,8 @@
     "preferredTerminal": "Preferred external terminal",
     "deviceSection": "Explorer Preferences",
     "showHiddenDefault": "Show hidden files by default",
+    "autoRevealActiveFile": "Follow active editor file automatically",
+    "autoRevealActiveFileHint": "Automatically reveal and focus the active Paseo editor tab inside Folder.",
     "rememberRecents": "Remember recent paths on this device",
     "showPreviewOnWide": "Show inspector pane in wide layouts",
     "preferredDesktopHost": "Local desktop host for Reveal / External Terminal",

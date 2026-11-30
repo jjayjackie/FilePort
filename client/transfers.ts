@@ -137,12 +137,17 @@ function canOfferKeepBoth(conflict?: MutationConflict): boolean {
  */
 export class TransferQueue {
   private readonly items: TransferItemState[] = [];
+  private readonly itemsById = new Map<string, TransferItemState>();
   private readonly pendingUploads: UploadTask[] = [];
   private readonly activeUploads = new Map<string, UploadTask>();
   private readonly conflictUploads = new Map<string, UploadTask>();
   private readonly activeDownloads = new Map<string, DownloadTask>();
   private readonly listeners = new Set<() => void>();
   private readonly itemSettledCallbacks = new Map<string, (item: TransferItemState) => void>();
+  private readonly itemSnapshots = new Map<string, TransferItemState>();
+  private readonly dirtyItemIds = new Set<string>();
+  private notifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private snapshotDirty = false;
   private snapshot: readonly TransferItemState[] = [];
   private binarySupported: boolean | null = null;
   private maxConcurrent = 2;
@@ -162,7 +167,12 @@ export class TransferQueue {
     return () => this.listeners.delete(listener);
   };
 
-  getSnapshot = (): readonly TransferItemState[] => this.snapshot;
+  getSnapshot = (): readonly TransferItemState[] => {
+    if (this.snapshotDirty) {
+      this.rebuildSnapshot();
+    }
+    return this.snapshot;
+  };
 
   setMaxConcurrent(limit: number): void {
     const clamped = Math.max(1, Math.min(4, Math.floor(limit)));
@@ -172,21 +182,108 @@ export class TransferQueue {
     }
   }
 
+  private isItemSnapshotFresh(cached: TransferItemState, live: TransferItemState): boolean {
+    return (
+      cached.phase === live.phase &&
+      cached.bytesTransferred === live.bytesTransferred &&
+      cached.totalBytes === live.totalBytes &&
+      cached.name === live.name &&
+      cached.relativePath === live.relativePath &&
+      cached.error === live.error &&
+      cached.errorCode === live.errorCode &&
+      cached.conflict === live.conflict &&
+      cached.serverTransferId === live.serverTransferId
+    );
+  }
+
+  private rebuildSnapshot(): void {
+    const dirty = this.dirtyItemIds.size > 0 ? new Set(this.dirtyItemIds) : null;
+    this.dirtyItemIds.clear();
+    const nextSnapshot: TransferItemState[] = new Array(this.items.length);
+    for (let i = 0; i < this.items.length; i += 1) {
+      const item = this.items[i];
+      const cached = this.itemSnapshots.get(item.id);
+      if (cached && (!dirty || !dirty.has(item.id)) && this.isItemSnapshotFresh(cached, item)) {
+        nextSnapshot[i] = cached;
+      } else {
+        const snap = { ...item };
+        this.itemSnapshots.set(item.id, snap);
+        nextSnapshot[i] = snap;
+      }
+    }
+    this.snapshotDirty = false;
+    this.snapshot = nextSnapshot;
+  }
+
+  private flushListeners(): void {
+    if (this.disposed) return;
+    if (this.notifyTimer !== null) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    if (this.listeners.size > 0) {
+      if (this.snapshotDirty) {
+        this.rebuildSnapshot();
+      }
+      for (const listener of this.listeners) listener();
+    }
+  }
+
+  private scheduleNotify(): void {
+    if (this.disposed || this.listeners.size === 0) return;
+    if (this.notifyTimer !== null) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      this.flushListeners();
+    }, 32);
+  }
+
+  /**
+   * O(1) per-item transition handler: delivers terminal batch callbacks immediately without scanning
+   * the whole queue, and coalesces high-frequency UI snapshot notifications across large batches.
+   */
+  private emitItem(item: TransferItemState, immediate = false): void {
+    if (this.disposed) return;
+    this.dirtyItemIds.add(item.id);
+    this.snapshotDirty = true;
+
+    let settledCb: ((snap: TransferItemState) => void) | undefined;
+    let settledSnap: TransferItemState | undefined;
+    if (TERMINAL_TRANSFER_PHASES.has(item.phase)) {
+      const cb = this.itemSettledCallbacks.get(item.id);
+      if (cb) {
+        this.itemSettledCallbacks.delete(item.id);
+        settledSnap = { ...item };
+        this.itemSnapshots.set(item.id, settledSnap);
+        settledCb = cb;
+      }
+    }
+
+    if (immediate) {
+      this.flushListeners();
+    } else {
+      this.scheduleNotify();
+    }
+    if (settledCb && settledSnap) {
+      settledCb(settledSnap);
+    }
+  }
+
+  /** Structural/batch notification: marks snapshot dirty and flushes any newly settled callbacks. */
   private emit(): void {
     if (this.disposed) return;
+    this.snapshotDirty = true;
     const settledToNotify: Array<{ cb: (item: TransferItemState) => void; item: TransferItemState }> = [];
-    this.snapshot = this.items.map((item) => {
-      const copy = { ...item };
-      if (TERMINAL_TRANSFER_PHASES.has(copy.phase)) {
-        const cb = this.itemSettledCallbacks.get(copy.id);
-        if (cb) {
-          this.itemSettledCallbacks.delete(copy.id);
-          settledToNotify.push({ cb, item: copy });
-        }
+    for (const [id, cb] of this.itemSettledCallbacks) {
+      const live = this.itemsById.get(id);
+      if (live && TERMINAL_TRANSFER_PHASES.has(live.phase)) {
+        this.itemSettledCallbacks.delete(id);
+        const snap = { ...live };
+        this.itemSnapshots.set(id, snap);
+        settledToNotify.push({ cb, item: snap });
       }
-      return copy;
-    });
-    for (const listener of this.listeners) listener();
+    }
+    this.flushListeners();
     for (const { cb, item } of settledToNotify) {
       cb(item);
     }
@@ -225,6 +322,7 @@ export class TransferQueue {
         }
       }
       this.items.unshift(stateItem);
+      this.itemsById.set(stateItem.id, stateItem);
     };
     if (this.disposed || input.dropped.length === 0) return createdIds;
 
@@ -411,6 +509,9 @@ export class TransferQueue {
       void this.runUploadTask(task).finally(() => {
         this.activeUploads.delete(task.item.id);
         this.pump();
+        if (this.activeUploads.size === 0 && this.pendingUploads.length === 0 && this.snapshotDirty) {
+          this.flushListeners();
+        }
       });
     }
   }
@@ -433,13 +534,13 @@ export class TransferQueue {
         if (task.cancelled || this.disposed) {
           task.item.phase = "aborted";
           void task.file.close?.();
-          this.emit();
+          this.emitItem(task.item, true);
           return;
         }
         if (choice === "skip") {
           task.item.phase = "skipped";
           void task.file.close?.();
-          this.emit();
+          this.emitItem(task.item, true);
           return;
         }
         if (choice === "keepBoth" && !prompt.canKeepBoth) {
@@ -447,7 +548,7 @@ export class TransferQueue {
           task.item.error = undefined;
           task.item.errorCode = "keepBothDenied";
           void task.file.close?.();
-          this.emit();
+          this.emitItem(task.item, true);
           return;
         }
         if (choice === "replace" && !prompt.canReplace) {
@@ -455,7 +556,7 @@ export class TransferQueue {
           task.item.error = undefined;
           task.item.errorCode = "replaceDenied";
           void task.file.close?.();
-          this.emit();
+          this.emitItem(task.item, true);
           return;
         }
         task.policy = choice;
@@ -468,13 +569,13 @@ export class TransferQueue {
         task.item.errorCode = undefined;
         task.item.errorParams = undefined;
         this.pendingUploads.push(task);
-        this.emit();
+        this.emitItem(task.item, true);
         this.pump();
       },
     };
     task.item.conflict = prompt;
     this.conflictUploads.set(task.item.id, task);
-    this.emit();
+    this.emitItem(task.item, true);
   }
 
   /**
@@ -498,7 +599,7 @@ export class TransferQueue {
   > {
     if (task.item.phase !== "committing") {
       task.item.phase = "committing";
-      this.emit();
+      this.emitItem(task.item);
     }
     let delayMs = this.pollBaseMs;
     let finishRetries = 0;
@@ -598,7 +699,7 @@ export class TransferQueue {
     try {
       if (task.cancelled || this.disposed) {
         task.item.phase = "aborted";
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
@@ -617,7 +718,7 @@ export class TransferQueue {
           // Replayed settled commit from idempotent retry MUST render as committed, never skipped!
           task.item.phase = "committed";
           task.item.bytesTransferred = task.file.size;
-          this.emit();
+          this.emitItem(task.item);
           if (!this.disposed) task.onDirectoryMutated?.();
           return;
         }
@@ -625,11 +726,11 @@ export class TransferQueue {
           task.item.phase = "indeterminate";
           task.item.errorCode = "indeterminateOutcome";
           task.item.error = beginRes.receipt.message;
-          this.emit();
+          this.emitItem(task.item);
           return;
         }
         task.item.phase = "skipped";
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
@@ -641,7 +742,7 @@ export class TransferQueue {
       transferId = beginRes.transfer!;
       task.item.serverTransferId = transferId;
       task.item.phase = "transferring";
-      this.emit();
+      this.emitItem(task.item);
 
       const hasher = new Sha256Hasher();
       let offset = beginRes.nextOffset ?? 0;
@@ -670,7 +771,7 @@ export class TransferQueue {
         if (task.cancelled || this.disposed) {
           const st = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
           task.item.phase = st?.phase === "committed" ? "committed" : "aborted";
-          this.emit();
+          this.emitItem(task.item);
           return;
         }
         const end = Math.min(offset + chunkSize, task.file.size);
@@ -705,7 +806,7 @@ export class TransferQueue {
           offset = nextOffset;
           chunkRetries = 0;
           task.item.bytesTransferred = offset;
-          this.emit();
+          this.emitItem(task.item);
         } catch (chunkErr) {
           if (task.cancelled || this.disposed) throw chunkErr;
           // Reconcile server state before failing or aborting!
@@ -713,7 +814,7 @@ export class TransferQueue {
           if (st?.phase === "committed") {
             task.item.phase = "committed";
             task.item.bytesTransferred = task.file.size;
-            this.emit();
+            this.emitItem(task.item);
             if (!this.disposed) task.onDirectoryMutated?.();
             return;
           }
@@ -725,7 +826,7 @@ export class TransferQueue {
             }
             offset = st.acknowledgedOffset;
             task.item.bytesTransferred = offset;
-            this.emit();
+            this.emitItem(task.item);
             continue;
           }
           throw chunkErr;
@@ -735,7 +836,7 @@ export class TransferQueue {
       if (task.cancelled || this.disposed) {
         const status = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
         task.item.phase = status?.phase === "committed" ? "committed" : "aborted";
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
@@ -745,7 +846,7 @@ export class TransferQueue {
         task.item.phase = "failed";
         task.item.errorCode = "checksumMismatch";
         task.item.error = "Source file changed while streaming";
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
       finalDigest = computedDigest;
@@ -756,12 +857,12 @@ export class TransferQueue {
           if (abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed") {
             task.item.phase = "committed";
             task.item.bytesTransferred = task.file.size;
-            this.emit();
+            this.emitItem(task.item);
             if (!this.disposed) task.onDirectoryMutated?.();
             return "done";
           }
           task.item.phase = "aborted";
-          this.emit();
+          this.emitItem(task.item);
           return "done";
         }
         if (reconciled.kind === "unknown_outcome") {
@@ -769,7 +870,7 @@ export class TransferQueue {
           task.item.phase = "indeterminate";
           task.item.errorCode = "indeterminateOutcome";
           task.item.error = reconciled.message;
-          this.emit();
+          this.emitItem(task.item);
           return "done";
         }
         if (reconciled.kind === "receipt") {
@@ -782,25 +883,25 @@ export class TransferQueue {
         if (st.phase === "committed") {
           task.item.phase = "committed";
           task.item.bytesTransferred = task.file.size;
-          this.emit();
+          this.emitItem(task.item);
           if (!this.disposed) task.onDirectoryMutated?.();
           return "done";
         }
         if (st.phase === "aborted" || st.phase === "expired") {
           task.item.phase = st.phase;
-          this.emit();
+          this.emitItem(task.item);
           return "done";
         }
         if (st.phase === "skipped") {
           task.item.phase = "skipped";
-          this.emit();
+          this.emitItem(task.item);
           return "done";
         }
         if (st.phase === "indeterminate") {
           task.item.phase = "indeterminate";
           task.item.errorCode = "indeterminateOutcome";
           if (st.error) task.item.error = st.error;
-          this.emit();
+          this.emitItem(task.item);
           return "done";
         }
         return {
@@ -813,7 +914,7 @@ export class TransferQueue {
 
       commitStarted = true;
       task.item.phase = "committing";
-      this.emit();
+      this.emitItem(task.item);
 
       let finishReceipt: RpcOutput<typeof uploadFinish>;
       try {
@@ -840,7 +941,7 @@ export class TransferQueue {
 
       if (finishReceipt.status === "skipped") {
         task.item.phase = "skipped";
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
@@ -854,7 +955,7 @@ export class TransferQueue {
         task.item.phase = "indeterminate";
         task.item.errorCode = "indeterminateOutcome";
         if (finishReceipt.message) task.item.error = finishReceipt.message;
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
@@ -865,13 +966,13 @@ export class TransferQueue {
         } else {
           task.item.errorCode = "uploadFailed";
         }
-        this.emit();
+        this.emitItem(task.item);
         return;
       }
 
       task.item.phase = "committed";
       task.item.bytesTransferred = task.file.size;
-      this.emit();
+      this.emitItem(task.item);
       if (!this.disposed) task.onDirectoryMutated?.();
     } catch (error) {
       // If commit had already started and user did NOT cancel, NEVER abort on a transient transport error!
@@ -880,14 +981,14 @@ export class TransferQueue {
         if (reconciled.kind === "transfer" && (reconciled.status.phase === "committed" || reconciled.status.finalReceipt?.status === "committed")) {
           task.item.phase = "committed";
           task.item.bytesTransferred = task.file.size;
-          this.emit();
+          this.emitItem(task.item);
           if (!this.disposed) task.onDirectoryMutated?.();
           return;
         }
         if (reconciled.kind === "receipt" && reconciled.receipt.status === "committed") {
           task.item.phase = "committed";
           task.item.bytesTransferred = task.file.size;
-          this.emit();
+          this.emitItem(task.item);
           if (!this.disposed) task.onDirectoryMutated?.();
           return;
         }
@@ -895,14 +996,14 @@ export class TransferQueue {
           task.item.phase = "indeterminate";
           task.item.errorCode = "indeterminateOutcome";
           task.item.error = reconciled.message;
-          this.emit();
+          this.emitItem(task.item);
           return;
         }
         if (reconciled.kind === "cancelled") {
           const abortSt = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
           task.item.phase =
             abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed" ? "committed" : "aborted";
-          this.emit();
+          this.emitItem(task.item);
           return;
         }
       }
@@ -912,7 +1013,7 @@ export class TransferQueue {
         if (opCheck?.found && opCheck.receipt?.status === "committed") {
           task.item.phase = "committed";
           task.item.bytesTransferred = task.file.size;
-          this.emit();
+          this.emitItem(task.item);
           task.onDirectoryMutated?.();
           return;
         }
@@ -925,7 +1026,7 @@ export class TransferQueue {
           task.item.bytesTransferred = task.file.size;
           task.item.error = undefined;
           task.item.errorCode = undefined;
-          this.emit();
+          this.emitItem(task.item);
           if (!this.disposed) task.onDirectoryMutated?.();
           return;
         }
@@ -934,7 +1035,7 @@ export class TransferQueue {
       if (!task.cancelled && !this.disposed) {
         task.item.error = error instanceof Error ? error.message : String(error);
       }
-      this.emit();
+      this.emitItem(task.item);
     } finally {
       // Keep source download/clipboard leases open across conflict retries; close ONLY once upload settles terminally!
       if (TERMINAL_TRANSFER_PHASES.has(task.item.phase)) {
@@ -979,6 +1080,7 @@ export class TransferQueue {
       cancelled: false,
     };
     this.items.unshift(item);
+    this.itemsById.set(item.id, item);
     this.activeDownloads.set(item.id, dlTask);
     this.emit();
 
@@ -990,7 +1092,7 @@ export class TransferQueue {
 
       if (dlTask.cancelled || this.disposed) {
         item.phase = "aborted";
-        this.emit();
+        this.emitItem(item, true);
         return { ok: false, reason: "cancelled" };
       }
 
@@ -1009,7 +1111,7 @@ export class TransferQueue {
         if (dlTask.cancelled || this.disposed) {
           await input.rpc.jobCancel({ session: input.session, jobId }).catch(() => {});
           item.phase = "aborted";
-          this.emit();
+          this.emitItem(item, true);
           return { ok: false, reason: "cancelled" };
         }
         const st = await input.rpc.jobStatus({ session: input.session, jobId, limit: 1 });
@@ -1019,14 +1121,14 @@ export class TransferQueue {
         }
         if (st.status === "cancelled") {
           item.phase = "aborted";
-          this.emit();
+          this.emitItem(item, true);
           return { ok: false, reason: "cancelled" };
         }
         if (st.status === "failed") {
           item.phase = "failed";
           if (st.error) item.error = st.error;
           else item.errorCode = "downloadPrepFailed";
-          this.emit();
+          this.emitItem(item, true);
           return { ok: false, reason: st.error ?? "download_prep_failed" };
         }
         await new Promise<void>((r) => {
@@ -1041,11 +1143,11 @@ export class TransferQueue {
       item.totalBytes = prepared.totalSize;
       item.serverTransferId = prepared.transfer;
       item.phase = "transferring";
-      this.emit();
+      this.emitItem(item, true);
 
       if (dlTask.cancelled || this.disposed) {
         item.phase = "aborted";
-        this.emit();
+        this.emitItem(item, true);
         return { ok: false, reason: "cancelled" };
       }
 
@@ -1058,7 +1160,7 @@ export class TransferQueue {
       if ("error" in writer) {
         item.phase = writer.error === "cancelled" ? "aborted" : "failed";
         if (writer.error !== "cancelled") item.error = writer.error;
-        this.emit();
+        this.emitItem(item, true);
         return { ok: false, reason: writer.error };
       }
       dlTask.writer = writer;
@@ -1069,7 +1171,7 @@ export class TransferQueue {
         if (dlTask.cancelled || this.disposed) {
           await writer.abort().catch(() => {});
           item.phase = "aborted";
-          this.emit();
+          this.emitItem(item, true);
           return { ok: false, reason: "cancelled" };
         }
         let bytes: Uint8Array;
@@ -1090,7 +1192,7 @@ export class TransferQueue {
         if (dlTask.cancelled || this.disposed) {
           await writer.abort().catch(() => {});
           item.phase = "aborted";
-          this.emit();
+          this.emitItem(item, true);
           return { ok: false, reason: "cancelled" };
         }
         if (bytes.byteLength === 0) break;
@@ -1098,31 +1200,31 @@ export class TransferQueue {
         await writer.write(bytes);
         offset += bytes.byteLength;
         item.bytesTransferred = offset;
-        this.emit();
+        this.emitItem(item);
       }
 
       if (hasher.digestHex() !== prepared.sha256) {
         await writer.abort().catch(() => {});
         item.phase = "failed";
         item.errorCode = "checksumMismatch";
-        this.emit();
+        this.emitItem(item, true);
         return { ok: false, reason: "checksum_mismatch" };
       }
       await writer.finish();
       item.phase = "committed";
       item.bytesTransferred = prepared.totalSize;
-      this.emit();
+      this.emitItem(item, true);
       return { ok: true, fileName: prepared.fileName };
     } catch (error) {
       await dlTask.writer?.abort().catch(() => {});
       if (dlTask.cancelled || this.disposed) {
         item.phase = "aborted";
-        this.emit();
+        this.emitItem(item, true);
         return { ok: false, reason: "cancelled" };
       }
       item.phase = "failed";
       item.error = error instanceof Error ? error.message : String(error);
-      this.emit();
+      this.emitItem(item, true);
       return { ok: false, reason: item.error };
     } finally {
       this.activeDownloads.delete(item.id);
@@ -1196,6 +1298,9 @@ export class TransferQueue {
           this.itemSettledCallbacks.delete(item.id);
           flushed.push({ cb, item: { ...item } });
         }
+        this.itemSnapshots.delete(item.id);
+        this.dirtyItemIds.delete(item.id);
+        this.itemsById.delete(item.id);
         this.items.splice(i, 1);
       }
     }
@@ -1209,6 +1314,14 @@ export class TransferQueue {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.notifyTimer !== null) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    this.dirtyItemIds.clear();
+    this.itemSnapshots.clear();
+    this.itemsById.clear();
+    this.snapshotDirty = false;
 
     for (const task of this.pendingUploads.splice(0)) {
       task.cancelled = true;
@@ -1418,24 +1531,6 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
   }
 }
 
-async function listAllEntriesOnSource(
-  rpc: CrossHostWorkspaceRpc,
-  session: string,
-  dirCap: string,
-): Promise<FileEntry[]> {
-  const all: FileEntry[] = [];
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  while (true) {
-    const res = await rpc.dirList(session, dirCap, cursor);
-    all.push(...res.items);
-    if (!res.nextCursor || seenCursors.has(res.nextCursor)) break;
-    seenCursors.add(res.nextCursor);
-    cursor = res.nextCursor;
-  }
-  return all;
-}
-
 /**
  * Streams files and recursive directory trees from `sourceRpc` (Workspace A on Host A)
  * directly into `destQueue` / `destRpc` (Workspace B on Host B).
@@ -1515,6 +1610,7 @@ export async function executeCrossHostEntryTransfer(input: {
     }>
   >();
   let skippedCount = 0;
+  let visitedCount = 0;
 
   const walkEntry = async (
     entry: FileEntry,
@@ -1526,10 +1622,11 @@ export async function executeCrossHostEntryTransfer(input: {
     }> | null,
     relInsideRoot: string,
   ): Promise<void> => {
-    if (dropped.length >= maxEntries) {
+    if (visitedCount >= maxEntries) {
       skippedCount += 1;
       return;
     }
+    visitedCount += 1;
     const rel = [...prefix, entry.name];
     if (rootDirManifest && relInsideRoot) {
       rootDirManifest.push({
@@ -1548,10 +1645,28 @@ export async function executeCrossHostEntryTransfer(input: {
     }
     if (entry.kind === "directory") {
       dropped.push({ kind: "directory", relativeSegments: rel });
-      const children = await listAllEntriesOnSource(input.sourceRpc, activeSourceSession, entry.id);
-      for (const child of children) {
-        const childRelInsideRoot = relInsideRoot ? `${relInsideRoot}/${child.name}` : child.name;
-        await walkEntry(child, rel, rootDirManifest, childRelInsideRoot);
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      while (true) {
+        if (visitedCount >= maxEntries) {
+          skippedCount += 1;
+          break;
+        }
+        const page = await input.sourceRpc.dirList(activeSourceSession, entry.id, cursor);
+        let budgetExhausted = false;
+        for (const child of page.items) {
+          if (visitedCount >= maxEntries) {
+            skippedCount += 1;
+            budgetExhausted = true;
+            break;
+          }
+          const childRelInsideRoot = relInsideRoot ? `${relInsideRoot}/${child.name}` : child.name;
+          await walkEntry(child, rel, rootDirManifest, childRelInsideRoot);
+        }
+        if (budgetExhausted) break;
+        if (!page.nextCursor || seenCursors.has(page.nextCursor)) break;
+        seenCursors.add(page.nextCursor);
+        cursor = page.nextCursor;
       }
       return;
     }
@@ -1581,16 +1696,17 @@ export async function executeCrossHostEntryTransfer(input: {
   // can NEVER hide a failed/skipped/aborted file and trigger source cleanup!
   const settledOutcomes = new Map<string, TransferPhase>();
   let resolveBatchWait: (() => void) | null = null;
-  let expectedBatchIds: string[] = [];
+  let expectedIdSet: Set<string> | null = null;
+  let settledExpectedCount = 0;
   const checkBatchDone = () => {
-    if (resolveBatchWait && expectedBatchIds.length > 0 && expectedBatchIds.every((id) => settledOutcomes.has(id))) {
+    if (resolveBatchWait && expectedIdSet && expectedIdSet.size > 0 && settledExpectedCount >= expectedIdSet.size) {
       const done = resolveBatchWait;
       resolveBatchWait = null;
       done();
     }
   };
 
-  expectedBatchIds = await input.destQueue.enqueueDroppedItems({
+  const expectedBatchIds = await input.destQueue.enqueueDroppedItems({
     rpc: input.destRpc,
     session: input.destSession,
     targetDirCap: input.destDirCap,
@@ -1600,12 +1716,23 @@ export async function executeCrossHostEntryTransfer(input: {
     onItemSettled: (item) => {
       if (!settledOutcomes.has(item.id)) {
         settledOutcomes.set(item.id, item.phase);
+        if (expectedIdSet?.has(item.id)) {
+          settledExpectedCount += 1;
+        }
       }
       checkBatchDone();
     },
   });
 
-  if (expectedBatchIds.length > 0 && !expectedBatchIds.every((id) => settledOutcomes.has(id))) {
+  expectedIdSet = new Set(expectedBatchIds);
+  settledExpectedCount = 0;
+  for (const id of expectedIdSet) {
+    if (settledOutcomes.has(id)) {
+      settledExpectedCount += 1;
+    }
+  }
+
+  if (expectedIdSet.size > 0 && settledExpectedCount < expectedIdSet.size) {
     await new Promise<void>((resolveWait) => {
       resolveBatchWait = resolveWait;
       checkBatchDone();
@@ -1664,7 +1791,7 @@ export async function executeCrossHostEntryTransfer(input: {
 
 /**
  * Streaming `BrowserFileLike` backed by an already-staged clipboard download lease on a local desktop host,
- * letting a remote SSH Vela workspace pull OS clipboard files/folders/screenshots with constant memory.
+ * letting a remote SSH Folder workspace pull OS clipboard files/folders/screenshots with constant memory.
  */
 export class StagedClipboardBrowserFile implements BrowserFileLike {
   readonly name: string;

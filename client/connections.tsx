@@ -822,6 +822,18 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                 }}
               />
               <SettingsSwitch
+                label={t("settings.autoRevealActiveFile")}
+                hint={t("settings.autoRevealActiveFileHint")}
+                value={devicePrefs.values.autoRevealActiveFile}
+                disabled={devicePrefs.saving}
+                onValueChange={(next) => {
+                  void saveDevicePrefs(
+                    { ...devicePrefs.values, autoRevealActiveFile: next },
+                    devicePrefs.revision,
+                  );
+                }}
+              />
+              <SettingsSwitch
                 label={t("settings.rememberRecents")}
                 value={devicePrefs.values.rememberRecentPaths}
                 disabled={devicePrefs.saving}

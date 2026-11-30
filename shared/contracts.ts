@@ -306,6 +306,7 @@ export const entryMove = defineRpc({
     session: CapSchema,
     sourceSession: CapSchema.optional(),
     entries: z.array(CapSchema).min(1).max(200),
+    expectedRevs: z.array(RevSchema).max(200).optional(),
     destination: CapSchema,
     policy: ConflictPolicySchema.default("fail"),
     op: OpIdSchema,

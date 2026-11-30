@@ -1,5 +1,5 @@
 {
-  "name": "vela",
+  "name": "folder",
   "private": true,
   "version": "0.1.0",
   "description": "VS Code-style File Explorer for Paseo with parent navigation, cross-workspace transfer, drag-and-drop, universal OS clipboard paste, and zero-touch local mount integration.",
@@ -35,12 +35,12 @@
   },
   "license": "MIT",
   "author": "jjayjackie",
-  "homepage": "https://github.com/jjayjackie/FilePort",
+  "homepage": "https://github.com/jjayjackie/Folder",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jjayjackie/FilePort.git"
+    "url": "git+https://github.com/jjayjackie/Folder.git"
   },
   "bugs": {
-    "url": "https://github.com/jjayjackie/FilePort/issues"
+    "url": "https://github.com/jjayjackie/Folder/issues"
   }
 }
