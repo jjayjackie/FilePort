@@ -1,14 +1,13 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, open, readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { isValidSegmentName } from "../../shared/frames";
 import type { ConflictPolicy, HostSettings } from "../../shared/schemas";
-import { randomCap } from "../crypto";
 import { buildKeepBothName, copySingleFileAtomic, publishFileNoReplace, statOptional } from "../filesystem";
 import type { RootManager } from "../roots";
-import { ensurePrivateDir } from "../storage";
+import { ensurePrivateDir, randomCap } from "../storage";
 import type { TransferManager } from "../transfers";
 import type { DesktopLaunchEnvironment } from "./launch";
 
@@ -320,20 +319,28 @@ async function resolveUniqueChildName(destDir: string, desiredName: string, poli
   return null;
 }
 
-async function writeAtomicTextFile(destPath: string, text: string): Promise<void> {
+async function writeAtomicTextFile(
+  destPath: string,
+  text: string,
+  options: { beforePublish?: () => void } = {},
+): Promise<void> {
   const tmpPath = join(destPath, "..", `.fileport-clip-${process.pid}-${randomCap().slice(0, 12)}`);
-  const fd = await open(tmpPath, "wx", 0o600);
+  let published = false;
+  let fd: Awaited<ReturnType<typeof open>> | null = null;
   try {
+    fd = await open(tmpPath, "wx", 0o600);
     await fd.writeFile(Buffer.from(text, "utf8"));
     await fd.sync().catch(() => {});
-  } finally {
-    await fd.close().catch(() => {});
-  }
-  try {
+    await fd.close();
+    fd = null;
+    options.beforePublish?.();
     await publishFileNoReplace(tmpPath, destPath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => {});
-    throw error;
+    published = true;
+  } finally {
+    if (fd) await fd.close().catch(() => {});
+    if (!published) {
+      await unlink(tmpPath).catch(() => {});
+    }
   }
 }
 
@@ -350,7 +357,46 @@ export class DesktopClipboardService {
     this.reader = customReader ?? ((dir) => defaultReadOsClipboard(dir, this.launchEnv));
   }
 
+  private assertPublishAllowed(
+    session: ReturnType<RootManager["requireHandle"]>["session"],
+    targetPath: string,
+    kind: "file" | "directory",
+  ): void {
+    const parent = dirname(targetPath);
+    if (!this.roots.hasWriteAccess(session, parent) || !this.roots.hasWriteAccess(session, targetPath)) {
+      throw new Error("Destination directory is read-only or write permission was revoked");
+    }
+    if (this.roots.isBlockedByReadPolicyForCreate(targetPath, kind)) {
+      throw new Error("Destination path is blocked by a configured read-only host policy");
+    }
+  }
+
+  private async collectProposedTreeDescendants(
+    srcDir: string,
+    relPrefix: string,
+    maxEntries: number,
+    out: Array<{ relPath: string; kind: "file" | "directory" | "symlink" }>,
+  ): Promise<void> {
+    if (out.length >= maxEntries) return;
+    const children = await readdir(srcDir, { withFileTypes: true }).catch(() => []);
+    for (const child of children) {
+      if (out.length >= maxEntries) return;
+      if (!isValidSegmentName(child.name)) continue;
+      const full = join(srcDir, child.name);
+      const st = await lstat(full, { bigint: true }).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+      const relPath = relPrefix ? `${relPrefix}/${child.name}` : child.name;
+      if (st.isDirectory()) {
+        out.push({ relPath, kind: "directory" });
+        await this.collectProposedTreeDescendants(full, relPath, maxEntries, out);
+      } else if (st.isFile()) {
+        out.push({ relPath, kind: "file" });
+      }
+    }
+  }
+
   private async copyTreeRecursive(
+    session: ReturnType<RootManager["requireHandle"]>["session"],
     srcPath: string,
     destPath: string,
     budget: { remainingEntries: number; remainingBytes: number; skippedCount: number },
@@ -370,21 +416,45 @@ export class DesktopClipboardService {
         budget.skippedCount += 1;
         return false;
       }
+      this.assertPublishAllowed(session, destPath, "file");
       budget.remainingEntries -= 1;
       budget.remainingBytes -= size;
-      await copySingleFileAtomic(srcPath, destPath, Number(st.mode) & 0o777, { expectedSrcStat: st });
+      await copySingleFileAtomic(srcPath, destPath, Number(st.mode) & 0o777, {
+        expectedSrcStat: st,
+        beforePublish: () => this.assertPublishAllowed(session, destPath, "file"),
+      });
       return true;
     }
     if (st.isDirectory()) {
+      this.assertPublishAllowed(session, destPath, "directory");
       budget.remainingEntries -= 1;
-      await mkdir(destPath, { mode: Number(st.mode) & 0o777 || 0o755 });
-      const children = await readdir(srcPath, { withFileTypes: true });
-      for (const child of children) {
-        if (!isValidSegmentName(child.name)) {
-          budget.skippedCount += 1;
-          continue;
+      const desiredMode = Number(st.mode) & 0o777;
+      // On POSIX, create read-only source directories (e.g. 0555 / 0000) with temporary owner-write bits
+      // so non-root users can populate children, then restore exact source mode on every exit!
+      const needsModeRestore = process.platform !== "win32" && (desiredMode & 0o700) !== 0o700;
+      const createMode = process.platform === "win32" ? desiredMode || 0o755 : desiredMode | 0o700;
+      await mkdir(destPath, { mode: createMode });
+      let copyError: unknown = null;
+      try {
+        const children = await readdir(srcPath, { withFileTypes: true });
+        for (const child of children) {
+          if (!isValidSegmentName(child.name)) {
+            budget.skippedCount += 1;
+            continue;
+          }
+          await this.copyTreeRecursive(session, join(srcPath, child.name), join(destPath, child.name), budget);
         }
-        await this.copyTreeRecursive(join(srcPath, child.name), join(destPath, child.name), budget);
+      } catch (err) {
+        copyError = err;
+        throw err;
+      } finally {
+        if (needsModeRestore) {
+          if (copyError) {
+            await chmod(destPath, desiredMode).catch(() => {});
+          } else {
+            await chmod(destPath, desiredMode);
+          }
+        }
       }
       return true;
     }
@@ -441,7 +511,11 @@ export class DesktopClipboardService {
         if (!targetName) {
           return { status: "empty", count: 0, createdNames: [], skippedCount: 1 };
         }
-        await writeAtomicTextFile(join(destDir, targetName), snap.text);
+        const targetFull = join(destDir, targetName);
+        this.assertPublishAllowed(destResolved.session, targetFull, "file");
+        await writeAtomicTextFile(targetFull, snap.text, {
+          beforePublish: () => this.assertPublishAllowed(destResolved.session, targetFull, "file"),
+        });
         return { status: "committed", count: 1, createdNames: [targetName], skippedCount: 0 };
       }
 
@@ -450,7 +524,11 @@ export class DesktopClipboardService {
         if (!targetName) {
           return { status: "empty", count: 0, createdNames: [], skippedCount: 1 };
         }
-        await copySingleFileAtomic(snap.tempPngPath, join(destDir, targetName), 0o644);
+        const targetFull = join(destDir, targetName);
+        this.assertPublishAllowed(destResolved.session, targetFull, "file");
+        await copySingleFileAtomic(snap.tempPngPath, targetFull, 0o644, {
+          beforePublish: () => this.assertPublishAllowed(destResolved.session, targetFull, "file"),
+        });
         return { status: "committed", count: 1, createdNames: [targetName], skippedCount: 0 };
       }
 
@@ -461,6 +539,7 @@ export class DesktopClipboardService {
         remainingBytes: settings.maxStagedBytes,
         skippedCount: 0,
       };
+      let createdCount = 0;
       const createdNames: string[] = [];
       for (const rawPath of snap.paths) {
         const cleanName = basename(rawPath);
@@ -482,17 +561,31 @@ export class DesktopClipboardService {
           budget.skippedCount += 1;
           continue;
         }
-        const ok = await this.copyTreeRecursive(realSrc, join(destDir, targetName), budget);
+        const targetFull = join(destDir, targetName);
+        const srcTopStat = await lstat(realSrc, { bigint: true }).catch(() => null);
+        if (!srcTopStat || srcTopStat.isSymbolicLink()) {
+          budget.skippedCount += 1;
+          continue;
+        }
+        if (srcTopStat.isDirectory()) {
+          const descendants: Array<{ relPath: string; kind: "file" | "directory" | "symlink" }> = [];
+          await this.collectProposedTreeDescendants(realSrc, "", settings.maxRecursiveEntries, descendants);
+          this.roots.assertTreePathsNotBlockedByReadPolicy(targetFull, descendants);
+        }
+        const ok = await this.copyTreeRecursive(destResolved.session, realSrc, targetFull, budget);
         if (ok) {
-          createdNames.push(targetName);
+          createdCount += 1;
+          if (createdNames.length < 200) {
+            createdNames.push(targetName);
+          }
         }
       }
-      if (createdNames.length === 0) {
+      if (createdCount === 0) {
         return { status: "empty", count: 0, createdNames: [], skippedCount: budget.skippedCount };
       }
       return {
         status: "committed",
-        count: createdNames.length,
+        count: createdCount,
         createdNames,
         skippedCount: budget.skippedCount,
       };

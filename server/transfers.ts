@@ -109,6 +109,7 @@ interface DownloadLease {
   tempArchivePath: string | null;
   tempArchiveIdentity: { dev: bigint; ino: bigint } | null;
   clipboardDirectLease?: boolean;
+  clipboardSourceIdentity?: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
   phase: TransferPhase;
   acknowledgedOffset: number;
   expiresAtMs: number;
@@ -847,6 +848,9 @@ export class TransferManager {
 
       if (offset !== lease.acknowledgedOffset) {
         throw new Error(`Out-of-order upload chunk: expected offset ${lease.acknowledgedOffset}, got ${offset}`);
+      }
+      if (bytes.byteLength === 0 && lease.declaredSize > 0) {
+        throw new Error("Empty upload chunk is not allowed for non-empty file");
       }
       if (offset + bytes.byteLength > lease.declaredSize) {
         throw new Error("Upload chunk exceeds declared file size");
@@ -2184,6 +2188,12 @@ export class TransferManager {
       tempArchivePath: options.cleanupTempOnClose ? filePath : null,
       tempArchiveIdentity: options.cleanupTempOnClose ? { dev: fdStat.dev, ino: fdStat.ino } : null,
       clipboardDirectLease: true,
+      clipboardSourceIdentity: {
+        dev: fdStat.dev,
+        ino: fdStat.ino,
+        size: fdStat.size,
+        mtimeNs: fdStat.mtimeNs,
+      },
       phase: "pending",
       acknowledgedOffset: 0,
       expiresAtMs,
@@ -2250,7 +2260,29 @@ export class TransferManager {
         }
       } else if (!lease.handle) {
         const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
-        lease.handle = await open(lease.sourceCanonicalPath, readFlags);
+        const reopened = await open(lease.sourceCanonicalPath, readFlags);
+        try {
+          const reopenedStat = await reopened.stat({ bigint: true });
+          const expected = lease.clipboardSourceIdentity;
+          if (
+            !reopenedStat.isFile() ||
+            !expected ||
+            reopenedStat.dev !== expected.dev ||
+            reopenedStat.ino !== expected.ino ||
+            reopenedStat.size !== expected.size ||
+            reopenedStat.mtimeNs !== expected.mtimeNs
+          ) {
+            await reopened.close().catch(() => {});
+            await this.cleanupDownloadLease(lease, "aborted");
+            throw new Error("Staged clipboard file changed on disk since staging");
+          }
+          lease.handle = reopened;
+        } catch (reopenErr) {
+          if (lease.handle !== reopened) {
+            await reopened.close().catch(() => {});
+          }
+          throw reopenErr;
+        }
       }
       if (!lease.handle) throw new Error("Download file handle is closed");
       if (offset >= lease.totalSize) {

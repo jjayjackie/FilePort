@@ -643,6 +643,7 @@ export function FilePortPanel({
   const currentDirPathRef = useRef<string | null>(null);
   const currentDirCapRef = useRef<string | null>(null);
   const uploadRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyRefreshPathsRef = useRef<Set<string>>(new Set());
   const autoExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipNextSelfMutatedRef = useRef(false);
 
@@ -800,8 +801,10 @@ export function FilePortPanel({
     truncated: boolean;
   }>({ running: false, scanned: 0, truncated: false });
   const activeSearchJobRef = useRef<{ session: string; jobId: string } | null>(null);
+  const currentSearchJobIdRef = useRef<string | null>(null);
   const searchGenRef = useRef(0);
   const searchPaginatedRef = useRef(false);
+  const searchLoadingMoreRef = useRef(false);
   const searchLoadedCountRef = useRef(0);
   searchLoadedCountRef.current = searchHits.length;
 
@@ -1165,8 +1168,13 @@ export function FilePortPanel({
 
   const setHoveredFolderTarget = useCallback(
     (entry: FileEntry | null, hovered: boolean) => {
-      clearAutoExpandTimer();
       const next = hovered && entry ? { id: entry.id, displayPath: entry.displayPath } : null;
+      const prev = hoveredDropDirRef.current;
+      // Avoid clearing/restarting the 550 ms auto-expand timer (and re-rendering) on repeated dragover events on the same folder!
+      if (prev?.id === next?.id && prev?.displayPath === next?.displayPath) {
+        return;
+      }
+      clearAutoExpandTimer();
       hoveredDropDirRef.current = next;
       setHoveredDropDir(next);
       if (hovered && entry && isFolderLikeEntry(entry) && !expandedDirsRef.current[entry.displayPath]) {
@@ -1263,6 +1271,39 @@ export function FilePortPanel({
     [handleNavigateToPath, history, historyIndex],
   );
 
+  const scheduleDebouncedBranchRefresh = useCallback(
+    (originSession: string, originDirPath: string, destPath: string) => {
+      if (
+        !mountedRef.current ||
+        activeSessionRef.current !== originSession ||
+        currentDirPathRef.current !== originDirPath
+      ) {
+        return;
+      }
+      dirtyRefreshPathsRef.current.add(destPath);
+      if (uploadRefreshTimerRef.current) {
+        clearTimeout(uploadRefreshTimerRef.current);
+      }
+      uploadRefreshTimerRef.current = setTimeout(() => {
+        uploadRefreshTimerRef.current = null;
+        const pathsToRefresh = [...dirtyRefreshPathsRef.current];
+        dirtyRefreshPathsRef.current.clear();
+        const liveCap = currentDirCapRef.current;
+        if (
+          mountedRef.current &&
+          liveCap &&
+          activeSessionRef.current === originSession &&
+          currentDirPathRef.current === originDirPath
+        ) {
+          for (const dirtyPath of pathsToRefresh) {
+            void refreshBranchOrRoot(dirtyPath);
+          }
+        }
+      }, 120);
+    },
+    [refreshBranchOrRoot],
+  );
+
   const handleUploadItems = useCallback(
     (dropped: DroppedUploadItem[], targetCap?: string, targetPath?: string) => {
       if (!sessionId || !currentDir || dropped.length === 0) return;
@@ -1277,32 +1318,11 @@ export function FilePortPanel({
         targetDisplayPath: destPath,
         dropped,
         onDirectoryMutated: () => {
-          if (
-            !mountedRef.current ||
-            activeSessionRef.current !== originSession ||
-            currentDirPathRef.current !== originDirPath
-          ) {
-            return;
-          }
-          if (uploadRefreshTimerRef.current) {
-            clearTimeout(uploadRefreshTimerRef.current);
-          }
-          uploadRefreshTimerRef.current = setTimeout(() => {
-            uploadRefreshTimerRef.current = null;
-            const liveCap = currentDirCapRef.current;
-            if (
-              mountedRef.current &&
-              liveCap &&
-              activeSessionRef.current === originSession &&
-              currentDirPathRef.current === originDirPath
-            ) {
-              void refreshBranchOrRoot(destPath);
-            }
-          }, 120);
+          scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
         },
       });
     },
-    [currentDir, queue, refreshBranchOrRoot, sessionId, transferRpc],
+    [currentDir, queue, scheduleDebouncedBranchRefresh, sessionId, transferRpc],
   );
 
   // Suppress Electron/Paseo's native Copy/Paste/Select All context menu everywhere inside FilePort
@@ -1726,8 +1746,21 @@ export function FilePortPanel({
       destCap: string,
       destPath: string,
       clearClipboardOnCut: boolean,
+      initiatingCopiedAtMs?: number,
     ) => {
       if (!sessionId || !currentDir || payload.entries.length === 0) return;
+
+      const clearInitiatingCutClipboard = () => {
+        if (!clearClipboardOnCut) return;
+        const currentClip = getSharedFileClipboard();
+        if (
+          currentClip &&
+          currentClip.mode === "cut" &&
+          (initiatingCopiedAtMs === undefined || currentClip.copiedAtMs === initiatingCopiedAtMs)
+        ) {
+          setSharedFileClipboard(null);
+        }
+      };
 
       // Path A: Same host (same workspace OR cross-workspace instant native OS copy/move via sourceSession!)
       if (payload.sourceHostId === host.id) {
@@ -1744,39 +1777,69 @@ export function FilePortPanel({
           return;
         }
 
-        const runSameHostJob = async (srcSessionId: string, entryCaps: string[]) => {
-          const rpc = mode === "cut" ? callEntryMove : callEntryCopy;
-          const { jobId } = await rpc({
-            session: sessionId,
-            sourceSession: srcSessionId !== sessionId ? srcSessionId : undefined,
-            entries: entryCaps,
-            destination: destCap,
-            policy: "keepBoth",
-            op: randomUuidClient(),
-          });
+        const pollSameHostJob = async (jobId: string) => {
+          let transientErrors = 0;
           for (let attempt = 0; attempt < 300; attempt += 1) {
             await new Promise<void>((r) => {
               setTimeout(() => r(), 140);
             });
-            const st = await callJobStatus({ session: sessionId, jobId, limit: 100 });
-            if (st.status !== "running") {
-              return st;
+            try {
+              const st = await callJobStatus({ session: sessionId, jobId, limit: 100 });
+              transientErrors = 0;
+              if (st.status !== "running") {
+                return st;
+              }
+            } catch (pollErr) {
+              transientErrors += 1;
+              if (transientErrors >= 5) {
+                throw pollErr;
+              }
             }
           }
           return null;
         };
 
+        const isConfirmedExpiredSessionError = (err: unknown): boolean => {
+          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          return msg.includes("unknown or expired") || msg.includes("unknown session") || msg.includes("expired session");
+        };
+
+        const startSameHostJob = async (srcSessionId: string, entryCaps: string[], opId: string) => {
+          const rpc = mode === "cut" ? callEntryMove : callEntryCopy;
+          return rpc({
+            session: sessionId,
+            sourceSession: srcSessionId !== sessionId ? srcSessionId : undefined,
+            entries: entryCaps,
+            destination: destCap,
+            policy: "keepBoth",
+            op: opId,
+          });
+        };
+
         try {
           toast.show(t("common.jobRunning"), { variant: "info" });
           const isCrossWorkspace = payload.sourceSession !== sessionId;
-          let finalStatus: Awaited<ReturnType<typeof runSameHostJob>> = null;
+          const initialOpId = randomUuidClient();
+          let finalStatus: Awaited<ReturnType<typeof pollSameHostJob>> = null;
           let needsReopenRetry = false;
+          let startedJobId: string | null = null;
 
           try {
-            finalStatus = await runSameHostJob(
+            const started = await startSameHostJob(
               payload.sourceSession,
               payload.entries.map((e) => e.id),
+              initialOpId,
             );
+            startedJobId = started.jobId;
+          } catch (startErr) {
+            if (!isCrossWorkspace || !isConfirmedExpiredSessionError(startErr)) {
+              throw startErr;
+            }
+            needsReopenRetry = true;
+          }
+
+          if (startedJobId) {
+            finalStatus = await pollSameHostJob(startedJobId);
             if (
               isCrossWorkspace &&
               finalStatus &&
@@ -1785,12 +1848,9 @@ export function FilePortPanel({
             ) {
               needsReopenRetry = true;
             }
-          } catch (firstErr) {
-            if (!isCrossWorkspace) throw firstErr;
-            needsReopenRetry = true;
           }
 
-          // If the origin workspace session expired after switching tabs, silently reopen it and re-acquire caps!
+          // If the origin workspace session expired after switching tabs, reopen it and verify EVERY entry's path, kind, and revision!
           if (needsReopenRetry) {
             const reopened = await callSessionOpen({ workspaceId: payload.sourceWorkspaceId, protocol: 1 });
             const resolvedParent = await callDirResolvePath({
@@ -1800,25 +1860,32 @@ export function FilePortPanel({
             if (resolvedParent.status !== "ok" || !resolvedParent.directory) {
               throw new Error(t("conflict.boundary_denied"));
             }
-            const freshList = await callDirList({
-              session: reopened.session,
-              dir: resolvedParent.directory.dir,
-              limit: 500,
-              hidden: true,
-              sort: "name",
-              direction: "asc",
-            });
             const freshCaps: string[] = [];
             for (const orig of payload.entries) {
-              const hit = freshList.items.find(
-                (item) => item.displayPath === orig.displayPath || item.name === orig.name,
+              // O(1) exact-name lookup avoids enumerating huge parent directories & capability FIFO eviction!
+              const exactRes = await callDirList({
+                session: reopened.session,
+                dir: resolvedParent.directory.dir,
+                exactName: orig.name,
+                limit: 200,
+                hidden: true,
+                sort: "name",
+                direction: "asc",
+              });
+              const hit = exactRes.items.find(
+                (item) =>
+                  item.displayPath === orig.displayPath &&
+                  item.kind === orig.kind &&
+                  item.revision === orig.revision,
               );
               if (hit) freshCaps.push(hit.id);
             }
-            if (freshCaps.length === 0) {
-              throw new Error(t("conflict.not_found"));
+            if (freshCaps.length !== payload.entries.length) {
+              throw new Error(t("conflict.revision_mismatch"));
             }
-            finalStatus = await runSameHostJob(reopened.session, freshCaps);
+            const retryOpId = startedJobId ? randomUuidClient() : initialOpId;
+            const retried = await startSameHostJob(reopened.session, freshCaps, retryOpId);
+            finalStatus = await pollSameHostJob(retried.jobId);
           }
 
           if (finalStatus) {
@@ -1843,8 +1910,14 @@ export function FilePortPanel({
             }
           }
 
-          if (mode === "cut" && clearClipboardOnCut) {
-            setSharedFileClipboard(null);
+          const sameHostFullySucceeded = Boolean(
+            finalStatus &&
+              finalStatus.status === "completed" &&
+              (!finalStatus.conflicts || finalStatus.conflicts.length === 0) &&
+              finalStatus.processedCount > 0,
+          );
+          if (mode === "cut" && sameHostFullySucceeded) {
+            clearInitiatingCutClipboard();
           }
           await refreshBranchOrRoot(destPath);
           if (mode === "cut" && normSrcParent !== normDest) {
@@ -1871,19 +1944,24 @@ export function FilePortPanel({
       }
       try {
         toast.show(t("common.jobRunning"), { variant: "info" });
+        const originSession = sessionId;
+        const originDirPath = currentDir.displayPath;
         const res = await executeCrossHostEntryTransfer({
           sourceRpc: sourceBridge.workspaceRpc,
           payload,
           mode,
           destQueue: queue,
           destRpc: transferRpc,
-          destSession: sessionId,
+          destSession: originSession,
           destDirCap: destCap,
           destDisplayPath: destPath,
           onDestMutated: () => {
-            void refreshBranchOrRoot(destPath);
+            scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
           },
         });
+        if (res.transferredCount > 0) {
+          scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
+        }
         if (res.skippedCount > 0) {
           toast.show(t("conflict.skipped_entry"), { variant: "warning" });
         } else if (res.transferredCount > 0) {
@@ -1895,9 +1973,7 @@ export function FilePortPanel({
           );
         }
         if (mode === "cut" && res.sourceCleaned) {
-          if (clearClipboardOnCut) {
-            setSharedFileClipboard(null);
-          }
+          clearInitiatingCutClipboard();
           notifyWorkspaceFsMutated(payload.sourceHostId);
         }
       } catch (error) {
@@ -1915,6 +1991,7 @@ export function FilePortPanel({
       host.id,
       queue,
       refreshBranchOrRoot,
+      scheduleDebouncedBranchRefresh,
       sessionId,
       t,
       toast,
@@ -1940,22 +2017,36 @@ export function FilePortPanel({
         targetCap,
         targetPath,
         true,
+        clipboard.copiedAtMs,
       );
     },
     [clipboard, currentDir, sessionId, transferEntriesToDestination],
   );
 
-  // Universal OS + FilePort Smart Paste: supports Windows Win+V (images/HTML/text), macOS Finder/WeChat/Feishu/Preview
-  // files/folders/images/text, Windows Explorer files/folders, Linux Wayland/X11, AND FilePort internal clipboard!
+  // Universal OS + Vela Smart Paste: supports Windows Win+V (images/HTML/text), macOS Finder/WeChat/Feishu/Preview
+  // files/folders/images/text, Windows Explorer files/folders, Linux Wayland/X11, AND Vela internal clipboard!
   const handleSmartPaste = useCallback(
     async (destCap?: string, destPath?: string, browserPayload?: ExtractedClipboardPayload) => {
       if (!sessionId || !currentDir) return;
-      if (currentDir.mode !== "write") {
-        toast.error(t("conflict.boundary_denied"));
-        return;
-      }
       const targetCap = destCap ?? currentDir.dir;
       const targetPath = destPath ?? currentDir.displayPath;
+      // Enforce actual destination writability (both current directory and any selected child folder).
+      if (targetCap === currentDir.dir) {
+        if (currentDir.mode !== "write") {
+          toast.error(t("conflict.boundary_denied"));
+          return;
+        }
+      } else {
+        const knownDest =
+          entries.find((e) => e.id === targetCap) ??
+          Object.values(expandedDirsRef.current)
+            .flatMap((b) => b.items)
+            .find((e) => e.id === targetCap);
+        if (knownDest && !knownDest.writable) {
+          toast.error(t("conflict.boundary_denied"));
+          return;
+        }
+      }
       const internalClip = clipboard && clipboard.entries.length > 0 ? clipboard : null;
 
       // 1. Browser PasteEvent already yielded real non-generic files/folders (not a macOS Finder icon PNG)
@@ -1967,7 +2058,7 @@ export function FilePortPanel({
         return;
       }
 
-      // 2. Browser PasteEvent text matches FilePort's own copy marker -> execute fast internal copy/move!
+      // 2. Browser PasteEvent text matches Vela's own copy marker -> execute fast internal copy/move!
       if (
         browserPayload &&
         internalClip?.systemClipboardEcho &&
@@ -1979,7 +2070,7 @@ export function FilePortPanel({
         return;
       }
 
-      // 3. Query native OS clipboard on the user's local desktop host when:
+      // 3. Query native OS clipboard on the user's verified local desktop host when:
       //    - Right-Click -> Paste (`!browserPayload`)
       //    - Browser PasteEvent had 0 files (e.g. copied folder in Explorer/Finder)
       //    - Browser PasteEvent only exposed a generic `image.png` alongside filename text (macOS Finder icon trap!)
@@ -2009,57 +2100,73 @@ export function FilePortPanel({
               }
               if (res.status === "committed" && res.count > 0) {
                 await refreshBranchOrRoot(targetPath);
+                if (res.skippedCount > 0) {
+                  toast.show(t("transfer.droppedSkipped", { count: res.skippedCount }), { variant: "warning" });
+                }
                 toast.show(t("common.pastedFromSystem", { count: res.count }), { variant: "success" });
                 return;
               }
+              if (res.skippedCount > 0) {
+                toast.show(t("transfer.droppedSkipped", { count: res.skippedCount }), { variant: "warning" });
+                return;
+              }
             }
-          } else {
-            // Remote SSH workspace: pull OS clipboard files/folders from the user's local desktop bridge!
-            if (best.bridge.stageClipboard && best.bridge.workspaceRpc) {
-              const staged = await best.bridge.stageClipboard({
-                ignoreIfTextEquals: internalClip?.systemClipboardEcho,
-                allowText: !browserPayload,
-              });
-              if (staged.status === "unchanged_internal" && internalClip) {
-                await handlePasteClipboard(targetCap, targetPath);
-                return;
+          } else if (best.bridge.stageClipboard && best.bridge.workspaceRpc) {
+            // Remote SSH workspace: pull OS clipboard files/folders via verified local desktop bridge
+            // and route publication strictly through the remote host's TransferQueue + targetCap!
+            const staged = await best.bridge.stageClipboard({
+              ignoreIfTextEquals: internalClip?.systemClipboardEcho,
+              allowText: !browserPayload,
+            });
+            if (staged.status === "unchanged_internal" && internalClip) {
+              await handlePasteClipboard(targetCap, targetPath);
+              return;
+            }
+            if (staged.status === "staged" && staged.items.length > 0) {
+              if (staged.skippedCount > 0) {
+                toast.show(t("transfer.droppedSkipped", { count: staged.skippedCount }), { variant: "warning" });
               }
-              if (staged.status === "staged" && staged.items.length > 0) {
-                const rpc = best.bridge.workspaceRpc;
-                const uploadItems: DroppedUploadItem[] = [];
-                for (const item of staged.items) {
-                  if (item.kind === "directory") {
-                    uploadItems.push({ kind: "directory", relativeSegments: item.relativeSegments });
-                  } else if (item.transfer) {
-                    const name = item.relativeSegments[item.relativeSegments.length - 1] ?? "clipboard.bin";
-                    uploadItems.push({
-                      kind: "file",
-                      relativeSegments: item.relativeSegments,
-                      file: new StagedClipboardBrowserFile(rpc, item.transfer, name, item.size),
-                    });
-                  }
-                }
-                if (uploadItems.length > 0) {
-                  handleUploadItems(uploadItems, targetCap, targetPath);
-                  return;
+              const rpc = best.bridge.workspaceRpc;
+              const uploadItems: DroppedUploadItem[] = [];
+              for (const item of staged.items) {
+                if (item.kind === "directory") {
+                  uploadItems.push({ kind: "directory", relativeSegments: item.relativeSegments });
+                } else if (item.transfer) {
+                  const name = item.relativeSegments[item.relativeSegments.length - 1] ?? "clipboard.bin";
+                  uploadItems.push({
+                    kind: "file",
+                    relativeSegments: item.relativeSegments,
+                    file: new StagedClipboardBrowserFile(rpc, item.transfer, name, item.size, item.sha256),
+                  });
                 }
               }
-            } else if (best.bridge.pasteClipboardToMount) {
-              const mountRes = await best.bridge
-                .pasteClipboardToMount({
-                  remoteHostId: host.id,
-                  remoteHostName: capabilities?.hostname ?? host.label,
-                  remoteHomePath: capabilities?.homePath ?? null,
-                  sshTargetHint: best.sshTargetHint,
-                  remoteDestDir: targetPath,
-                  remoteFlavor: capabilities?.pathFlavor ?? "posix",
-                })
-                .catch(() => ({ copiedCount: 0 }));
-              if (mountRes.copiedCount > 0) {
-                await refreshBranchOrRoot(targetPath);
-                toast.show(t("common.pastedFromSystem", { count: mountRes.copiedCount }), { variant: "success" });
+              if (uploadItems.length > 0) {
+                handleUploadItems(uploadItems, targetCap, targetPath);
                 return;
               }
+            } else if (staged.skippedCount > 0) {
+              toast.show(t("transfer.droppedSkipped", { count: staged.skippedCount }), { variant: "warning" });
+              return;
+            }
+          } else if (best.bridge.readLocalClipboardItems) {
+            // Zero-local-plugin SSH desktop bridge: read-only local clipboard staging published strictly via remote TransferQueue + targetCap!
+            const localRead = await best.bridge.readLocalClipboardItems({
+              ignoreIfTextEquals: internalClip?.systemClipboardEcho,
+            });
+            if (localRead.status === "unchanged_internal" && internalClip) {
+              await handlePasteClipboard(targetCap, targetPath);
+              return;
+            }
+            if (localRead.status === "staged" && localRead.items.length > 0) {
+              if (localRead.skippedCount > 0) {
+                toast.show(t("transfer.droppedSkipped", { count: localRead.skippedCount }), { variant: "warning" });
+              }
+              handleUploadItems(localRead.items, targetCap, targetPath);
+              return;
+            }
+            if (localRead.skippedCount > 0) {
+              toast.show(t("transfer.droppedSkipped", { count: localRead.skippedCount }), { variant: "warning" });
+              return;
             }
           }
         } catch {
@@ -2096,16 +2203,13 @@ export function FilePortPanel({
     },
     [
       callClipboardPaste,
-      capabilities?.homePath,
-      capabilities?.hostname,
-      capabilities?.pathFlavor,
       capabilities?.supportsNativeDesktopOpen,
       clipboard,
       currentDir,
+      entries,
       handlePasteClipboard,
       handleUploadItems,
       host.id,
-      host.label,
       hosts,
       preferredDesktopHostId,
       refreshBranchOrRoot,
@@ -2294,6 +2398,8 @@ export function FilePortPanel({
   // Recursive search with automatic cancellation on close/unmount
   const cancelActiveSearch = useCallback(() => {
     searchGenRef.current += 1;
+    searchLoadingMoreRef.current = false;
+    currentSearchJobIdRef.current = null;
     const active = activeSearchJobRef.current;
     activeSearchJobRef.current = null;
     if (active) {
@@ -2348,6 +2454,7 @@ export function FilePortPanel({
         return;
       }
       activeSearchJobRef.current = { session: sessionId, jobId };
+      currentSearchJobIdRef.current = jobId;
       setSearchJobId(jobId);
 
       for (let attempt = 0; attempt < 300; attempt += 1) {
@@ -2376,21 +2483,33 @@ export function FilePortPanel({
   }, [callJobCancel, callJobStatus, callSearchStart, cancelActiveSearch, currentDir, searchQuery, sessionId, showHidden, toast]);
 
   const handleLoadMoreSearchHits = useCallback(async () => {
-    if (!sessionId || !searchJobId || !searchNextCursor) return;
+    if (!sessionId || !searchJobId || !searchNextCursor || searchLoadingMoreRef.current) return;
+    const myGen = searchGenRef.current;
+    const myJobId = searchJobId;
+    searchLoadingMoreRef.current = true;
     try {
       searchPaginatedRef.current = true;
       const st = await callJobStatus({
         session: sessionId,
-        jobId: searchJobId,
+        jobId: myJobId,
         cursor: searchNextCursor,
         limit: 100,
       });
+      if (!mountedRef.current || myGen !== searchGenRef.current || currentSearchJobIdRef.current !== myJobId) {
+        return;
+      }
       if (st.searchHits) {
         setSearchHits((prev) => [...prev, ...st.searchHits!]);
       }
       setSearchNextCursor(st.nextCursor ?? null);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (mountedRef.current && myGen === searchGenRef.current && currentSearchJobIdRef.current === myJobId) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (myGen === searchGenRef.current) {
+        searchLoadingMoreRef.current = false;
+      }
     }
   }, [callJobStatus, searchJobId, searchNextCursor, sessionId, toast]);
 

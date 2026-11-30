@@ -236,6 +236,7 @@ export class RootManager {
     this.grantsFilePath = join(dataDir, "root-grants.json");
     this.excludedDirs.add(resolve(dataDir));
     const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+    this.excludedDirs.add(resolve(join(paseoHome, "plugin-data", "vela")));
     this.excludedDirs.add(resolve(join(paseoHome, "plugin-data", "file-port")));
   }
 
@@ -1121,6 +1122,9 @@ export class RootManager {
     if (!handle || handle.sessionId !== sessionId) {
       throw new Error("Invalid, expired, or revoked file handle");
     }
+    // Promote actively accessed capabilities to MRU so active parent handles are never evicted by FIFO churn.
+    this.caps.delete(cap);
+    this.caps.set(cap, handle);
     if (this.isExcludedInternalPath(handle.lexicalPath) || this.isExcludedInternalPath(handle.canonicalPath)) {
       this.caps.delete(cap);
       throw new Error("Access to FilePort private plugin data is forbidden");

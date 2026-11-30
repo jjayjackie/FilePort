@@ -275,11 +275,11 @@ try {
   });
   assert.equal(resolved.status, "ok");
 
-  // Confirm Paseo v0.18.1 `require`-only bundle factory used stable `$PASEO_HOME/plugin-data/file-port`!
+  // Confirm Paseo v0.18.1 `require`-only bundle factory used stable `$PASEO_HOME/plugin-data/vela`!
   const { stat } = await import("node:fs/promises");
-  const expectedStableDataDir = join(tempPaseoHome, "plugin-data", "file-port");
+  const expectedStableDataDir = join(tempPaseoHome, "plugin-data", "vela");
   const stableStat = await stat(expectedStableDataDir);
-  assert.equal(stableStat.isDirectory(), true, "Expected stable $PASEO_HOME/plugin-data/file-port store");
+  assert.equal(stableStat.isDirectory(), true, "Expected stable $PASEO_HOME/plugin-data/vela store");
 } finally {
   if (typeof serverDispose === "function") {
     await serverDispose();
@@ -438,7 +438,7 @@ const clientDispose = clientContribute({
   },
 });
 
-assert.equal(registeredPanels.length, 1, "Only FilePort Explorer panel should be registered (native Paseo editor opens files)");
+assert.equal(registeredPanels.length, 1, "Only Vela Explorer panel should be registered (native Paseo editor opens files)");
 assert.equal(registeredPanels[0].id, "browser");
 assert.deepEqual(Array.from(registeredPanels[0].locations), ["explorer", "workspace"]);
 assert.equal(registeredScreens.length, 0, "Zero standalone plugin screens (no pairing/Connections jump!)");
@@ -446,7 +446,7 @@ assert.equal(registeredSidebarItems.length, 0, "Zero global sidebar items");
 assert.equal(registeredSettings.length, 1);
 assert.equal(registeredSettings[0].id, "settings");
 assert.equal(registeredCommands.length, 1);
-assert.equal(registeredCommands[0].id, "open-file-port-explorer");
+assert.equal(registeredCommands[0].id, "open-vela-explorer");
 
 // Exercise the REAL registered zero-pairing Desktop RPC Bridge from index.client.tsx!
 const desktopRegistry = clientSandbox.__filePortDesktopBridgeV2__;

@@ -69,7 +69,7 @@ test("OVERVIEW.md and OVERVIEW.zh-CN.md satisfy Paseo registry validator rules",
 });
 
 test("sidebar SVG icon complies with Paseo inline SVG safety rules", async () => {
-  const svg = await readFile(join(root, "client/icons/file-port.svg"), "utf8");
+  const svg = await readFile(join(root, "client/icons/vela.svg"), "utf8");
   assert.ok(svg.trimStart().startsWith("<svg"));
   assert.ok(svg.includes("currentColor"));
   assert.equal(/<(script|style|foreignObject)/i.test(svg), false);

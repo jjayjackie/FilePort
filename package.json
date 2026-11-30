@@ -1,8 +1,8 @@
 {
-  "name": "file-port",
+  "name": "vela",
   "private": true,
   "version": "0.1.0",
-  "description": "Browse workspace and parent directories, transfer files to Paseo hosts, and open mapped paths on your desktop.",
+  "description": "VS Code-style File Explorer for Paseo with parent navigation, cross-workspace transfer, drag-and-drop, universal OS clipboard paste, and zero-touch local mount integration.",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json",
     "lint": "eslint .",

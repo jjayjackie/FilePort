@@ -142,6 +142,7 @@ export class TransferQueue {
   private readonly conflictUploads = new Map<string, UploadTask>();
   private readonly activeDownloads = new Map<string, DownloadTask>();
   private readonly listeners = new Set<() => void>();
+  private readonly itemSettledCallbacks = new Map<string, (item: TransferItemState) => void>();
   private snapshot: readonly TransferItemState[] = [];
   private binarySupported: boolean | null = null;
   private maxConcurrent = 2;
@@ -173,8 +174,22 @@ export class TransferQueue {
 
   private emit(): void {
     if (this.disposed) return;
-    this.snapshot = this.items.map((item) => ({ ...item }));
+    const settledToNotify: Array<{ cb: (item: TransferItemState) => void; item: TransferItemState }> = [];
+    this.snapshot = this.items.map((item) => {
+      const copy = { ...item };
+      if (TERMINAL_TRANSFER_PHASES.has(copy.phase)) {
+        const cb = this.itemSettledCallbacks.get(copy.id);
+        if (cb) {
+          this.itemSettledCallbacks.delete(copy.id);
+          settledToNotify.push({ cb, item: copy });
+        }
+      }
+      return copy;
+    });
     for (const listener of this.listeners) listener();
+    for (const { cb, item } of settledToNotify) {
+      cb(item);
+    }
   }
 
   private async probeBinary(rpc: TransferRpcBindings): Promise<boolean> {
@@ -196,8 +211,22 @@ export class TransferQueue {
     targetDisplayPath: string;
     dropped: DroppedUploadItem[];
     onDirectoryMutated?: () => void;
-  }): Promise<void> {
-    if (this.disposed || input.dropped.length === 0) return;
+    onItemSettled?: (item: TransferItemState) => void;
+  }): Promise<string[]> {
+    const createdIds: string[] = [];
+    const registerBatchItem = (stateItem: TransferItemState): void => {
+      createdIds.push(stateItem.id);
+      if (input.onItemSettled) {
+        if (TERMINAL_TRANSFER_PHASES.has(stateItem.phase)) {
+          // Immediately report already-terminal items so `clearCompleted()` during pending directory RPCs can never hang the batch!
+          input.onItemSettled({ ...stateItem });
+        } else {
+          this.itemSettledCallbacks.set(stateItem.id, input.onItemSettled);
+        }
+      }
+      this.items.unshift(stateItem);
+    };
+    if (this.disposed || input.dropped.length === 0) return createdIds;
 
     const dirCaps = new Map<string, string>();
     dirCaps.set("", input.targetDirCap);
@@ -225,7 +254,7 @@ export class TransferQueue {
     let createdAnyDir = false;
 
     for (const dirRel of sortedDirs) {
-      if (this.disposed) return;
+      if (this.disposed) return createdIds;
       const parts = dirRel.split("/");
       const parentKey = parts.slice(0, -1).join("/");
       const folderName = parts[parts.length - 1];
@@ -259,7 +288,7 @@ export class TransferQueue {
         } else {
           const reason = receipt.conflict?.message ?? receipt.message;
           failedDirs.set(dirRel, reason ?? `dirCollision:${folderName}`);
-          this.items.unshift({
+          registerBatchItem({
             id: randomUuidClient(),
             direction: "upload",
             name: folderName,
@@ -275,7 +304,7 @@ export class TransferQueue {
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         failedDirs.set(dirRel, reason);
-        this.items.unshift({
+        registerBatchItem({
           id: randomUuidClient(),
           direction: "upload",
           name: folderName,
@@ -288,12 +317,14 @@ export class TransferQueue {
       }
     }
 
+    if (this.disposed) return createdIds;
+
     // Surface explicitly dropped empty directories that were created cleanly.
     for (const item of input.dropped) {
       if (item.kind !== "directory") continue;
       const dirRel = item.relativeSegments.join("/");
       if (!dirsWithFiles.has(dirRel) && dirCaps.has(dirRel)) {
-        this.items.unshift({
+        registerBatchItem({
           id: randomUuidClient(),
           direction: "upload",
           name: item.relativeSegments[item.relativeSegments.length - 1] ?? dirRel,
@@ -322,7 +353,7 @@ export class TransferQueue {
         // NEVER fall back to input.targetDirCap — mark the affected file failed explicitly!
         const isParentCode = blockedReason === "parentHandleUnavailable";
         const isDirCollision = blockedReason?.startsWith("dirCollision:");
-        this.items.unshift({
+        registerBatchItem({
           id: randomUuidClient(),
           direction: "upload",
           name: fileName,
@@ -350,7 +381,7 @@ export class TransferQueue {
         bytesTransferred: 0,
         totalBytes: item.file.size,
       };
-      this.items.unshift(stateItem);
+      registerBatchItem(stateItem);
       this.pendingUploads.push({
         item: stateItem,
         rpc: input.rpc,
@@ -365,8 +396,10 @@ export class TransferQueue {
       });
     }
 
+    if (this.disposed) return createdIds;
     this.emit();
     this.pump();
+    return createdIds;
   }
 
   private pump(): void {
@@ -399,11 +432,13 @@ export class TransferQueue {
         task.item.conflict = undefined;
         if (task.cancelled || this.disposed) {
           task.item.phase = "aborted";
+          void task.file.close?.();
           this.emit();
           return;
         }
         if (choice === "skip") {
           task.item.phase = "skipped";
+          void task.file.close?.();
           this.emit();
           return;
         }
@@ -411,6 +446,7 @@ export class TransferQueue {
           task.item.phase = "failed";
           task.item.error = undefined;
           task.item.errorCode = "keepBothDenied";
+          void task.file.close?.();
           this.emit();
           return;
         }
@@ -418,6 +454,7 @@ export class TransferQueue {
           task.item.phase = "failed";
           task.item.error = undefined;
           task.item.errorCode = "replaceDenied";
+          void task.file.close?.();
           this.emit();
           return;
         }
@@ -611,11 +648,21 @@ export class TransferQueue {
       let hashedOffset = 0;
       let chunkRetries = 0;
 
+      // Validate remote source revision & size before streaming or committing (critical for 0-byte files too!).
+      if (task.file.prepare) {
+        await task.file.prepare();
+      }
+
       // If resuming mid-file (idempotent uploadBegin replay), catch hasher up to `offset`.
       while (hashedOffset < offset) {
         const end = Math.min(hashedOffset + chunkSize, offset);
+        const expectedLen = end - hashedOffset;
         const buf = await task.file.slice(hashedOffset, end).arrayBuffer();
-        hasher.update(new Uint8Array(buf));
+        const bytes = new Uint8Array(buf);
+        if (bytes.byteLength !== expectedLen) {
+          throw new Error("Source file shrank or returned a short slice during resume");
+        }
+        hasher.update(bytes);
         hashedOffset = end;
       }
 
@@ -627,8 +674,12 @@ export class TransferQueue {
           return;
         }
         const end = Math.min(offset + chunkSize, task.file.size);
+        const expectedLen = end - offset;
         const sliceBuf = await task.file.slice(offset, end).arrayBuffer();
         const chunk = new Uint8Array(sliceBuf);
+        if (chunk.byteLength !== expectedLen) {
+          throw new Error("Source file shrank or returned a short slice during upload");
+        }
 
         try {
           let nextOffset: number;
@@ -643,6 +694,9 @@ export class TransferQueue {
               data: encodeBase64(chunk),
             });
             nextOffset = ack.nextOffset;
+          }
+          if (nextOffset <= offset) {
+            throw new Error("Upload chunk acknowledgement made no progress");
           }
           if (nextOffset >= end && hashedOffset === offset) {
             hasher.update(chunk);
@@ -686,6 +740,14 @@ export class TransferQueue {
       }
 
       const computedDigest = hasher.digestHex();
+      if (task.file.expectedSha256 && computedDigest !== task.file.expectedSha256) {
+        await rpc.transferAbort({ transfer: transferId }).catch(() => {});
+        task.item.phase = "failed";
+        task.item.errorCode = "checksumMismatch";
+        task.item.error = "Source file changed while streaming";
+        this.emit();
+        return;
+      }
       finalDigest = computedDigest;
       const applyPolledOutcome = async (): Promise<RpcOutput<typeof uploadFinish> | "done"> => {
         const reconciled = await this.pollUntilCommitSettled(task, transferId!, computedDigest);
@@ -873,6 +935,11 @@ export class TransferQueue {
         task.item.error = error instanceof Error ? error.message : String(error);
       }
       this.emit();
+    } finally {
+      // Keep source download/clipboard leases open across conflict retries; close ONLY once upload settles terminally!
+      if (TERMINAL_TRANSFER_PHASES.has(task.item.phase)) {
+        void task.file.close?.();
+      }
     }
   }
 
@@ -1094,6 +1161,7 @@ export class TransferQueue {
     if (pendingIdx >= 0) {
       this.pendingUploads[pendingIdx].cancelled = true;
       this.pendingUploads[pendingIdx].item.phase = "aborted";
+      void this.pendingUploads[pendingIdx].file.close?.();
       this.pendingUploads.splice(pendingIdx, 1);
     }
     const activeDownload = this.activeDownloads.get(id);
@@ -1112,8 +1180,10 @@ export class TransferQueue {
   }
 
   clearCompleted(): void {
+    const flushed: Array<{ cb: (item: TransferItemState) => void; item: TransferItemState }> = [];
     for (let i = this.items.length - 1; i >= 0; i -= 1) {
-      const phase = this.items[i].phase;
+      const item = this.items[i];
+      const phase = item.phase;
       if (
         phase === "committed" ||
         phase === "skipped" ||
@@ -1121,10 +1191,18 @@ export class TransferQueue {
         phase === "failed" ||
         phase === "indeterminate"
       ) {
+        const cb = this.itemSettledCallbacks.get(item.id);
+        if (cb) {
+          this.itemSettledCallbacks.delete(item.id);
+          flushed.push({ cb, item: { ...item } });
+        }
         this.items.splice(i, 1);
       }
     }
     this.emit();
+    for (const { cb, item } of flushed) {
+      cb(item);
+    }
   }
 
   /** Aborts all active/pending uploads and downloads, releases writers/leases, and detaches listeners. */
@@ -1136,17 +1214,20 @@ export class TransferQueue {
       task.cancelled = true;
       task.item.phase = "aborted";
       task.onDirectoryMutated = undefined;
+      void task.file.close?.();
     }
     for (const task of this.conflictUploads.values()) {
       task.cancelled = true;
       task.item.conflict = undefined;
       task.item.phase = "aborted";
       task.onDirectoryMutated = undefined;
+      void task.file.close?.();
     }
     this.conflictUploads.clear();
     for (const task of this.activeUploads.values()) {
       task.cancelled = true;
       task.onDirectoryMutated = undefined;
+      void task.file.close?.();
       if (task.item.serverTransferId) {
         void task.rpc.transferAbort({ transfer: task.item.serverTransferId }).catch(() => {});
       }
@@ -1161,6 +1242,23 @@ export class TransferQueue {
       }
       void dl.writer?.abort().catch(() => {});
     }
+    for (const [id, cb] of this.itemSettledCallbacks.entries()) {
+      const existing = this.items.find((it) => it.id === id);
+      cb(
+        existing
+          ? { ...existing, phase: TERMINAL_TRANSFER_PHASES.has(existing.phase) ? existing.phase : "aborted" }
+          : {
+              id,
+              direction: "upload",
+              name: "",
+              relativePath: "",
+              phase: "aborted",
+              bytesTransferred: 0,
+              totalBytes: 0,
+            },
+      );
+    }
+    this.itemSettledCallbacks.clear();
     this.listeners.clear();
   }
 }
@@ -1211,7 +1309,7 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
   readonly name: string;
   readonly size: number;
   private transferId: string | null = null;
-  private transferSize: number;
+  private preparedSha256: string | undefined;
   private closed = false;
   private preferBase64 = false;
 
@@ -1222,7 +1320,14 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
   ) {
     this.name = entry.name;
     this.size = entry.size;
-    this.transferSize = entry.size;
+  }
+
+  get expectedSha256(): string | undefined {
+    return this.preparedSha256;
+  }
+
+  async prepare(): Promise<void> {
+    await this.ensurePrepared();
   }
 
   private async ensurePrepared(): Promise<string> {
@@ -1237,8 +1342,12 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const st = await this.rpc.jobStatus(this.session, jobId);
       if (st.status === "completed" && st.preparedDownload) {
+        if (st.preparedDownload.totalSize !== this.size) {
+          await this.rpc.downloadClose(st.preparedDownload.transfer).catch(() => {});
+          throw new Error("Source file size changed during cross-host transfer preparation");
+        }
         this.transferId = st.preparedDownload.transfer;
-        this.transferSize = st.preparedDownload.totalSize;
+        this.preparedSha256 = st.preparedDownload.sha256;
         return this.transferId;
       }
       if (st.status === "failed" || st.status === "cancelled") {
@@ -1259,6 +1368,10 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
     await this.rpc.downloadClose(id).catch(() => {});
   }
 
+  async close(): Promise<void> {
+    await this.closeIfOpen();
+  }
+
   slice(start = 0, end = this.size): { arrayBuffer(): Promise<ArrayBuffer> } {
     const clampedStart = Math.max(0, start);
     const clampedEnd = Math.min(this.size, Math.max(clampedStart, end));
@@ -1269,42 +1382,37 @@ export class RemoteEntryBrowserFile implements BrowserFileLike {
         }
         const totalWanted = clampedEnd - clampedStart;
         const out = new Uint8Array(totalWanted);
-        try {
-          const transferId = await this.ensurePrepared();
-          let cursor = clampedStart;
-          let written = 0;
-          while (cursor < clampedEnd) {
-            const remaining = clampedEnd - cursor;
-            let chunk: Uint8Array;
-            if (!this.preferBase64) {
-              try {
-                const len = Math.min(BINARY_CHUNK_BYTES, remaining);
-                chunk = await this.rpc.downloadRead(transferId, cursor, len);
-              } catch {
-                this.preferBase64 = true;
-                const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
-                const res = await this.rpc.downloadRead64(transferId, cursor, len);
-                chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
-              }
-            } else {
+        const transferId = await this.ensurePrepared();
+        let cursor = clampedStart;
+        let written = 0;
+        while (cursor < clampedEnd) {
+          const remaining = clampedEnd - cursor;
+          let chunk: Uint8Array;
+          if (!this.preferBase64) {
+            try {
+              const len = Math.min(BINARY_CHUNK_BYTES, remaining);
+              chunk = await this.rpc.downloadRead(transferId, cursor, len);
+            } catch {
+              this.preferBase64 = true;
               const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
               const res = await this.rpc.downloadRead64(transferId, cursor, len);
               chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
             }
-            if (chunk.byteLength === 0) break;
-            const take = Math.min(chunk.byteLength, totalWanted - written);
-            out.set(chunk.subarray(0, take), written);
-            written += take;
-            cursor += take;
+          } else {
+            const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+            const res = await this.rpc.downloadRead64(transferId, cursor, len);
+            chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
           }
-          if (clampedEnd >= this.transferSize) {
-            await this.closeIfOpen();
-          }
-          return out.buffer.slice(0, written);
-        } catch (error) {
-          await this.closeIfOpen();
-          throw error;
+          if (chunk.byteLength === 0) break;
+          const take = Math.min(chunk.byteLength, totalWanted - written);
+          out.set(chunk.subarray(0, take), written);
+          written += take;
+          cursor += take;
         }
+        if (written < totalWanted) {
+          throw new Error("Remote source file ended prematurely during transfer");
+        }
+        return out.buffer.slice(0, written);
       },
     };
   }
@@ -1316,11 +1424,13 @@ async function listAllEntriesOnSource(
   dirCap: string,
 ): Promise<FileEntry[]> {
   const all: FileEntry[] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
-  for (let page = 0; page < 40; page += 1) {
+  while (true) {
     const res = await rpc.dirList(session, dirCap, cursor);
     all.push(...res.items);
-    if (!res.nextCursor) break;
+    if (!res.nextCursor || seenCursors.has(res.nextCursor)) break;
+    seenCursors.add(res.nextCursor);
     cursor = res.nextCursor;
   }
   return all;
@@ -1372,33 +1482,62 @@ export async function executeCrossHostEntryTransfer(input: {
     if (parentResolved.status !== "ok" || !parentResolved.directory) {
       throw new Error("Source workspace directory is no longer accessible for cross-host transfer");
     }
-    const freshList = await listAllEntriesOnSource(
-      input.sourceRpc,
-      activeSourceSession,
-      parentResolved.directory.dir,
-    );
     const rematched: FileEntry[] = [];
     for (const orig of input.payload.entries) {
-      const hit = freshList.find(
-        (item) => item.displayPath === orig.displayPath || item.name === orig.name,
+      // O(1) exact-name resolution avoids enumerating huge parent directories & capability FIFO eviction!
+      const exactRes = await input.sourceRpc.dirList(
+        activeSourceSession,
+        parentResolved.directory.dir,
+        undefined,
+        orig.name,
+      );
+      const hit = exactRes.items.find(
+        (item) =>
+          item.displayPath === orig.displayPath &&
+          item.kind === orig.kind &&
+          item.revision === orig.revision,
       );
       if (hit) rematched.push(hit);
     }
-    if (rematched.length === 0) {
-      throw new Error("Source entries no longer exist in the origin workspace");
+    if (rematched.length !== input.payload.entries.length) {
+      throw new Error("Source entry changed or was replaced in the origin workspace");
     }
     resolvedEntries = rematched;
   }
 
   const dropped: DroppedUploadItem[] = [];
+  const expectedTreeByRootEntryId = new Map<
+    string,
+    Array<{
+      relativePath: string;
+      kind: "file" | "directory" | "link" | "other";
+      expectedRev: string;
+    }>
+  >();
   let skippedCount = 0;
 
-  const walkEntry = async (entry: FileEntry, prefix: string[]): Promise<void> => {
+  const walkEntry = async (
+    entry: FileEntry,
+    prefix: string[],
+    rootDirManifest: Array<{
+      relativePath: string;
+      kind: "file" | "directory" | "link" | "other";
+      expectedRev: string;
+    }> | null,
+    relInsideRoot: string,
+  ): Promise<void> => {
     if (dropped.length >= maxEntries) {
       skippedCount += 1;
       return;
     }
     const rel = [...prefix, entry.name];
+    if (rootDirManifest && relInsideRoot) {
+      rootDirManifest.push({
+        relativePath: relInsideRoot,
+        kind: entry.kind,
+        expectedRev: entry.revision,
+      });
+    }
     if (entry.kind === "file") {
       dropped.push({
         kind: "file",
@@ -1411,7 +1550,8 @@ export async function executeCrossHostEntryTransfer(input: {
       dropped.push({ kind: "directory", relativeSegments: rel });
       const children = await listAllEntriesOnSource(input.sourceRpc, activeSourceSession, entry.id);
       for (const child of children) {
-        await walkEntry(child, rel);
+        const childRelInsideRoot = relInsideRoot ? `${relInsideRoot}/${child.name}` : child.name;
+        await walkEntry(child, rel, rootDirManifest, childRelInsideRoot);
       }
       return;
     }
@@ -1420,67 +1560,87 @@ export async function executeCrossHostEntryTransfer(input: {
   };
 
   for (const entry of resolvedEntries) {
-    await walkEntry(entry, []);
+    if (entry.kind === "directory") {
+      const manifest: Array<{
+        relativePath: string;
+        kind: "file" | "directory" | "link" | "other";
+        expectedRev: string;
+      }> = [];
+      expectedTreeByRootEntryId.set(entry.id, manifest);
+      await walkEntry(entry, [], manifest, "");
+    } else {
+      await walkEntry(entry, [], null, "");
+    }
   }
 
   if (dropped.length === 0) {
     return { transferredCount: 0, skippedCount, allCommitted: false, sourceCleaned: false };
   }
 
-  const beforeIds = new Set(input.destQueue.getSnapshot().map((it) => it.id));
-  await input.destQueue.enqueueDroppedItems({
+  // Track every batch item's terminal outcome independently of the visible queue so `clearCompleted()`
+  // can NEVER hide a failed/skipped/aborted file and trigger source cleanup!
+  const settledOutcomes = new Map<string, TransferPhase>();
+  let resolveBatchWait: (() => void) | null = null;
+  let expectedBatchIds: string[] = [];
+  const checkBatchDone = () => {
+    if (resolveBatchWait && expectedBatchIds.length > 0 && expectedBatchIds.every((id) => settledOutcomes.has(id))) {
+      const done = resolveBatchWait;
+      resolveBatchWait = null;
+      done();
+    }
+  };
+
+  expectedBatchIds = await input.destQueue.enqueueDroppedItems({
     rpc: input.destRpc,
     session: input.destSession,
     targetDirCap: input.destDirCap,
     targetDisplayPath: input.destDisplayPath,
     dropped,
     onDirectoryMutated: input.onDestMutated,
+    onItemSettled: (item) => {
+      if (!settledOutcomes.has(item.id)) {
+        settledOutcomes.set(item.id, item.phase);
+      }
+      checkBatchDone();
+    },
   });
 
-  const batchIds = input.destQueue
-    .getSnapshot()
-    .filter((it) => !beforeIds.has(it.id))
-    .map((it) => it.id);
-
-  // Wait for every enqueued item in this cross-host batch to reach a terminal state
-  const waitBatchSettled = (): Promise<readonly TransferItemState[]> =>
-    new Promise((resolveWait) => {
-      const check = () => {
-        const snap = input.destQueue.getSnapshot();
-        const mine = snap.filter((it) => batchIds.includes(it.id));
-        if (mine.length === 0 || mine.every((it) => TERMINAL_TRANSFER_PHASES.has(it.phase))) {
-          unsub();
-          resolveWait(mine);
-          return true;
-        }
-        return false;
-      };
-      const unsub = input.destQueue.subscribe(() => {
-        check();
-      });
-      check();
+  if (expectedBatchIds.length > 0 && !expectedBatchIds.every((id) => settledOutcomes.has(id))) {
+    await new Promise<void>((resolveWait) => {
+      resolveBatchWait = resolveWait;
+      checkBatchDone();
     });
+  }
 
-  const settledItems = await waitBatchSettled();
-  const committedCount = settledItems.filter((it) => it.phase === "committed").length;
+  const committedCount = expectedBatchIds.filter((id) => settledOutcomes.get(id) === "committed").length;
   const allCommitted =
-    settledItems.length > 0 &&
-    settledItems.every((it) => it.phase === "committed") &&
+    expectedBatchIds.length > 0 &&
+    expectedBatchIds.every((id) => settledOutcomes.get(id) === "committed") &&
     skippedCount === 0;
 
   let sourceCleaned = false;
   if (input.mode === "cut" && allCommitted) {
+    // Pass the complete walked tree manifest to the source host so `trash.put` verifies top-level AND
+    // every nested entry's kind & revision under its server-side mutation lock before trashing!
     const opId = randomUuidClient();
     const trashRes = await input.sourceRpc.trashPut(
       activeSourceSession,
-      resolvedEntries.map((e) => ({ entry: e.id, expectedRev: e.revision })),
+      resolvedEntries.map((e) => ({
+        entry: e.id,
+        expectedRev: e.revision,
+        ...(e.kind === "directory" ? { expectedTree: expectedTreeByRootEntryId.get(e.id) ?? [] } : {}),
+      })),
       opId,
     );
     if (trashRes.pending) {
       for (let i = 0; i < 60; i += 1) {
         const st = await input.sourceRpc.opStatus(activeSourceSession, opId).catch(() => null);
         if (st?.found && st.receipt?.status && st.receipt.status !== "pending") {
-          sourceCleaned = st.receipt.status === "committed";
+          sourceCleaned =
+            st.receipt.status === "committed" &&
+            st.trashPut !== undefined &&
+            st.trashPut.conflictsCount === 0 &&
+            st.trashPut.trashedCount === resolvedEntries.length;
           break;
         }
         await new Promise<void>((r) => {
@@ -1488,7 +1648,9 @@ export async function executeCrossHostEntryTransfer(input: {
         });
       }
     } else {
-      sourceCleaned = trashRes.conflicts.length === 0;
+      sourceCleaned =
+        trashRes.conflicts.length === 0 &&
+        (trashRes.trashedCount === undefined || trashRes.trashedCount === resolvedEntries.length);
     }
   }
 
@@ -1502,11 +1664,12 @@ export async function executeCrossHostEntryTransfer(input: {
 
 /**
  * Streaming `BrowserFileLike` backed by an already-staged clipboard download lease on a local desktop host,
- * letting a remote SSH FilePort workspace pull OS clipboard files/folders/screenshots with constant memory.
+ * letting a remote SSH Vela workspace pull OS clipboard files/folders/screenshots with constant memory.
  */
 export class StagedClipboardBrowserFile implements BrowserFileLike {
   readonly name: string;
   readonly size: number;
+  readonly expectedSha256?: string;
   private closed = false;
   private preferBase64 = false;
 
@@ -1515,9 +1678,11 @@ export class StagedClipboardBrowserFile implements BrowserFileLike {
     private readonly transferId: string,
     name: string,
     size: number,
+    expectedSha256?: string,
   ) {
     this.name = name;
     this.size = size;
+    this.expectedSha256 = expectedSha256;
   }
 
   private async closeIfOpen(): Promise<void> {
@@ -1526,52 +1691,50 @@ export class StagedClipboardBrowserFile implements BrowserFileLike {
     await this.rpc.downloadClose(this.transferId).catch(() => {});
   }
 
+  async close(): Promise<void> {
+    await this.closeIfOpen();
+  }
+
   slice(start = 0, end = this.size): { arrayBuffer(): Promise<ArrayBuffer> } {
     const clampedStart = Math.max(0, start);
     const clampedEnd = Math.min(this.size, Math.max(clampedStart, end));
     return {
       arrayBuffer: async () => {
         if (clampedEnd <= clampedStart) {
-          if (this.size === 0) await this.closeIfOpen();
           return new ArrayBuffer(0);
         }
         const totalWanted = clampedEnd - clampedStart;
         const out = new Uint8Array(totalWanted);
-        try {
-          let cursor = clampedStart;
-          let written = 0;
-          while (cursor < clampedEnd) {
-            const remaining = clampedEnd - cursor;
-            let chunk: Uint8Array;
-            if (!this.preferBase64) {
-              try {
-                const len = Math.min(BINARY_CHUNK_BYTES, remaining);
-                chunk = await this.rpc.downloadRead(this.transferId, cursor, len);
-              } catch {
-                this.preferBase64 = true;
-                const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
-                const res = await this.rpc.downloadRead64(this.transferId, cursor, len);
-                chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
-              }
-            } else {
+        let cursor = clampedStart;
+        let written = 0;
+        while (cursor < clampedEnd) {
+          const remaining = clampedEnd - cursor;
+          let chunk: Uint8Array;
+          if (!this.preferBase64) {
+            try {
+              const len = Math.min(BINARY_CHUNK_BYTES, remaining);
+              chunk = await this.rpc.downloadRead(this.transferId, cursor, len);
+            } catch {
+              this.preferBase64 = true;
               const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
               const res = await this.rpc.downloadRead64(this.transferId, cursor, len);
               chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
             }
-            if (chunk.byteLength === 0) break;
-            const take = Math.min(chunk.byteLength, totalWanted - written);
-            out.set(chunk.subarray(0, take), written);
-            written += take;
-            cursor += take;
+          } else {
+            const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+            const res = await this.rpc.downloadRead64(this.transferId, cursor, len);
+            chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
           }
-          if (clampedEnd >= this.size) {
-            await this.closeIfOpen();
-          }
-          return out.buffer.slice(0, written);
-        } catch (error) {
-          await this.closeIfOpen();
-          throw error;
+          if (chunk.byteLength === 0) break;
+          const take = Math.min(chunk.byteLength, totalWanted - written);
+          out.set(chunk.subarray(0, take), written);
+          written += take;
+          cursor += take;
         }
+        if (written < totalWanted) {
+          throw new Error("Staged clipboard source ended prematurely during transfer");
+        }
+        return out.buffer.slice(0, written);
       },
     };
   }

@@ -12,6 +12,7 @@
  */
 import { getPaseoClient, type PluginHostSummary } from "@getpaseo/plugin/client";
 import {
+  decodeBase64,
   dirnameForFlavor,
   encodeBase64,
   isAbsolutePathForFlavor,
@@ -55,8 +56,10 @@ import {
   readHostCapabilitiesMeta,
   removeClientMappingLocal,
   saveClientMappingLocal,
+  type BrowserFileLike,
   type DesktopExecuteRequest,
   type DesktopInfoSnapshot,
+  type DroppedUploadItem,
   type RegisteredDesktopHostBridge,
 } from "./web";
 
@@ -1111,108 +1114,552 @@ function createZeroInstallBridge(
         candidates: [],
       };
     },
-    async pasteClipboardToMount(inp) {
-      const resolved = resolveCandidatesSync({
-        mode: "remote_mount",
-        remoteHostId: inp.remoteHostId,
-        remoteHostName: inp.remoteHostName,
-        remoteHomePath: inp.remoteHomePath,
-        sshTargetHint: inp.sshTargetHint,
-        remotePath: inp.remoteDestDir,
-        remoteParentDir: inp.remoteDestDir,
-        remoteFlavor: inp.remoteFlavor,
-        targetKind: "directory",
-        action: "reveal",
-      });
-      if (resolved.status !== "matched" || !resolved.localPath) {
-        return { copiedCount: 0 };
+    async readLocalClipboardItems(inp) {
+      if (fullState.os !== "win32" && fullState.os !== "darwin") {
+        return { status: "unavailable", items: [], skippedCount: 0, reason: "unsupported_os" };
       }
       const api = getPaseoClient(fullState.localServerId);
-      const destLocal = resolved.localPath;
-      let command: string;
-      let args: string[];
+      const echoB64 = inp.ignoreIfTextEquals ? encodeUtf8Base64(inp.ignoreIfTextEquals) : "";
+      const MAX_ENTRIES = 150;
+      const MAX_FILE_BYTES = 8 * 1024 * 1024;
+      const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
+      const MAX_INLINE_FILE_BYTES = 128 * 1024;
+      const MAX_INLINE_TOTAL_BYTES = 384 * 1024;
+      const FALLBACK_WINDOW_BYTES = 512 * 1024;
 
+      const extractMarkedPayload = (lines: readonly string[], startMarker: string, endMarker: string): string | null => {
+        // Normalize wrapped PTY rows BEFORE searching so a marker split across two rows is still matched cleanly!
+        const tail = lines.length > 2000 ? lines.slice(-2000) : lines;
+        const compact = tail.join("").replace(/\s+/g, "");
+        const sIdx = compact.indexOf(startMarker);
+        if (sIdx < 0) return null;
+        const eIdx = compact.indexOf(endMarker, sIdx + startMarker.length);
+        if (eIdx <= sIdx) return null;
+        return compact.slice(sIdx + startMarker.length, eIdx);
+      };
+
+      const runClipboardCommand = async (
+        cmd: string,
+        cmdArgs: string[],
+        startMarker: string,
+        endMarker: string,
+        timeoutMs: number,
+      ): Promise<string | null> => {
+        let handle: Awaited<ReturnType<typeof api.terminals.create>>;
+        try {
+          handle = await api.terminals.create({
+            workspaceId: fullState.workspaceId,
+            cwd: fullState.cwd,
+            name: "Vela ClipRead",
+            command: cmd,
+            args: cmdArgs,
+            size: { rows: 64, cols: 512 },
+          });
+        } catch {
+          return null;
+        }
+        try {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            const cap = await handle.capture({ stripAnsi: true }).catch(() => null);
+            if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
+              const found = extractMarkedPayload(cap.lines, startMarker, endMarker);
+              if (found !== null) {
+                return found;
+              }
+            }
+            await delayMs(40);
+          }
+          return null;
+        } finally {
+          void handle.kill().catch(() => {});
+        }
+      };
+
+      let manifestCmd: string;
+      let manifestArgs: string[];
       if (fullState.os === "win32") {
-        const destB64 = encodeUtf8Base64(destLocal.replaceAll("/", "\\"));
         const ps = [
           "$ErrorActionPreference = 'SilentlyContinue';",
           "Add-Type -AssemblyName System.Windows.Forms;",
-          `$dest = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${destB64}'));`,
+          `$echoB64 = '${echoB64}';`,
           "$files = [System.Windows.Forms.Clipboard]::GetFileDropList();",
-          "$copied = 0;",
-          "if ($files -and $files.Count -gt 0 -and (Test-Path -LiteralPath $dest -PathType Container)) {",
-          "  foreach ($src in $files) {",
-          "    if (-not $src -or -not (Test-Path -LiteralPath $src)) { continue }",
-          "    $leaf = Split-Path -Leaf $src;",
-          "    $target = Join-Path $dest $leaf;",
-          "    $idx = 1;",
-          "    while (Test-Path -LiteralPath $target) {",
-          "      $base = [System.IO.Path]::GetFileNameWithoutExtension($leaf);",
-          "      $ext = [System.IO.Path]::GetExtension($leaf);",
-          "      $target = Join-Path $dest ($base + ' (' + $idx + ')' + $ext);",
-          "      $idx++;",
+          "$entries = New-Object System.Collections.ArrayList;",
+          "$skipped = 0; $totalBytes = 0L; $inlineTotal = 0L;",
+          "function Walk-ClipPath([string]$p, [string[]]$segs) {",
+          `  if ($entries.Count -ge ${MAX_ENTRIES}) { $script:skipped++; return }`,
+          "  $item = Get-Item -LiteralPath $p -Force;",
+          "  if (-not $item -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $script:skipped++; return }",
+          "  if ($item.PSIsContainer) {",
+          "    [void]$entries.Add(@{ kind='directory'; relativeSegments=$segs; localPath=$item.FullName; size=0; mtimeMs=0 });",
+          "    foreach ($ch in (Get-ChildItem -LiteralPath $item.FullName -Force)) {",
+          "      Walk-ClipPath $ch.FullName ($segs + @($ch.Name));",
           "    }",
-          "    Copy-Item -LiteralPath $src -Destination $target -Recurse -Force;",
-          "    if (Test-Path -LiteralPath $target) { $copied++ }",
+          "  } else {",
+          `    if ($item.Length -gt ${MAX_FILE_BYTES} -or ($script:totalBytes + $item.Length) -gt ${MAX_TOTAL_BYTES}) { $script:skipped++; return }`,
+          "    $script:totalBytes += $item.Length;",
+          "    $ms = [long]([DateTimeOffset]$item.LastWriteTimeUtc).ToUnixTimeMilliseconds();",
+          "    $inB64 = $null;",
+          `    if ($item.Length -le ${MAX_INLINE_FILE_BYTES} -and ($script:inlineTotal + $item.Length) -le ${MAX_INLINE_TOTAL_BYTES}) {`,
+          "      $raw = [System.IO.File]::ReadAllBytes($item.FullName);",
+          "      if ($raw.Length -eq $item.Length) { $inB64 = [System.Convert]::ToBase64String($raw); $script:inlineTotal += $item.Length }",
+          "    }",
+          "    [void]$entries.Add(@{ kind='file'; relativeSegments=$segs; localPath=$item.FullName; size=[long]$item.Length; mtimeMs=$ms; inlineB64=$inB64 });",
           "  }",
           "}",
-          "Write-Output ('===FP_CLIP_COPIED=' + $copied + '===');",
-          "Start-Sleep -Milliseconds 400;",
+          "$status = 'empty';",
+          "if ($files -and $files.Count -gt 0) {",
+          "  foreach ($f in $files) { if ($f) { Walk-ClipPath $f @((Split-Path -Leaf $f)) } }",
+          "  if ($entries.Count -gt 0) { $status = 'staged' }",
+          "} elseif ($echoB64) {",
+          "  $txt = [System.Windows.Forms.Clipboard]::GetText();",
+          "  $echo = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($echoB64));",
+          "  if ($txt -eq $echo) { $status = 'unchanged_internal' }",
+          "}",
+          "$json = ConvertTo-Json @{ status=$status; entries=$entries; skippedCount=$skipped } -Depth 6 -Compress;",
+          "$b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json));",
+          "Write-Output ('===FP_CLIP_MANIFEST_START===' + $b64 + '===FP_CLIP_MANIFEST_END===');",
+          // Keep process alive until reader captures output and kills the terminal!
+          "Start-Sleep -Milliseconds 3000;",
         ].join(" ");
-        command = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-        args = ["-NoProfile", "-NonInteractive", "-Sta", "-EncodedCommand", encodePowerShellEncodedCommand(ps)];
-      } else if (fullState.os === "darwin") {
-        const shSafe = [
-          'dest="$1"; cnt=0;',
-          'if [ -d "$dest" ]; then',
-          '  list=$(/usr/bin/osascript -l JavaScript -e "ObjC.import(\'AppKit\'); var pb=$.NSPasteboard.generalPasteboard; var u=pb.readObjectsForClassesOptions($([$.NSURL]),$({NSPasteboardURLReadingFileURLsOnlyKey:true})); var o=[]; if(u){for(var i=0;i<Number(u.count);i++){var x=u.objectAtIndex(i); if(x&&x.isFileURL){o.push(ObjC.unwrap(x.path));}}} o.join(\'\\n\');" 2>/dev/null);',
-          '  IFS="',
-          '"; for src in $list; do',
-          '    [ -n "$src" ] && [ -e "$src" ] || continue;',
-          '    name=$(basename "$src"); target="$dest/$name"; n=1;',
-          '    while [ -e "$target" ]; do target="$dest/${name} ($n)"; n=$((n+1)); done;',
-          '    cp -R -- "$src" "$target" && cnt=$((cnt+1));',
-          '  done;',
-          'fi;',
-          'printf "===FP_CLIP_COPIED=%s===\\n" "$cnt"; sleep 1',
-        ].join("");
-        command = "/bin/sh";
-        args = ["-c", shSafe, "fp", destLocal];
+        manifestCmd = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        manifestArgs = ["-NoProfile", "-NonInteractive", "-Sta", "-EncodedCommand", encodePowerShellEncodedCommand(ps)];
       } else {
-        return { copiedCount: 0 };
+        // Pure `/usr/bin/osascript` argv execution — ZERO `/bin/sh` wrapper, ZERO `$()` expansion,
+        // inlines small files in 1 process, and stays alive 3 s so Paseo never tears down the terminal before capture()!
+        const jxa = [
+          "ObjC.import('AppKit'); ObjC.import('Foundation');",
+          `var echoB64 = ${JSON.stringify(echoB64)};`,
+          "var pb = $.NSPasteboard.generalPasteboard;",
+          "var fm = $.NSFileManager.defaultManager;",
+          "var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));",
+          "var entries = []; var skipped = 0; var totalBytes = 0; var inlineTotal = 0;",
+          `var MAX_E = ${MAX_ENTRIES}, MAX_F = ${MAX_FILE_BYTES}, MAX_T = ${MAX_TOTAL_BYTES}, MAX_IF = ${MAX_INLINE_FILE_BYTES}, MAX_IT = ${MAX_INLINE_TOTAL_BYTES};`,
+          "function walk(p, segs) {",
+          "  if (entries.length >= MAX_E) { skipped++; return; }",
+          "  var attr = fm.attributesOfItemAtPathError(p, null);",
+          "  if (!attr) { skipped++; return; }",
+          "  var ftype = ObjC.unwrap(attr.objectForKey($.NSFileType));",
+          "  if (ftype === 'NSFileTypeSymbolicLink') { skipped++; return; }",
+          "  if (ftype === 'NSFileTypeDirectory') {",
+          "    entries.push({ kind: 'directory', relativeSegments: segs, localPath: p, size: 0, mtimeMs: 0 });",
+          "    var kids = fm.contentsOfDirectoryAtPathError(p, null);",
+          "    if (kids) {",
+          "      for (var i = 0; i < Number(kids.count); i++) {",
+          "        var nm = ObjC.unwrap(kids.objectAtIndex(i));",
+          "        walk(p + '/' + nm, segs.concat([nm]));",
+          "      }",
+          "    }",
+          "  } else if (ftype === 'NSFileTypeRegular') {",
+          "    var sz = Number(attr.objectForKey($.NSFileSize));",
+          "    if (sz > MAX_F || totalBytes + sz > MAX_T) { skipped++; return; }",
+          "    totalBytes += sz;",
+          "    var dt = attr.objectForKey($.NSFileModificationDate);",
+          "    var ms = dt ? Math.round(Number(dt.timeIntervalSince1970) * 1000) : 0;",
+          "    var inB64 = null;",
+          "    if (sz <= MAX_IF && inlineTotal + sz <= MAX_IT) {",
+          "      var raw = $.NSData.dataWithContentsOfFile(p);",
+          "      if (raw && Number(raw.length) === sz) { inB64 = ObjC.unwrap(raw.base64EncodedStringWithOptions(0)); inlineTotal += sz; }",
+          "    }",
+          "    entries.push({ kind: 'file', relativeSegments: segs, localPath: p, size: sz, mtimeMs: ms, inlineB64: inB64 });",
+          "  } else { skipped++; }",
+          "}",
+          "var status = 'empty';",
+          "if (urls && Number(urls.count) > 0) {",
+          "  for (var i = 0; i < Number(urls.count); i++) {",
+          "    var u = urls.objectAtIndex(i);",
+          "    if (u && u.isFileURL) {",
+          "      var p = ObjC.unwrap(u.path);",
+          "      var nm = p.split('/').filter(Boolean).pop();",
+          "      if (nm) walk(p, [nm]);",
+          "    }",
+          "  }",
+          "  if (entries.length > 0) status = 'staged';",
+          "} else if (echoB64) {",
+          "  var txt = pb.stringForType($.NSPasteboardTypeString);",
+          "  var echoData = $.NSData.alloc.initWithBase64EncodedStringOptions(echoB64, 0);",
+          "  var echoStr = echoData ? ObjC.unwrap($.NSString.alloc.initWithDataEncoding(echoData, $.NSUTF8StringEncoding)) : '';",
+          "  if (txt && ObjC.unwrap(txt) === echoStr) status = 'unchanged_internal';",
+          "}",
+          "var json = JSON.stringify({ status: status, entries: entries, skippedCount: skipped });",
+          "var data = $(json).dataUsingEncoding($.NSUTF8StringEncoding);",
+          "var b64 = ObjC.unwrap(data.base64EncodedStringWithOptions(0));",
+          "console.log('===FP_CLIP_MANIFEST_START===' + b64 + '===FP_CLIP_MANIFEST_END===');",
+          "$.NSThread.sleepForTimeInterval(3.0);",
+        ].join("\n");
+        manifestCmd = "/usr/bin/osascript";
+        manifestArgs = ["-l", "JavaScript", "-e", jxa];
       }
 
-      let handle: Awaited<ReturnType<typeof api.terminals.create>>;
+      const b64Manifest = await runClipboardCommand(
+        manifestCmd,
+        manifestArgs,
+        "===FP_CLIP_MANIFEST_START===",
+        "===FP_CLIP_MANIFEST_END===",
+        6_000,
+      );
+      if (!b64Manifest) {
+        return { status: "empty", items: [], skippedCount: 0 };
+      }
+
+      let parsed: {
+        status?: string;
+        entries?: Array<{
+          kind: "file" | "directory";
+          relativeSegments: string[];
+          localPath: string;
+          size: number;
+          mtimeMs: number;
+          inlineB64?: string | null;
+        }>;
+        skippedCount?: number;
+      };
       try {
-        handle = await api.terminals.create({
-          workspaceId: fullState.workspaceId,
-          cwd: fullState.cwd,
-          name: "FilePort ClipPaste",
-          command,
-          args,
-          size: { rows: 16, cols: 240 },
-        });
+        const rawBytes = decodeBase64(b64Manifest, 2 * 1024 * 1024);
+        parsed = JSON.parse(new TextDecoder().decode(rawBytes));
       } catch {
-        return { copiedCount: 0 };
+        return { status: "empty", items: [], skippedCount: 0 };
       }
 
-      try {
-        const deadline = Date.now() + 10_000;
-        while (Date.now() < deadline) {
-          const cap = await handle.capture({ stripAnsi: true }).catch(() => null);
-          if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
-            const joined = cap.lines.join("\n");
-            const m = /===FP_CLIP_COPIED=(\d+)===/.exec(joined);
-            if (m) {
-              return { copiedCount: Number.parseInt(m[1], 10) || 0 };
-            }
-          }
-          await delayMs(120);
-        }
-        return { copiedCount: 0 };
-      } finally {
-        void handle.kill().catch(() => {});
+      if (parsed.status === "unchanged_internal") {
+        return { status: "unchanged_internal", items: [], skippedCount: 0 };
       }
+      if (parsed.status !== "staged" || !Array.isArray(parsed.entries) || parsed.entries.length === 0) {
+        return { status: "empty", items: [], skippedCount: Number(parsed.skippedCount) || 0 };
+      }
+
+      const makeSliceBrowserFile = (ent: {
+        relativeSegments: string[];
+        localPath: string;
+        size: number;
+        mtimeMs: number;
+        inlineB64?: string | null;
+      }): BrowserFileLike => {
+        const fileName = ent.relativeSegments[ent.relativeSegments.length - 1] ?? "clipboard.bin";
+        const fileSize = Math.max(0, Number(ent.size) || 0);
+        const expectedMtimeMs = Number(ent.mtimeMs) || 0;
+        const pathB64 = encodeUtf8Base64(ent.localPath);
+
+        // Fast path: small files already inlined in the single manifest process -> zero extra processes!
+        let inlineBytes: Uint8Array | null = null;
+        if (typeof ent.inlineB64 === "string") {
+          try {
+            const decoded = decodeBase64(ent.inlineB64, fileSize + 16);
+            if (decoded.byteLength === fileSize) {
+              inlineBytes = decoded;
+            }
+          } catch {
+            inlineBytes = null;
+          }
+        }
+
+        // Reusable single-file interactive reader (1 process per large file when PTY stdin is available)
+        // with cached 512 KiB window fallback when stdin write/send is unavailable!
+        let persistentHandle: Awaited<ReturnType<typeof api.terminals.create>> | null = null;
+        let persistentSend: ((text: string) => Promise<void>) | null = null;
+        let persistentUnavailable = false;
+        let persistentSeq = 0;
+        let cachedWindow: { start: number; bytes: Uint8Array } | null = null;
+
+        const closePersistent = async () => {
+          cachedWindow = null;
+          inlineBytes = null;
+          if (persistentHandle) {
+            const h = persistentHandle;
+            persistentHandle = null;
+            persistentSend = null;
+            await h.kill().catch(() => {});
+          }
+        };
+
+        const ensurePersistentReader = async (): Promise<boolean> => {
+          if (persistentUnavailable) return false;
+          if (persistentHandle && persistentSend) return true;
+          let cmd: string;
+          let cmdArgs: string[];
+          if (fullState.os === "win32") {
+            const ps = [
+              "$ErrorActionPreference = 'Stop';",
+              `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}'));`,
+              "$fi = [System.IO.FileInfo]::new($p);",
+              `if (-not $fi.Exists -or $fi.Length -ne ${fileSize} -or ([long]([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds()) -ne ${expectedMtimeMs}) { Write-Output '===FP_CLIP_READY_ERR==='; Start-Sleep -Milliseconds 2000; exit 1 }`,
+              "$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite);",
+              "try {",
+              "  Write-Output '===FP_CLIP_READY===';",
+              "  while ($true) {",
+              "    $line = [Console]::In.ReadLine();",
+              "    if ($null -eq $line -or $line.Trim() -eq 'Q') { break }",
+              "    $parts = $line.Trim().Split(' ');",
+              "    if ($parts.Length -eq 4 -and $parts[0] -eq 'R') {",
+              "      $seq = $parts[1]; $off = [long]$parts[2]; $len = [int]$parts[3];",
+              "      $fi.Refresh();",
+              `      if (-not $fi.Exists -or $fi.Length -ne ${fileSize} -or ([long]([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds()) -ne ${expectedMtimeMs}) { Write-Output ('===FP_C_' + $seq + '_S===ERR===FP_C_' + $seq + '_E==='); break }`,
+              "      [void]$fs.Seek($off, [System.IO.SeekOrigin]::Begin);",
+              "      $buf = New-Object byte[] $len; $got = 0;",
+              "      while ($got -lt $len) { $r = $fs.Read($buf, $got, $len - $got); if ($r -le 0) { break }; $got += $r }",
+              "      if ($got -ne $len) { Write-Output ('===FP_C_' + $seq + '_S===ERR===FP_C_' + $seq + '_E==='); break }",
+              "      $b64 = [System.Convert]::ToBase64String($buf);",
+              "      [Console]::Write(([char]27) + '[2J' + ([char]27) + '[3J' + ([char]27) + '[H');",
+              "      Write-Output ('===FP_C_' + $seq + '_S===' + $b64 + '===FP_C_' + $seq + '_E===');",
+              "    }",
+              "  }",
+              "} finally { $fs.Close() }",
+            ].join(" ");
+            cmd = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+            cmdArgs = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(ps)];
+          } else {
+            const jxa = [
+              "ObjC.import('Foundation');",
+              `var pData = $.NSData.alloc.initWithBase64EncodedStringOptions(${JSON.stringify(pathB64)}, 0);`,
+              "var p = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(pData, $.NSUTF8StringEncoding));",
+              "var fm = $.NSFileManager.defaultManager;",
+              "function checkMeta() {",
+              "  var attr = fm.attributesOfItemAtPathError(p, null);",
+              "  if (!attr) return false;",
+              "  var sz = Number(attr.objectForKey($.NSFileSize));",
+              "  var dt = attr.objectForKey($.NSFileModificationDate);",
+              "  var ms = dt ? Math.round(Number(dt.timeIntervalSince1970) * 1000) : -1;",
+              `  return sz === ${fileSize} && ms === ${expectedMtimeMs};`,
+              "}",
+              "var fh = checkMeta() ? $.NSFileHandle.fileHandleForReadingAtPath(p) : null;",
+              "if (!fh) { console.log('===FP_CLIP_READY_ERR==='); $.NSThread.sleepForTimeInterval(2.0); } else {",
+              "  console.log('===FP_CLIP_READY===');",
+              "  var stdin = $.NSFileHandle.fileHandleWithStandardInput;",
+              "  var bufStr = '';",
+              "  while (true) {",
+              "    var chunk = stdin.availableData;",
+              "    if (!chunk || Number(chunk.length) === 0) break;",
+              "    var s = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(chunk, $.NSUTF8StringEncoding));",
+              "    if (!s) continue;",
+              "    bufStr += s;",
+              "    var nl;",
+              "    while ((nl = bufStr.indexOf('\\n')) >= 0) {",
+              "      var line = bufStr.slice(0, nl).trim();",
+              "      bufStr = bufStr.slice(nl + 1);",
+              "      if (line === 'Q') { fh.closeFile(); bufStr = ''; chunk = null; break; }",
+              "      var parts = line.split(' ');",
+              "      if (parts.length === 4 && parts[0] === 'R') {",
+              "        var seq = parts[1], off = Number(parts[2]), len = Number(parts[3]);",
+              "        if (!checkMeta()) { console.log('===FP_C_' + seq + '_S===ERR===FP_C_' + seq + '_E==='); fh.closeFile(); break; }",
+              "        fh.seekToFileOffset(off);",
+              "        var d = fh.readDataOfLength(len);",
+              "        if (!d || Number(d.length) !== len) { console.log('===FP_C_' + seq + '_S===ERR===FP_C_' + seq + '_E==='); fh.closeFile(); break; }",
+              "        console.log('\\x1b[2J\\x1b[3J\\x1b[H===FP_C_' + seq + '_S===' + ObjC.unwrap(d.base64EncodedStringWithOptions(0)) + '===FP_C_' + seq + '_E===');",
+              "      }",
+              "    }",
+              "    if (!chunk) break;",
+              "  }",
+              "}",
+            ].join("\n");
+            cmd = "/usr/bin/osascript";
+            cmdArgs = ["-l", "JavaScript", "-e", jxa];
+          }
+          try {
+            const h = await api.terminals.create({
+              workspaceId: fullState.workspaceId,
+              cwd: fullState.cwd,
+              name: "Vela ClipStream",
+              command: cmd,
+              args: cmdArgs,
+              size: { rows: 64, cols: 512 },
+            });
+            const dyn = h as unknown as {
+              write?: (data: string) => Promise<void> | void;
+              send?: (data: string) => Promise<void> | void;
+              sendInput?: (data: string) => Promise<void> | void;
+            };
+            const sender =
+              typeof dyn.write === "function"
+                ? (d: string) => Promise.resolve(dyn.write!(d))
+                : typeof dyn.sendInput === "function"
+                  ? (d: string) => Promise.resolve(dyn.sendInput!(d))
+                  : typeof dyn.send === "function"
+                    ? (d: string) => Promise.resolve(dyn.send!(d))
+                    : null;
+            if (!sender) {
+              await h.kill().catch(() => {});
+              persistentUnavailable = true;
+              return false;
+            }
+            const deadline = Date.now() + 4_000;
+            let ready = false;
+            while (Date.now() < deadline) {
+              const cap = await h.capture({ stripAnsi: true }).catch(() => null);
+              const compact = (cap?.lines ?? []).slice(-64).join("").replace(/\s+/g, "");
+              if (compact.includes("===FP_CLIP_READY_ERR===")) {
+                await h.kill().catch(() => {});
+                throw new Error("Local clipboard source file changed or became unreadable during upload");
+              }
+              if (compact.includes("===FP_CLIP_READY===")) {
+                ready = true;
+                break;
+              }
+              await delayMs(40);
+            }
+            if (!ready) {
+              await h.kill().catch(() => {});
+              persistentUnavailable = true;
+              return false;
+            }
+            persistentHandle = h;
+            persistentSend = sender;
+            return true;
+          } catch (err) {
+            if (err instanceof Error && err.message.includes("Local clipboard source file")) {
+              throw err;
+            }
+            persistentUnavailable = true;
+            return false;
+          }
+        };
+
+        const readFallbackWindow = async (winStart: number, winLen: number): Promise<Uint8Array> => {
+          let cmd: string;
+          let cmdArgs: string[];
+          if (fullState.os === "win32") {
+            const ps = [
+              "$ErrorActionPreference = 'Stop';",
+              `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}'));`,
+              "$fi = [System.IO.FileInfo]::new($p);",
+              `if (-not $fi.Exists -or $fi.Length -ne ${fileSize} -or ([long]([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeMilliseconds()) -ne ${expectedMtimeMs}) { Write-Output '===FP_CLIP_CHUNK_START===ERR===FP_CLIP_CHUNK_END==='; Start-Sleep -Milliseconds 2000; exit 1 }`,
+              "$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite);",
+              `try { [void]$fs.Seek(${winStart}, [System.IO.SeekOrigin]::Begin); $buf = New-Object byte[] ${winLen}; $got = 0; while ($got -lt ${winLen}) { $r = $fs.Read($buf, $got, ${winLen} - $got); if ($r -le 0) { break }; $got += $r }; if ($got -ne ${winLen}) { Write-Output '===FP_CLIP_CHUNK_START===ERR===FP_CLIP_CHUNK_END==='; Start-Sleep -Milliseconds 2000; exit 1 }; $b64 = [System.Convert]::ToBase64String($buf); Write-Output ('===FP_CLIP_CHUNK_START===' + $b64 + '===FP_CLIP_CHUNK_END===') } finally { $fs.Close() };`,
+              "Start-Sleep -Milliseconds 3000;",
+            ].join(" ");
+            cmd = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+            cmdArgs = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(ps)];
+          } else {
+            const jxa = [
+              "ObjC.import('Foundation');",
+              `var pData = $.NSData.alloc.initWithBase64EncodedStringOptions(${JSON.stringify(pathB64)}, 0);`,
+              "var p = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(pData, $.NSUTF8StringEncoding));",
+              "var fm = $.NSFileManager.defaultManager;",
+              "var attr = fm.attributesOfItemAtPathError(p, null);",
+              "var sz = attr ? Number(attr.objectForKey($.NSFileSize)) : -1;",
+              "var dt = attr ? attr.objectForKey($.NSFileModificationDate) : null;",
+              "var ms = dt ? Math.round(Number(dt.timeIntervalSince1970) * 1000) : -1;",
+              `if (!attr || sz !== ${fileSize} || ms !== ${expectedMtimeMs}) { console.log('===FP_CLIP_CHUNK_START===ERR===FP_CLIP_CHUNK_END==='); } else {`,
+              "  var fh = $.NSFileHandle.fileHandleForReadingAtPath(p);",
+              "  if (!fh) { console.log('===FP_CLIP_CHUNK_START===ERR===FP_CLIP_CHUNK_END==='); } else {",
+              `    fh.seekToFileOffset(${winStart});`,
+              `    var d = fh.readDataOfLength(${winLen});`,
+              "    fh.closeFile();",
+              `    if (!d || Number(d.length) !== ${winLen}) { console.log('===FP_CLIP_CHUNK_START===ERR===FP_CLIP_CHUNK_END==='); } else {`,
+              "      console.log('===FP_CLIP_CHUNK_START===' + ObjC.unwrap(d.base64EncodedStringWithOptions(0)) + '===FP_CLIP_CHUNK_END===');",
+              "    }",
+              "  }",
+              "}",
+              "$.NSThread.sleepForTimeInterval(3.0);",
+            ].join("\n");
+            cmd = "/usr/bin/osascript";
+            cmdArgs = ["-l", "JavaScript", "-e", jxa];
+          }
+          const chunkB64 = await runClipboardCommand(
+            cmd,
+            cmdArgs,
+            "===FP_CLIP_CHUNK_START===",
+            "===FP_CLIP_CHUNK_END===",
+            8_000,
+          );
+          if (!chunkB64 || chunkB64 === "ERR") {
+            throw new Error("Local clipboard source file changed or became unreadable during upload");
+          }
+          const bytes = decodeBase64(chunkB64, winLen + 16);
+          if (bytes.byteLength !== winLen) {
+            throw new Error("Local clipboard source file returned a short slice during upload");
+          }
+          return bytes;
+        };
+
+        return {
+          name: fileName,
+          size: fileSize,
+          async close() {
+            await closePersistent();
+          },
+          slice(start = 0, end = fileSize) {
+            const clampedStart = Math.max(0, start);
+            const clampedEnd = Math.min(fileSize, Math.max(clampedStart, end));
+            const wanted = clampedEnd - clampedStart;
+            return {
+              arrayBuffer: async () => {
+                if (wanted <= 0) return new ArrayBuffer(0);
+                if (inlineBytes) {
+                  const sub = inlineBytes.subarray(clampedStart, clampedEnd);
+                  const copy = new Uint8Array(sub.byteLength);
+                  copy.set(sub);
+                  return copy.buffer;
+                }
+                if (
+                  cachedWindow &&
+                  clampedStart >= cachedWindow.start &&
+                  clampedEnd <= cachedWindow.start + cachedWindow.bytes.byteLength
+                ) {
+                  const relStart = clampedStart - cachedWindow.start;
+                  const sub = cachedWindow.bytes.subarray(relStart, relStart + wanted);
+                  const copy = new Uint8Array(sub.byteLength);
+                  copy.set(sub);
+                  return copy.buffer;
+                }
+                if (await ensurePersistentReader()) {
+                  const seq = ++persistentSeq;
+                  const sMark = `===FP_C_${seq}_S===`;
+                  const eMark = `===FP_C_${seq}_E===`;
+                  await persistentSend!(`R ${seq} ${clampedStart} ${wanted}\n`);
+                  const deadline = Date.now() + 8_000;
+                  while (Date.now() < deadline && persistentHandle) {
+                    const cap = await persistentHandle.capture({ stripAnsi: true }).catch(() => null);
+                    if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
+                      const payloadB64 = extractMarkedPayload(cap.lines, sMark, eMark);
+                      if (payloadB64 !== null) {
+                        if (!payloadB64 || payloadB64 === "ERR") {
+                          throw new Error("Local clipboard source file changed or became unreadable during upload");
+                        }
+                        const bytes = decodeBase64(payloadB64, wanted + 16);
+                        if (bytes.byteLength !== wanted) {
+                          throw new Error("Local clipboard source file returned a short slice during upload");
+                        }
+                        const copy = new Uint8Array(bytes.byteLength);
+                        copy.set(bytes);
+                        return copy.buffer;
+                      }
+                    }
+                    await delayMs(35);
+                  }
+                  await closePersistent();
+                  persistentUnavailable = true;
+                }
+                const winLen = Math.min(Math.max(wanted, FALLBACK_WINDOW_BYTES), fileSize - clampedStart);
+                const winBytes = await readFallbackWindow(clampedStart, winLen);
+                cachedWindow = { start: clampedStart, bytes: winBytes };
+                const sub = winBytes.subarray(0, wanted);
+                const copy = new Uint8Array(sub.byteLength);
+                copy.set(sub);
+                return copy.buffer;
+              },
+            };
+          },
+        };
+      };
+
+      const items: DroppedUploadItem[] = [];
+      for (const ent of parsed.entries) {
+        if (!Array.isArray(ent.relativeSegments) || ent.relativeSegments.length === 0) continue;
+        if (ent.kind === "directory") {
+          items.push({ kind: "directory", relativeSegments: ent.relativeSegments });
+        } else {
+          items.push({
+            kind: "file",
+            relativeSegments: ent.relativeSegments,
+            file: makeSliceBrowserFile(ent),
+          });
+        }
+      }
+      return {
+        status: items.length > 0 ? "staged" : "empty",
+        items,
+        skippedCount: Number(parsed.skippedCount) || 0,
+      };
     },
   };
 
@@ -1462,11 +1909,7 @@ export async function resolveUnifiedDesktopBridge(input: {
     return { bridge: selfGui, isLocalSelf: true };
   }
 
-  // Priority 4: Any other online GUI desktop host registered in this Paseo session
-  if (guiBridges.length > 0) {
-    return { bridge: guiBridges[0], isLocalSelf: false };
-  }
-
+  // Never fall back to an unrelated GUI host without an explicit preferredDesktopHostId or verified host association.
   return null;
 }
 

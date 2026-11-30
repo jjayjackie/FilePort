@@ -150,6 +150,7 @@ export const dirList = defineRpc({
     sort: SortFieldSchema.default("name"),
     direction: SortDirectionSchema.default("asc"),
     filter: z.string().max(256).optional(),
+    exactName: NameSchema.optional(),
     bypassCache: z.boolean().default(false),
   }),
   output: z.strictObject({
@@ -323,6 +324,16 @@ export const trashPut = defineRpc({
         z.strictObject({
           entry: CapSchema,
           expectedRev: RevSchema,
+          expectedTree: z
+            .array(
+              z.strictObject({
+                relativePath: z.string().min(1).max(2048),
+                kind: z.enum(["file", "directory", "link", "other"]),
+                expectedRev: RevSchema,
+              }),
+            )
+            .max(5000)
+            .optional(),
         }),
       )
       .min(1)
@@ -717,7 +728,7 @@ export const clipboardPaste = defineRpc({
   output: z.strictObject({
     status: z.enum(["committed", "unchanged_internal", "empty", "unavailable"]),
     count: z.number().int().nonnegative(),
-    createdNames: z.array(SegmentNameSchema).max(200),
+    createdNames: z.array(NameSchema).max(200),
     skippedCount: z.number().int().nonnegative().default(0),
     reason: z.string().max(256).optional(),
   }),
@@ -735,10 +746,10 @@ export const desktopClipboardStage = defineRpc({
       .array(
         z.strictObject({
           kind: z.enum(["file", "directory"]),
-          relativeSegments: z.array(SegmentNameSchema).min(1).max(64),
+          relativeSegments: z.array(NameSchema).min(1).max(64),
           size: z.number().int().nonnegative(),
           transfer: CapSchema.optional(),
-          sha256: Sha256HexSchema.optional(),
+          sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
         }),
       )
       .max(2000),

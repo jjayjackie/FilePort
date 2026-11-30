@@ -5,17 +5,19 @@ import type {
 } from "@getpaseo/plugin/client";
 import { useEffect } from "react";
 import { SettingsScreen } from "./client/connections";
-import filePortSvg from "./client/icons/file-port.svg";
+import velaSvg from "./client/icons/vela.svg";
 import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
 import { disposeHostTransferQueue } from "./client/transfers";
 import {
+  acknowledgeSyncedClientMappings,
+  listUnsyncedClientMappingsForDesktop,
   makeAutoMountSuppressKey,
   mirrorDaemonMappingsToClient,
+  mountMappingFingerprint,
   notifyDesktopMappingsChanged,
   registerDesktopHostBridge,
   suppressAutoMountKey,
-  takeUnsyncedClientMappingsForDesktop,
   type DesktopInfoSnapshot,
   type RegisteredDesktopHostBridge,
 } from "./client/web";
@@ -42,14 +44,15 @@ import {
 const PANEL_ID = "browser";
 const SETTINGS_ID = "settings";
 
-export const FILE_PORT_ICON: PluginIcon = { svg: filePortSvg };
+export const VELA_ICON: PluginIcon = { svg: velaSvg };
+export const FILE_PORT_ICON: PluginIcon = VELA_ICON;
 
 /**
- * Registers FilePort in Paseo with zero pairing and zero custom editor clutter:
+ * Registers Vela in Paseo with zero pairing and zero custom editor clutter:
  * - Explorer & Workspace File Browser panel (`locations: ["explorer", "workspace"]`) opening files
  *   directly into Paseo's native multi-tab file editor/viewer
- * - Settings screen for host policies and optional SSH mount overrides
- * - Command Center entry to open FilePort directly inside Explorer
+ * - Settings screen for host policies and optional SSH/SMB mount overrides
+ * - Command Center entry to open Vela directly inside Explorer
  * - Live zero-pairing in-window Desktop RPC Bridge (plus zero-local-plugin fallback in `local-desktop.ts`)
  */
 export default function contribute(client: PluginClientContext) {
@@ -74,11 +77,12 @@ export default function contribute(client: PluginClientContext) {
           directory: res.directory ? { dir: res.directory.dir, displayPath: res.directory.displayPath } : undefined,
         };
       },
-      async dirList(session, dir, cursor) {
+      async dirList(session, dir, cursor, exactName) {
         const res = await client.rpc(dirList, {
           session,
           dir,
           cursor,
+          exactName,
           limit: 200,
           hidden: true,
           sort: "name",
@@ -108,11 +112,24 @@ export default function contribute(client: PluginClientContext) {
       },
       async trashPut(session, entries, op) {
         const res = await client.rpc(trashPut, { session, entries, op });
-        return { pending: res.pending, conflicts: res.conflicts };
+        return {
+          pending: res.pending,
+          trashedCount: res.trashed.length,
+          conflicts: res.conflicts,
+        };
       },
       async opStatus(session, op) {
         const res = await client.rpc(opStatus, { session, op });
-        return { found: res.found, receipt: res.receipt ? { status: res.receipt.status } : undefined };
+        return {
+          found: res.found,
+          receipt: res.receipt ? { status: res.receipt.status } : undefined,
+          trashPut: res.trashPut
+            ? {
+                trashedCount: res.trashPut.trashed.length,
+                conflictsCount: res.trashPut.conflicts.length,
+              }
+            : undefined,
+        };
       },
     },
     async refreshInfo(): Promise<DesktopInfoSnapshot | null> {
@@ -156,19 +173,46 @@ export default function contribute(client: PluginClientContext) {
       let res = await client.rpc(mappingList, {});
       const selfId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
       if (selfId) {
-        const pending = takeUnsyncedClientMappingsForDesktop(selfId);
+        const pending = listUnsyncedClientMappingsForDesktop(selfId);
+        const synced: Array<{ id: string; fingerprint: string }> = [];
         for (const item of pending) {
-          if (res.mappings.some((existing) => existing.id === item.id)) continue;
-          const saved = await client
+          const itemFp = mountMappingFingerprint(item);
+          if (res.mappings.some((existing) => existing.id === item.id && mountMappingFingerprint(existing) === itemFp)) {
+            synced.push({ id: item.id, fingerprint: itemFp });
+            continue;
+          }
+          let saved = await client
             .rpc(mappingSave, {
               expectedRevision: res.revision,
               mapping: { ...item, desktopHostId: selfId },
             })
             .catch(() => null);
+          if (saved && saved.status === "conflict") {
+            const refreshed = await client.rpc(mappingList, {}).catch(() => null);
+            if (refreshed) {
+              res = refreshed;
+              if (
+                res.mappings.some(
+                  (existing) => existing.id === item.id && mountMappingFingerprint(existing) === itemFp,
+                )
+              ) {
+                synced.push({ id: item.id, fingerprint: itemFp });
+                continue;
+              }
+              saved = await client
+                .rpc(mappingSave, {
+                  expectedRevision: res.revision,
+                  mapping: { ...item, desktopHostId: selfId },
+                })
+                .catch(() => null);
+            }
+          }
           if (saved && saved.status === "saved") {
             res = { revision: saved.revision, mappings: saved.mappings };
+            synced.push({ id: item.id, fingerprint: itemFp });
           }
         }
+        acknowledgeSyncedClientMappings(synced);
         mirrorDaemonMappingsToClient(selfId, res.mappings);
       }
       return res;
@@ -242,11 +286,12 @@ export default function contribute(client: PluginClientContext) {
       Component: SettingsScreen,
     }),
     client.addCommandCenterItem({
-      id: "open-file-port-explorer",
+      id: "open-vela-explorer",
       title: messages.message("app.openInExplorer"),
-      icon: FILE_PORT_ICON,
+      icon: VELA_ICON,
       context: "workspace",
       keywords: [
+        "vela",
         "file",
         "files",
         "explorer",
@@ -256,11 +301,13 @@ export default function contribute(client: PluginClientContext) {
         "finder",
         "terminal",
         "mount",
+        "clipboard",
         "文件",
         "侧栏",
         "上级目录",
         "上传",
         "挂载",
+        "剪切板",
       ],
       onSelect({ openPanel }) {
         openPanel(PANEL_ID, { location: "explorer" });

@@ -1,7 +1,7 @@
 {
-  "id": "file-port",
-  "name": "FilePort",
-  "description": "VS Code-style File Explorer for Paseo with parent navigation, floating right-click menu, native multi-tab file opening, drag-and-drop SSH uploads, and zero-pairing Reveal & Terminal integration.",
+  "id": "vela",
+  "name": "Vela",
+  "description": "VS Code-style File Explorer for Paseo with parent directory navigation, native multi-tab file opening, cross-workspace drag-and-drop & clipboard transfer, universal OS clipboard paste (Win+V, macOS, Linux), and zero-touch local mount Reveal & Terminal.",
   "icon": "assets/icon.png",
   "media": [
     "assets/screenshots/explorer-en-light.png",
@@ -11,8 +11,8 @@
   ],
   "translations": {
     "zh-CN": {
-      "name": "FilePort",
-      "description": "面向 Paseo 的类 VS Code 文件资源管理器：支持返回上级目录、免配对右键浮层菜单、原生多标签文件打开、SSH 拖拽上传及一键资源管理器与终端集成。"
+      "name": "Vela",
+      "description": "面向 Paseo 的类 VS Code 文件资源管理器：支持返回上级目录、原生多标签文件打开、跨工作区/跨主机复制粘贴与拖拽传输、系统剪切板直接粘贴（Win+V / macOS / Linux），以及免配对自动挂载与一键访达/资源管理器/终端集成。"
     }
   },
   "requirements": {

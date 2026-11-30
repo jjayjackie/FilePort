@@ -31,7 +31,13 @@ export interface BrowserFileLike {
   readonly size: number;
   readonly type?: string;
   readonly webkitRelativePath?: string;
+  /** Optional expected SHA-256 hex digest (e.g. staged clipboard lease) verified before remote commit. */
+  readonly expectedSha256?: string;
+  /** Optional pre-upload preparation hook (validates 0-byte remote source revision/size before commit). */
+  prepare?(): Promise<void>;
   slice(start?: number, end?: number): { arrayBuffer(): Promise<ArrayBuffer> };
+  /** Optional cleanup hook called ONLY when the upload reaches a terminal phase or is cancelled/disposed. */
+  close?(): Promise<void> | void;
 }
 
 export interface DroppedUploadItem {
@@ -81,7 +87,12 @@ export interface CrossHostWorkspaceRpc {
     session: string,
     path: string,
   ): Promise<{ status: "ok" | "boundary" | "not_found"; directory?: { dir: string; displayPath: string } }>;
-  dirList(session: string, dir: string, cursor?: string): Promise<{ items: FileEntry[]; nextCursor: string | null }>;
+  dirList(
+    session: string,
+    dir: string,
+    cursor?: string,
+    exactName?: string,
+  ): Promise<{ items: FileEntry[]; nextCursor: string | null }>;
   downloadPrepare(input: {
     session: string;
     entry: string;
@@ -112,10 +123,25 @@ export interface CrossHostWorkspaceRpc {
   downloadClose(transfer: string): Promise<void>;
   trashPut(
     session: string,
-    entries: Array<{ entry: string; expectedRev: string }>,
+    entries: Array<{
+      entry: string;
+      expectedRev: string;
+      expectedTree?: Array<{
+        relativePath: string;
+        kind: "file" | "directory" | "link" | "other";
+        expectedRev: string;
+      }>;
+    }>,
     op: string,
-  ): Promise<{ pending?: boolean; conflicts: MutationConflict[] }>;
-  opStatus(session: string, op: string): Promise<{ found: boolean; receipt?: { status: string } }>;
+  ): Promise<{ pending?: boolean; trashedCount?: number; conflicts: MutationConflict[] }>;
+  opStatus(
+    session: string,
+    op: string,
+  ): Promise<{
+    found: boolean;
+    receipt?: { status: string };
+    trashPut?: { trashedCount: number; conflictsCount: number };
+  }>;
 }
 
 export interface RegisteredDesktopHostBridge {
@@ -165,14 +191,15 @@ export interface RegisteredDesktopHostBridge {
     skippedCount: number;
     reason?: string;
   }>;
-  pasteClipboardToMount?(input: {
-    remoteHostId: string;
-    remoteHostName?: string;
-    remoteHomePath?: string | null;
-    sshTargetHint?: string;
-    remoteDestDir: string;
-    remoteFlavor: PlatformFlavor;
-  }): Promise<{ copiedCount: number }>;
+  /** Read-only OS clipboard staging for zero-local-plugin desktop bridges; publishes via remote TransferQueue + targetCap. */
+  readLocalClipboardItems?(input: {
+    ignoreIfTextEquals?: string;
+  }): Promise<{
+    status: "staged" | "unchanged_internal" | "empty" | "unavailable";
+    items: DroppedUploadItem[];
+    skippedCount: number;
+    reason?: string;
+  }>;
 }
 
 export interface SharedFileClipboardState {
@@ -1260,6 +1287,10 @@ export function attachDropAndPasteTarget<T = unknown>(
     }
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     ev.preventDefault();
+    if (ev.relatedTarget && el.contains?.(ev.relatedTarget)) {
+      callbacks.onDragActiveChange(true);
+      return;
+    }
     dragDepth += 1;
     callbacks.onDragActiveChange(true);
   };
@@ -1288,6 +1319,12 @@ export function attachDropAndPasteTarget<T = unknown>(
     if (ev.relatedTarget && el.contains?.(ev.relatedTarget)) return;
     if (isInternalEvent(ev)) return;
     if (!hasDesktopFiles(ev.dataTransfer)) return;
+    if (ev.relatedTarget) {
+      // Confirmed exit to an element outside `el` -> reset depth immediately!
+      dragDepth = 0;
+      callbacks.onDragActiveChange(false);
+      return;
+    }
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) callbacks.onDragActiveChange(false);
   };
@@ -2210,33 +2247,85 @@ export function removeClientMappingLocal(
   };
 }
 
-export function takeUnsyncedClientMappingsForDesktop(desktopHostId: string): MountMapping[] {
+export function mountMappingFingerprint(m: MountMapping): string {
+  return JSON.stringify([
+    m.id,
+    m.remoteHostId,
+    m.remoteHostLabel,
+    m.remotePrefix,
+    m.remoteFlavor,
+    m.remoteShellFlavor ?? null,
+    m.localPrefix,
+    m.protocol,
+    m.mountIdentity ?? null,
+    m.sshHost ?? null,
+    m.sshUser ?? null,
+    m.sshPort ?? null,
+    m.enabled,
+  ]);
+}
+
+export function listUnsyncedClientMappingsForDesktop(desktopHostId: string): MountMapping[] {
   const store = readRawClientMappingsBlob();
   const unsyncedSet = new Set(store.unsyncedIds ?? []);
   if (unsyncedSet.size === 0) return [];
-  const pending = store.mappings.filter(
+  return store.mappings.filter(
     (m) => unsyncedSet.has(m.id) && (m.desktopHostId === desktopHostId || m.desktopHostId === "local"),
   );
-  if (pending.length === 0) return [];
-  const consumedIds = new Set(pending.map((m) => m.id));
-  const remainingUnsynced = (store.unsyncedIds ?? []).filter((id) => !consumedIds.has(id));
+}
+
+export function acknowledgeSyncedClientMappings(
+  synced: ReadonlyArray<{ id: string; fingerprint: string }>,
+): void {
+  if (synced.length === 0) return;
+  const store = readRawClientMappingsBlob();
+  const ackFpById = new Map(synced.map((entry) => [entry.id, entry.fingerprint]));
+  const currentById = new Map(store.mappings.map((m) => [m.id, m]));
+  const prevUnsynced = store.unsyncedIds ?? [];
+  const nextUnsynced = prevUnsynced.filter((id) => {
+    const ackFp = ackFpById.get(id);
+    if (!ackFp) return true;
+    const current = currentById.get(id);
+    // Only clear unsynced flag if the mapping has NOT been edited again while the RPC was in flight!
+    return Boolean(current && mountMappingFingerprint(current) !== ackFp);
+  });
+  if (nextUnsynced.length === prevUnsynced.length) return;
   writeRawClientMappingsBlob({
     version: store.version,
     mappings: store.mappings,
-    unsyncedIds: remainingUnsynced,
+    unsyncedIds: nextUnsynced,
     suppressedAutoKeys: store.suppressedAutoKeys ?? [],
   });
-  return pending;
+}
+
+export function takeUnsyncedClientMappingsForDesktop(desktopHostId: string): MountMapping[] {
+  return listUnsyncedClientMappingsForDesktop(desktopHostId);
 }
 
 export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappings: MountMapping[]): void {
   const store = readRawClientMappingsBlob();
+  const daemonById = new Map(daemonMappings.map((m) => [m.id, m]));
+  const unsyncedSet = new Set(store.unsyncedIds ?? []);
   const otherDesktopMappings = store.mappings.filter(
     (m) => m.desktopHostId !== desktopHostId && m.desktopHostId !== "local",
   );
-  const nextMappings = [...otherDesktopMappings, ...daemonMappings];
-  const daemonIds = new Set(daemonMappings.map((m) => m.id));
-  const nextUnsynced = (store.unsyncedIds ?? []).filter((id) => !daemonIds.has(id));
+  // Keep any still-unsynced local mapping (including in-place edits whose ID already exists on the daemon with older content!)
+  const preservedUnsynced = store.mappings.filter((m) => {
+    if (m.desktopHostId !== desktopHostId && m.desktopHostId !== "local") return false;
+    if (!unsyncedSet.has(m.id)) return false;
+    const daemonVersion = daemonById.get(m.id);
+    return !daemonVersion || mountMappingFingerprint(daemonVersion) !== mountMappingFingerprint(m);
+  });
+  const preservedIds = new Set(preservedUnsynced.map((m) => m.id));
+  const filteredDaemon = daemonMappings.filter((m) => !preservedIds.has(m.id));
+  const nextMappings = [...otherDesktopMappings, ...filteredDaemon, ...preservedUnsynced];
+  const nextUnsynced = (store.unsyncedIds ?? []).filter((id) => {
+    if (preservedIds.has(id)) return true;
+    const daemonVersion = daemonById.get(id);
+    if (!daemonVersion) return true;
+    const localVersion = store.mappings.find((m) => m.id === id);
+    return Boolean(localVersion && mountMappingFingerprint(localVersion) !== mountMappingFingerprint(daemonVersion));
+  });
   writeRawClientMappingsBlob({
     version: store.version + 1,
     mappings: nextMappings,

@@ -37,6 +37,7 @@ import type { ObjectIdentity, OperationJournal } from "./journal";
 import { isPathWithin, type RootManager, type SessionRecord } from "./roots";
 import {
   ensurePrivateDir,
+  ISOLATE_PREFIX,
   KeyedMutex,
   randomCap,
   readPrivateJson,
@@ -253,6 +254,48 @@ export class TrashService {
     return join(this.itemDir(rec.item.trashId), PAYLOAD_ENTRY_NAME);
   }
 
+  private async verifyDirectoryTreeManifest(
+    rootDir: string,
+    expectedTree: ReadonlyArray<{
+      relativePath: string;
+      kind: "file" | "directory" | "link" | "other";
+      expectedRev: string;
+    }>,
+  ): Promise<boolean> {
+    const expectedMap = new Map<string, { kind: "file" | "directory" | "link" | "other"; expectedRev: string }>();
+    for (const item of expectedTree) {
+      expectedMap.set(item.relativePath, { kind: item.kind, expectedRev: item.expectedRev });
+    }
+    let matchedCount = 0;
+    const walk = async (dirPath: string, relPrefix: string): Promise<boolean> => {
+      const dirents = await readdir(dirPath, { withFileTypes: true }).catch(() => null);
+      if (!dirents) return false;
+      for (const dirent of dirents) {
+        // NEVER skip internal artifact filenames: if a recovery backup or staging artifact exists inside
+        // the source directory that was not transferred to the destination, verification MUST fail!
+        const rel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+        const expected = expectedMap.get(rel);
+        if (!expected) return false;
+        const fullPath = join(dirPath, dirent.name);
+        const st = await lstat(fullPath, { bigint: true }).catch(() => null);
+        if (!st) return false;
+        const actualKind = entryKindFromStats(st);
+        const actualRev = formatRevision(st);
+        if (actualKind !== expected.kind || actualRev !== expected.expectedRev) {
+          return false;
+        }
+        matchedCount += 1;
+        if (actualKind === "directory") {
+          const ok = await walk(fullPath, rel);
+          if (!ok) return false;
+        }
+      }
+      return true;
+    };
+    const walkedOk = await walk(rootDir, "");
+    return walkedOk && matchedCount === expectedMap.size;
+  }
+
   private async persistIndex(): Promise<void> {
     const payload = {
       version: 2 as const,
@@ -263,7 +306,15 @@ export class TrashService {
 
   async put(input: {
     session: string;
-    entries: Array<{ entry: string; expectedRev: string }>;
+    entries: Array<{
+      entry: string;
+      expectedRev: string;
+      expectedTree?: Array<{
+        relativePath: string;
+        kind: "file" | "directory" | "link" | "other";
+        expectedRev: string;
+      }>;
+    }>;
     op: string;
   }): Promise<{ trashed: TrashItem[]; conflicts: MutationConflict[] }> {
     await this.ensureLoaded();
@@ -273,9 +324,9 @@ export class TrashService {
     const canonicalEntries = input.entries.map((req) => {
       try {
         const r = this.roots.requireHandle(input.session, req.entry);
-        return { path: r.handle.canonicalPath, expectedRev: req.expectedRev };
+        return { path: r.handle.canonicalPath, expectedRev: req.expectedRev, expectedTree: req.expectedTree };
       } catch {
-        return { path: `invalid:${req.entry}`, expectedRev: req.expectedRev };
+        return { path: `invalid:${req.entry}`, expectedRev: req.expectedRev, expectedTree: req.expectedTree };
       }
     });
     const requestHash = this.journal.hashRequest("trash.put", {
@@ -406,6 +457,20 @@ export class TrashService {
             continue;
           }
 
+          if (req.expectedTree && st.isDirectory()) {
+            const manifestMatches = await this.verifyDirectoryTreeManifest(sourcePath, req.expectedTree);
+            if (!manifestMatches) {
+              conflicts.push(
+                makeConflict({
+                  code: "revision_mismatch",
+                  message: `Nested entry changed inside directory before cleanup: ${basename(sourcePath)}`,
+                  existingEntry: await this.fsService.buildEntry(session, root.rootId, sourcePath, st),
+                }),
+              );
+              continue;
+            }
+          }
+
           // Prevent trashing mounted filesystem roots (both st_dev changes and Linux bind-mounts on dirs OR files).
           if (!st.isSymbolicLink()) {
             const mountCheck = await checkIsMountpoint(sourcePath);
@@ -482,10 +547,65 @@ export class TrashService {
               destPath,
               expectedSourceRev: currentRev,
               exclusivePrivateDestParent: true,
+              expectedTree: req.expectedTree,
+              onSourceIsolated: async (isolatedPath, isoIdentity) => {
+                await this.journal.upsertBatchItemEvidence(input.op, {
+                  itemKey,
+                  phase: "publishing",
+                  targetPath: destPath,
+                  priorTargetRev: null,
+                  stagePath: isolatedPath,
+                  stageIdentity: isoIdentity,
+                  trashItem: item,
+                  stageDisposable: false,
+                });
+              },
               checkAuthority: () =>
                 this.roots.hasWriteAccess(session, sourceParent) &&
                 !this.roots.isProtectedFromDestruction(session, handle.canonicalPath),
             });
+            if (moveResult.manifestMismatch) {
+              if (moveResult.manifestMismatch.restoredCleanly) {
+                await unlink(metaPath).catch(() => {});
+                await rmdir(destDir).catch(() => {});
+                await this.journal.upsertBatchItemEvidence(input.op, {
+                  itemKey,
+                  phase: "failed",
+                  targetPath: destPath,
+                  stagePath: sourcePath,
+                  stageDisposable: false,
+                });
+                conflicts.push(
+                  makeConflict({
+                    code: "revision_mismatch",
+                    message: `Nested entry changed inside directory during isolation; source restored: ${originalName}`,
+                    affectedNames: [originalName],
+                    affectedCount: 1,
+                  }),
+                );
+                continue;
+              }
+              movedToTrash = true;
+              this.records.set(trashId, record);
+              trashed.push(item);
+              await this.journal.upsertBatchItemEvidence(input.op, {
+                itemKey,
+                phase: "committed",
+                targetPath: destPath,
+                publishedPath: destPath,
+                trashItem: item,
+                stageDisposable: false,
+              });
+              conflicts.push(
+                makeConflict({
+                  code: "revision_mismatch",
+                  message: `Nested entry changed inside directory during isolation; preserved safely in trash: ${originalName}`,
+                  affectedNames: [originalName],
+                  affectedCount: 1,
+                }),
+              );
+              continue;
+            }
             movedToTrash = true;
             await this.journal.upsertBatchItemEvidence(input.op, {
               itemKey,
@@ -1349,6 +1469,43 @@ export class TrashService {
    *   captures stage identity AT creation (`onStageRootCreated`) for ownership-aware cleanup, and verifies destination
    *   bytes before isolated source cleanup!
    */
+  /**
+   * Exclusively restores an isolated directory back to `targetPath` WITHOUT ever overwriting a
+   * newly created empty directory or file that reclaimed `targetPath`.
+   */
+  private async restoreIsolatedDirectoryExclusive(input: {
+    session?: SessionRecord;
+    isolatedDir: string;
+    targetPath: string;
+    checkAuthority: () => boolean;
+  }): Promise<boolean> {
+    try {
+      if (process.platform === "win32") {
+        // On Windows, MoveFile/rename refuses to overwrite any existing target directory (even empty).
+        if (await statOptional(input.targetPath)) return false;
+        await rename(input.isolatedDir, input.targetPath);
+        return true;
+      }
+      const isoStat = await lstat(input.isolatedDir, { bigint: true });
+      const parentStat = await lstat(dirname(input.targetPath), { bigint: true });
+      const moved = await this.fsService.publishLiveDirectoryNoReplace({
+        session: input.session,
+        sourceDir: input.isolatedDir,
+        destDir: input.targetPath,
+        expectedSourceIdentity: { dev: String(isoStat.dev), ino: String(isoStat.ino) },
+        expectedDestParentIdentity: { dev: String(parentStat.dev), ino: String(parentStat.ino) },
+        maxDepth: 64,
+        maxEntries: 50_000,
+        allowSourcePrefix: input.isolatedDir,
+        preserveSymlinks: true,
+        checkAuthority: input.checkAuthority,
+      });
+      return !moved.partialOutcome && moved.cleanup.fullyCleaned;
+    } catch {
+      return false;
+    }
+  }
+
   private async moveCrossVolumeAware(input: {
     session?: SessionRecord;
     sourcePath: string;
@@ -1356,8 +1513,19 @@ export class TrashService {
     expectedSourceRev: string;
     exclusivePrivateDestParent: boolean;
     allowSourcePrefix?: string;
+    expectedTree?: ReadonlyArray<{
+      relativePath: string;
+      kind: "file" | "directory" | "link" | "other";
+      expectedRev: string;
+    }>;
+    onSourceIsolated?: (isolatedPath: string, identity: ObjectIdentity) => Promise<void>;
     checkAuthority: () => boolean;
-  }): Promise<{ partialSourceCleanupError?: string; preservedPaths?: string[]; partialDestinationLeft?: boolean }> {
+  }): Promise<{
+    partialSourceCleanupError?: string;
+    preservedPaths?: string[];
+    partialDestinationLeft?: boolean;
+    manifestMismatch?: { restoredCleanly: boolean };
+  }> {
     if (!input.checkAuthority()) {
       throw new Error("Write authority revoked before move");
     }
@@ -1372,10 +1540,22 @@ export class TrashService {
 
     if (sameVolume) {
       if (input.exclusivePrivateDestParent) {
-        // Parent dir was exclusively created by FilePort (`0700`); single atomic rename has zero competitors & zero splitting!
+        // Parent dir was exclusively created by Vela (`0700`); single atomic rename preserves all inodes & metadata!
         await rename(input.sourcePath, input.destPath);
         await syncDirectory(dirname(input.destPath)).catch(() => {});
         await syncDirectory(dirname(input.sourcePath)).catch(() => {});
+        if (input.expectedTree && srcStat.isDirectory()) {
+          const isolatedMatches = await this.verifyDirectoryTreeManifest(input.destPath, input.expectedTree);
+          if (!isolatedMatches) {
+            const restoredCleanly = await this.restoreIsolatedDirectoryExclusive({
+              session: input.session,
+              isolatedDir: input.destPath,
+              targetPath: input.sourcePath,
+              checkAuthority: input.checkAuthority,
+            });
+            return { manifestMismatch: { restoredCleanly } };
+          }
+        }
         return {};
       }
       if (srcStat.isSymbolicLink()) {
@@ -1438,7 +1618,37 @@ export class TrashService {
       return {};
     }
 
-    // Cross-volume EXDEV fallback: stage completely in destination directory with full SHA-256 manifest!
+    // Cross-volume EXDEV fallback:
+    // When `expectedTree` is provided for a directory trash move, FIRST isolate the tree on the SOURCE filesystem
+    // (preserving source `dev`/`ino`) and verify the manifest BEFORE copying across filesystems or deleting anything!
+    let effectiveSourcePath = input.sourcePath;
+    let isolatedOnSourceFs: string | null = null;
+    let crossVolumeManifestMismatch = false;
+    if (input.exclusivePrivateDestParent && input.expectedTree && srcStat.isDirectory()) {
+      const isoCandidate = join(dirname(input.sourcePath), `${ISOLATE_PREFIX}${process.pid}-${randomCap().slice(0, 10)}`);
+      // Persist the randomized isolation path & source identity to the journal BEFORE renaming!
+      await input.onSourceIsolated?.(isoCandidate, srcIdentity);
+      await rename(input.sourcePath, isoCandidate);
+      await syncDirectory(dirname(input.sourcePath)).catch(() => {});
+      isolatedOnSourceFs = isoCandidate;
+      effectiveSourcePath = isoCandidate;
+
+      const isolatedMatches = await this.verifyDirectoryTreeManifest(isoCandidate, input.expectedTree);
+      if (!isolatedMatches) {
+        const restoredCleanly = await this.restoreIsolatedDirectoryExclusive({
+          session: input.session,
+          isolatedDir: isoCandidate,
+          targetPath: input.sourcePath,
+          checkAuthority: input.checkAuthority,
+        });
+        if (restoredCleanly) {
+          return { manifestMismatch: { restoredCleanly: true } };
+        }
+        // Original path was already reclaimed: preserve isolated tree safely into Trash and report revision_mismatch!
+        crossVolumeManifestMismatch = true;
+      }
+    }
+
     const stageDest = join(dirname(input.destPath), `${STAGING_PREFIX}tr-${process.pid}-${randomCap().slice(0, 10)}`);
     const stageState: { identity?: ObjectIdentity } = {};
     let published = false;
@@ -1446,7 +1656,7 @@ export class TrashService {
     try {
       copyRes = await this.fsService.copyTreeSafe({
         session: input.exclusivePrivateDestParent ? undefined : input.session,
-        sourcePath: input.sourcePath,
+        sourcePath: effectiveSourcePath,
         destPath: stageDest,
         expectedSourceIdentity: srcIdentity,
         expectedDestParentIdentity: destParentIdentity,
@@ -1457,7 +1667,7 @@ export class TrashService {
         strictComplete: true,
         preserveSymlinks: true,
         policyDestRoot: input.exclusivePrivateDestParent ? undefined : input.destPath,
-        allowSourcePrefix: input.allowSourcePrefix,
+        allowSourcePrefix: isolatedOnSourceFs ?? input.allowSourcePrefix,
         deferRootDirMode: srcStat.isDirectory(),
         onStageRootCreated: async (_createdStagePath, stageId) => {
           stageState.identity = stageId;
@@ -1482,8 +1692,8 @@ export class TrashService {
           ...(copyRes.manifest.symlinks ?? []).map((s) => ({ relPath: s.relativePath, kind: "symlink" as const })),
         ]);
       }
-      const postStat = await lstat(input.sourcePath, { bigint: true });
-      if (formatRevision(postStat) !== input.expectedSourceRev) {
+      const postStat = await lstat(effectiveSourcePath, { bigint: true });
+      if (!isolatedOnSourceFs && formatRevision(postStat) !== input.expectedSourceRev) {
         throw new Error("Source entry changed concurrently during cross-volume move; original preserved");
       }
       await verifyCopiedTreeManifestOnSource(copyRes.manifest);
@@ -1530,6 +1740,14 @@ export class TrashService {
       if (!published && stageState.identity) {
         await removeOwnedStageTree(stageDest, stageState.identity).catch(() => {});
       }
+      if (!published && isolatedOnSourceFs) {
+        await this.restoreIsolatedDirectoryExclusive({
+          session: input.session,
+          isolatedDir: isolatedOnSourceFs,
+          targetPath: input.sourcePath,
+          checkAuthority: input.checkAuthority,
+        });
+      }
       throw error;
     }
 
@@ -1548,13 +1766,15 @@ export class TrashService {
         return {
           partialSourceCleanupError: parts.join("; ") || "Source cleanup incomplete",
           preservedPaths: cleanup.preservedPaths,
+          ...(crossVolumeManifestMismatch ? { manifestMismatch: { restoredCleanly: false } } : {}),
         };
       }
-      return {};
+      return crossVolumeManifestMismatch ? { manifestMismatch: { restoredCleanly: false } } : {};
     } catch (error) {
       return {
         partialSourceCleanupError: error instanceof Error ? error.message : String(error),
         preservedPaths: [basename(input.sourcePath)],
+        ...(crossVolumeManifestMismatch ? { manifestMismatch: { restoredCleanly: false } } : {}),
       };
     }
   }

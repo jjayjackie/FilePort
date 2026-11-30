@@ -1,91 +1,114 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/banner-en-light.png" />
+    <img src="./assets/banner-en-dark.png" alt="Vela — VS Code-grade File Explorer for Paseo" width="100%" />
+  </picture>
+</p>
 
-<img src="./assets/icon.png" alt="FilePort icon" width="96" height="96" />
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./docs/USER_GUIDE.md">User Guide</a> · <a href="./RELEASE_NOTES.md">Release Notes</a>
+</p>
 
-# FilePort
+<p align="center">
+  <a href="https://github.com/jjayjackie/FilePort/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/FilePort/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/Paseo-%3E%3D0.18.1-0ea5e9" alt="Paseo >= 0.18.1" />
+  <img src="https://img.shields.io/badge/Plugin_ID-vela-6366f1" alt="Plugin ID: vela" />
+  <img src="https://img.shields.io/badge/License-MIT-10b981" alt="License: MIT" />
+</p>
 
-**VS Code-style File Explorer for [Paseo](https://paseo.sh): zero-pairing right-click menu, parent directory navigation, native Paseo multi-tab file opening, drag-and-drop SSH uploads, and instant 1-click Reveal in File Explorer / Finder & Terminal.**
+---
 
-English · [简体中文](./README.zh-CN.md)
+**Vela** is a VS Code-style File Explorer plugin for **Paseo** (`>= 0.18.1`). It brings native multi-tab file opening, parent directory traversal, cross-workspace & cross-host file transfer, drag-and-drop, universal OS clipboard paste (`Win+V`, macOS, Linux), and zero-touch local mount Reveal & Terminal integration directly into Paseo's Explorer sidebar.
 
-[![CI](https://github.com/jjayjackie/FilePort/actions/workflows/ci.yml/badge.svg)](https://github.com/jjayjackie/FilePort/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/jjayjackie/FilePort)](https://github.com/jjayjackie/FilePort/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A50.18.1-6e7bff)](https://paseo.sh)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+## Preview
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/explorer-en-dark.png">
-  <img alt="FilePort VS Code-style Explorer sidebar with floating right-click context menu, parent breadcrumbs, and direct side editor tab" src="./assets/screenshots/explorer-en-light.png" width="100%">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/explorer-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/screenshots/explorer-en-light.png" />
+    <img src="./assets/screenshots/explorer-en-dark.png" alt="Vela Explorer UI Preview" width="100%" />
+  </picture>
+</p>
 
-<sub>Preview with synthetic sample data.</sub>
+## Highlights
 
-</div>
-
-## Features
-
-- 🖱️ **VS Code-style floating right-click menu (zero modals, zero pairing)**: right-click any file, folder, or empty space to open a crisp anchored popover menu right at the pointer with right-aligned keyboard shortcuts (`Ctrl+Enter`, `Shift+Alt+R`, `Ctrl+X/C/V`, `Shift+Alt+C`, `F2`, `Del`, `Shift+Del`) — **Open to the Side**, **Open With…**, **Reveal in File Explorer / Finder**, **Open in Integrated Terminal**, **Open in External Terminal**, **Select for Compare / Compare with Selected**, **Cut / Copy / Paste**, **Download…**, **Copy Path / Relative Path**, **Rename…**, **Move to Trash**, and **Delete Permanently**.
-- ⚡ **Zero-pairing, zero-local-plugin 1-click desktop & SSH mount integration**: works immediately out of the box on local workspaces AND mounted SSH workspaces — just like VS Code Remote-SSH, **you only need FilePort installed on the remote SSH host** (no second local plugin install and no pairing codes required!). FilePort pre-warms your local desktop Paseo daemon's mount table (**SSHFS / macFUSE / FUSE-T / WinFsp / GVFS SFTP / SMB / NFS**) and `~/.ssh/config` aliases in the background so right-clicking **Reveal in File Explorer / Finder**, **Open With…**, or **Open in External Terminal** responds instantaneously (`<10ms`) without blocking or switching screens. If a custom drive mount isn't auto-matched yet, an inline quick-bind dialog lets you bind it once right inside the Explorer.
-- 📝 **Native Paseo multi-tab file opening & compare**: double-clicking any file (or pressing `Enter` / `Ctrl+Enter`) opens it directly in **Paseo's own native file editor tab** so you can open as many files simultaneously as you like without overwriting open tabs (including parent-directory files above the workspace root!). On-demand **Select for Compare** unified diff is also built in.
-- ⬆️ **Expandable file tree & parent directory navigation**: expand/collapse folders inline, rename or create files/folders inline without modal dialogs, and step above the workspace root via **Up**, `..`, clickable breadcrumb segments, Back/Forward history, and authorized roots.
-- 📥 **Desktop-to-SSH drag-and-drop uploads & downloads**: drag files or nested folders (preserving empty directories and >100-item folders, targeting hovered folders or the current directory) or paste directly to remote SSH hosts over Paseo RPC using 256 KiB binary chunks (192 KiB base64 fallback), SHA-256 verification, atomic staging, and non-blocking conflict resolution. Download individual files or POSIX `.tar` folder archives via cancellable background jobs.
-- 🐚 **Integrated & external terminals at exact directory**: open and focus Paseo's integrated terminal or your native OS / SSH terminal directly at any selected folder (or file's parent directory).
-- 🌐 **Bilingual & theme-native**: English and Simplified Chinese (`en` / `zh-CN`) following Paseo's locale, styled strictly with Paseo light/dark theme tokens.
+| Capability | What You Get |
+| --- | --- |
+| **Explorer & Parent Navigation** | Clickable breadcrumbs, `..` parent row, Back/Forward history, recent directories, hidden dotfile preference sync, instant filter, and recursive search. |
+| **Native Multi-Tab Opening** | Double-click or right-click **Open to the Side** opens files directly in Paseo's native multi-tab editor—multiple files stay open side by side. |
+| **Cross-Workspace & Cross-Host Transfer** | Cut, copy, and paste files or folders across workspaces on the same host (fast server-side op) or across separate Paseo hosts (chunked SHA-256 streaming). |
+| **Full Drag-and-Drop** | Drag tree rows onto folders, `..`, or across workspace/host panels with 550 ms hover auto-expand, plus external desktop file/folder drop uploads. |
+| **Universal OS Clipboard Paste** | Press `Ctrl+V` / `Cmd+V` or right-click **Paste** from **Windows Win+V Clipboard History**, Explorer, macOS Finder, WeChat, Feishu, Preview, CleanShot, or Linux Wayland/X11. |
+| **Zero-Touch Local Mounts** | Automatically discovers and saves SMB, SSHFS, macFUSE, FUSE-T, WinFsp, and GVFS mount mappings—Reveal in Finder/Explorer and Open External Terminal work with zero pairing codes, even when Vela is only installed on the remote SSH host. |
+| **Safety & Resilience** | Explicit Read-Only / Read-Write root grants, symlink escape guards, atomic writes, idempotent op receipts, plugin-managed Trash, and automatic migration from legacy `file-port` data directories. |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  UI["FilePort Explorer & Side Editor<br/>(Floating Context Menu · Tree · Diff)"] -- "Binary / Base64 RPC<br/>(256 KiB / 192 KiB chunks)" --> R["Active Paseo Host (Local or SSH)<br/>grants · fs · editor · transfers · trash"]
-  UI -- "Zero-pairing in-window bridge<br/>(desktop.info · desktop.execute)" --> L["Local Desktop Host (Auto-detected)<br/>~/.ssh/config · live mounts · mappings"]
-  L -- "argv-only execFile / detached spawn<br/>(live mount & canonical containment check)" --> OS["Finder / File Explorer / Default App<br/>External & SSH Terminals"]
+  subgraph UI["Paseo Desktop / Web Client (index.client.tsx)"]
+    Tree["Vela Explorer Panel\nTree · DnD · Floating Menu · Win+V / OS Clipboard"]
+    NativeTabs["Paseo Native Multi-Tab Editor"]
+    LocalFallback["Zero-Local-Plugin Desktop Bridge\n(local-desktop.ts)"]
+  end
+
+  subgraph DesktopDaemon["Local Desktop Host (Optional Vela)"]
+    MountDisc["Auto Mount Discovery\nSMB · SSHFS · WinFsp · macFUSE · GVFS"]
+    DesktopExec["Reveal & External Terminal\n+ OS Clipboard Stager"]
+  end
+
+  subgraph RemoteDaemon["Workspace / SSH Host (index.server.ts)"]
+    Roots["RootManager\nRO/RW Grants & Exclusions"]
+    FS["FsOps & TrashManager\nAtomic Ops · Cross-Workspace"]
+    Transfers["TransferManager\nChunked Uploads · Tar Downloads · Clipboard Paste"]
+  end
+
+  Tree -->|Double-click / Open to Side| NativeTabs
+  Tree -->|Typed Paseo RPCs| Roots
+  Roots --> FS
+  Roots --> Transfers
+  Tree -->|Direct RPC if local Vela installed| DesktopExec
+  Tree -->|Auto fallback if local Vela absent| LocalFallback
+  DesktopExec --> MountDisc
 ```
 
-## Platform & capability matrix
+## Quick Start
 
-| Capability | Desktop / Web (Local Host) | Desktop / Web (Remote SSH Host) | Mobile (iOS / Android) |
-| --- | --- | --- | --- |
-| Expandable tree, parent navigation & inline rename/create | Full | Full | Full |
-| Native multi-tab file opening & diff compare | Full | Full | Full |
-| Open in Integrated Terminal at directory | Full | Full | Full |
-| Drag-and-drop & picker upload / `.tar` download | Full | Full | View & manage server files |
-| Reveal in Finder / File Explorer & Open With… | 1-click direct (zero pairing) | 1-click auto-matched local mount (zero pairing) | — |
-| Open in External Terminal | 1-click native terminal | 1-click mounted dir or native `ssh -t` | — |
-
-## Install
-
-Requires Paseo **0.18.1+**, with **Settings → Plugins → Enable plugins** turned on. Install on whichever host you want to browse (for remote SSH workspaces, installing FilePort on the remote SSH host alone is enough — local Finder / File Explorer / External Terminal works automatically without installing FilePort locally!):
+Install Vela directly into Paseo from GitHub:
 
 ```bash
 paseo plugin add git:jjayjackie/FilePort
-paseo --host <remote-url> plugin add git:jjayjackie/FilePort
 ```
 
-Open **FilePort** from the Explorer sidebar **`+`** launcher, or run **Open FilePort in Explorer** from the Command Center (<kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd>). Standard local workspaces and mounted SSHFS/macFUSE/FUSE-T/WinFsp/GVFS workspaces work immediately with zero setup. Optional custom mount overrides live under **Settings → FilePort**.
-
-<details>
-<summary>Install from a release archive instead</summary>
+Or install from a release archive (`.tar.gz` / `.zip` attached to GitHub Releases):
 
 ```bash
-VERSION="0.1.0"
-ARCHIVE="file-port-${VERSION}.tar.gz"
-BASE_URL="https://github.com/jjayjackie/FilePort/releases/download/v${VERSION}"
-
-curl -fsSLO "${BASE_URL}/SHA256SUMS.txt" &&
-  curl -fsSLO "${BASE_URL}/${ARCHIVE}" &&
-  grep "  ${ARCHIVE}\$" SHA256SUMS.txt | shasum -a 256 -c - &&
-  mkdir -p ~/paseo-plugins &&
-  tar -xzf "${ARCHIVE}" -C ~/paseo-plugins &&
-  paseo plugin install ~/paseo-plugins/file-port &&
-  paseo plugin ls
+paseo plugin add /path/to/vela-0.1.0.tar.gz
 ```
 
-</details>
+Once enabled:
+1. Open any local or SSH workspace in Paseo and click the **Vela** icon in the Explorer sidebar (or press Command Center → **Open Vela in Explorer**).
+2. Double-click files to open them natively in multiple Paseo tabs.
+3. Right-click any item for instant **Reveal in Finder / File Explorer**, **Open in External Terminal**, **Paste**, **Copy/Cut**, **Download**, or **Configure Local Mount…**.
 
-## Development & CI/CD
+> Upgrading from an earlier `file-port` install? Vela automatically preserves and migrates existing grants, mount mappings, host identity, and Trash from `$PASEO_HOME/plugin-data/file-port` on first launch.
 
-All dependency installation, boundary audits, asset/i18n parity checks, TypeScript checks (client & server), ESLint, unit & multi-host integration tests (Ubuntu Node 22/24, macOS, Windows), Paseo-compatible CJS esbuild compilation and live runtime evaluation, blocking dependency audits, CodeQL analysis, and releases run exclusively on GitHub-hosted runners in [GitHub Actions](./.github/workflows/ci.yml).
+## Platform Support
+
+| Host / Desktop OS | Explorer & Transfers | Reveal & External Terminal | Auto Mount Discovery | OS Clipboard Paste |
+| --- | --- | --- | --- | --- |
+| **macOS** | Full | Finder + Terminal / iTerm2 / Ghostty / WezTerm | macFUSE, FUSE-T, SMB, NFS | Finder, Preview, WeChat, CleanShot, browsers |
+| **Windows** | Full | File Explorer + Windows Terminal / PowerShell / Git Bash | WinFsp / SSHFS-Win, SMB (`Z:\`, UNC) | **Win+V History**, Explorer, Snipping Tool, browsers |
+| **Linux** | Full | `xdg-open` / file manager + system terminal | SSHFS, GVFS, SMB, NFS | Wayland (`wl-paste`) & X11 (`xclip`) |
+
+## Documentation
+
+- [User & Operator Guide (English)](./docs/USER_GUIDE.md) — Keyboard shortcuts, zero-touch mounts, cross-workspace transfer, drag-and-drop, universal clipboard paste, and root grant policies.
+- [使用与配置指南（简体中文）](./docs/USER_GUIDE.zh-CN.md)
+- [Paseo Registry Overview](./OVERVIEW.md) / [插件市场简介](./OVERVIEW.zh-CN.md)
+- [Release Notes](./RELEASE_NOTES.md)
 
 ## License
 
-[MIT](./LICENSE). © 2026 jjayjackie.
+MIT © [jjayjackie](https://github.com/jjayjackie/FilePort)

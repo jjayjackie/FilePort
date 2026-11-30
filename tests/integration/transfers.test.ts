@@ -597,7 +597,7 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
       await restarted.dispose();
     }
 
-    // 3. Stable default data directory resolves to $PASEO_HOME/plugin-data/file-port regardless of cwd!
+    // 3. Stable default data directory resolves to $PASEO_HOME/plugin-data/vela regardless of cwd!
     const prevDataEnv = process.env.PASEO_PLUGIN_DATA_DIR;
     const prevHomeEnv = process.env.PASEO_HOME;
     const prevIdEnv = process.env.PASEO_PLUGIN_ID;
@@ -605,7 +605,7 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
       delete process.env.PASEO_PLUGIN_DATA_DIR;
       delete process.env.PASEO_PLUGIN_ID;
       process.env.PASEO_HOME = join(fx.root, "fake-paseo-home");
-      assert.equal(resolvePluginDataDir(), join(fx.root, "fake-paseo-home", "plugin-data", "file-port"));
+      assert.equal(resolvePluginDataDir(), join(fx.root, "fake-paseo-home", "plugin-data", "vela"));
     } finally {
       if (prevDataEnv === undefined) delete process.env.PASEO_PLUGIN_DATA_DIR;
       else process.env.PASEO_PLUGIN_DATA_DIR = prevDataEnv;

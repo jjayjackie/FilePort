@@ -534,6 +534,7 @@ export class FilesystemService {
     sort: SortField;
     direction: SortDirection;
     filter?: string;
+    exactName?: string;
     bypassCache?: boolean;
   }): Promise<{
     directory: DirectoryContext;
@@ -564,6 +565,31 @@ export class FilesystemService {
     }
     const revision = formatRevision(dirStat);
     const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, targetDir, targetDir);
+
+    // O(1) exact-child lookup for expired-session recovery (avoids enumerating huge directories or cap eviction).
+    if (input.exactName) {
+      const exactChildPath = join(targetDir, input.exactName);
+      if (!this.roots.isExcludedInternalPath(exactChildPath, input.exactName)) {
+        const childStat = await statOptional(exactChildPath).catch(() => null);
+        if (childStat) {
+          const built = await this.buildEntry(session, authorizingRoot.rootId, exactChildPath, childStat);
+          return {
+            directory,
+            items: [built],
+            nextCursor: null,
+            totalVisible: 1,
+            revision,
+          };
+        }
+      }
+      return {
+        directory,
+        items: [],
+        nextCursor: null,
+        totalVisible: 0,
+        revision,
+      };
+    }
 
     const needle = input.filter?.trim().toLowerCase() ?? "";
     const queryKey = `${session.sessionId}|${targetDir}|${revision}|${input.hidden ? "1" : "0"}|${input.sort}|${input.direction}|${needle}`;
@@ -2081,10 +2107,15 @@ export class FilesystemService {
         }
       };
 
-      const isExcludedForCopy = (candidatePath: string): boolean => {
+      const isExcludedForCopy = (candidatePath: string, depth: number): boolean => {
         const name = basename(candidatePath);
-        if (isInternalArtifactName(name)) return true;
         const resolved = resolve(candidatePath);
+        // Exempt ONLY the verified isolation/trash root itself at depth 0 (identity-checked against srcStat below);
+        // ALWAYS continue rejecting internal artifacts among descendants (depth > 0)!
+        if (depth === 0 && allowedPrefix && resolved === allowedPrefix) {
+          return false;
+        }
+        if (isInternalArtifactName(name)) return true;
         if (allowedPrefix && isPathWithin(allowedPrefix, resolved)) {
           return false;
         }
@@ -2113,7 +2144,7 @@ export class FilesystemService {
       ): Promise<boolean> => {
         if (input.shouldCancel()) throw new Error("Operation cancelled");
         if (depth > input.maxDepth) throw new Error(`Copy exceeded maximum path depth (${input.maxDepth})`);
-        if (isExcludedForCopy(src)) {
+        if (isExcludedForCopy(src, depth)) {
           if (input.strictComplete) {
             throw new Error("Cannot move directory containing FilePort private plugin data");
           }
@@ -3661,7 +3692,7 @@ export async function copySingleFileAtomic(
   srcPath: string,
   destPath: string,
   mode = 0o644,
-  options: { allowReplace?: boolean; expectedSrcStat?: BigIntStats } = {},
+  options: { allowReplace?: boolean; expectedSrcStat?: BigIntStats; beforePublish?: () => void } = {},
 ): Promise<{ sourcePreRev: string; sourcePostRev: string; size: number; sha256: string; destDev: bigint; destIno: bigint }> {
   const effectiveMode = typeof mode === "number" ? mode & 0o7777 : 0o644;
   const tmpPath = join(dirname(destPath), `.fileport-copy-${process.pid}-${randomCap().slice(0, 12)}`);
@@ -3724,6 +3755,9 @@ export async function copySingleFileAtomic(
     await writer.sync();
     await writer.close();
     writer = null;
+
+    // Revalidate live write authority / policy right before atomic publication!
+    options.beforePublish?.();
 
     if (options.allowReplace) {
       await rename(tmpPath, destPath);

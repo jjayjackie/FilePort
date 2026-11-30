@@ -14,11 +14,11 @@
     "other": "Special"
   },
   "app": {
-    "name": "FilePort",
-    "panelTitle": "FilePort",
-    "editorTitle": "FilePort Editor",
-    "settingsTitle": "FilePort",
-    "openInExplorer": "Open FilePort in Explorer"
+    "name": "Vela",
+    "panelTitle": "Vela",
+    "editorTitle": "Vela Compare",
+    "settingsTitle": "Vela",
+    "openInExplorer": "Open Vela in Explorer"
   },
   "nav": {
     "up": "Parent directory",
@@ -88,7 +88,7 @@
   },
   "editor": {
     "emptyTitle": "No file open",
-    "emptyHint": "Double-click any file in FilePort or right-click → Open to the Side.",
+    "emptyHint": "Double-click any file in Vela or right-click → Open to the Side.",
     "save": "Save",
     "saved": "File saved",
     "saveFailed": "Could not save file.",

@@ -14,11 +14,11 @@
     "other": "特殊链接"
   },
   "app": {
-    "name": "FilePort",
-    "panelTitle": "FilePort",
-    "editorTitle": "FilePort 编辑器",
-    "settingsTitle": "FilePort",
-    "openInExplorer": "在资源管理器侧栏打开 FilePort"
+    "name": "Vela",
+    "panelTitle": "Vela",
+    "editorTitle": "Vela 文件对比",
+    "settingsTitle": "Vela",
+    "openInExplorer": "在资源管理器侧栏打开 Vela"
   },
   "nav": {
     "up": "返回上一级目录",
@@ -88,7 +88,7 @@
   },
   "editor": {
     "emptyTitle": "尚未打开文件",
-    "emptyHint": "在 FilePort 文件树中双击任意文件，或右键点击「在侧边打开」。",
+    "emptyHint": "在 Vela 文件树中双击任意文件，或右键点击「在侧边打开」。",
     "save": "保存",
     "saved": "文件已保存",
     "saveFailed": "无法保存文件。",

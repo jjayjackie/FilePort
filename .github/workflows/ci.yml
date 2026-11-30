@@ -93,10 +93,10 @@ jobs:
         id: archive
         run: |
           version=$(node -p "require('./package.json').version")
-          name="file-port-${version}"
+          name="vela-${version}"
           cd dist
-          tar -czf "${name}.tar.gz" file-port
-          zip -qr "${name}.zip" file-port
+          tar -czf "${name}.tar.gz" vela
+          zip -qr "${name}.zip" vela
           sha256sum "${name}.tar.gz" "${name}.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -119,9 +119,9 @@ jobs:
               }
               return out.sort();
             }
-            const staged = walk("file-port");
-            const fromTar = walk("/tmp/verify-tar/file-port");
-            const fromZip = walk("/tmp/verify-zip/file-port");
+            const staged = walk("vela");
+            const fromTar = walk("/tmp/verify-tar/vela");
+            const fromZip = walk("/tmp/verify-zip/vela");
             const assert = require("node:assert/strict");
             assert.deepEqual(fromTar, staged, "tar.gz inventory mismatch");
             assert.deepEqual(fromZip, staged, "zip inventory mismatch");
@@ -130,9 +130,9 @@ jobs:
           '
           echo "name=${name}" >> "$GITHUB_OUTPUT"
       - name: Compile and live-evaluate extracted .tar.gz plugin
-        run: node scripts/bundle-check.mjs /tmp/verify-tar/file-port
+        run: node scripts/bundle-check.mjs /tmp/verify-tar/vela
       - name: Compile and live-evaluate extracted .zip plugin
-        run: node scripts/bundle-check.mjs /tmp/verify-zip/file-port
+        run: node scripts/bundle-check.mjs /tmp/verify-zip/vela
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.archive.outputs.name }}
@@ -160,7 +160,7 @@ jobs:
           test "${GITHUB_REF_NAME}" = "v${version}" || { echo "::error::Tag ${GITHUB_REF_NAME} does not match version ${version}"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: file-port-*
+          pattern: vela-*
           path: release
           merge-multiple: true
       - name: Verify archive checksums
@@ -173,6 +173,6 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" release/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "FilePort ${GITHUB_REF_NAME#v}" \
+            --title "Vela ${GITHUB_REF_NAME#v}" \
             --notes-file RELEASE_NOTES.md \
             --verify-tag

@@ -1,8 +1,18 @@
-FilePort 0.1.0 for Paseo: Explorer sidebar & workspace file workbench.
+# Vela 0.1.0 Release Notes
 
-- **Parent directory & multi-root navigation**: step above workspace root with Up, `..`, individual clickable breadcrumb segments, Back/Forward history, consent-aware recent directories, and explicit revocable read/read-write root grants with session-scoped workspace isolation and private state exclusion.
-- **Desktop-to-SSH drag-and-drop uploads**: drop files, empty folders, and >100-item directories (targeting hovered folders or current directory) or paste files directly into remote Paseo hosts over 256 KiB binary RPC frames (with 192 KiB canonical base64 fallback), incremental SHA-256 verification, OS-atomic no-replace staging, mode-preserving replacement, manifest-verified cross-volume move/trash operations, non-blocking `Skip` / `Keep both` / `Replace` conflict resolution, and ambiguous-outcome reconciliation.
-- **Asynchronous file & folder `.tar` downloads**: cancellable `download.prepare` background jobs, click-gesture File System Access streaming (with bounded 32 MiB Blob fallback), and zero-dependency POSIX ustar folder archives.
-- **SSH mount discovery & confirmed desktop OS integration**: isolated out-of-band local file pairing (`pairing-code-<id>.txt`, strictly in-memory client secrets), request-bound HMAC-SHA256 proofs with restart-safe epochs, Linux `/proc/self/mountinfo` + sanitized GIO SFTP, macOS macFUSE/SMB/NFS/Fuse-T, and Windows SMB/SSHFS-Win (home vs. root semantics) discovery, revision-checked persistent mappings with in-place editing and desktop-controlled remote SSH shell flavor (defaulting to plain `ssh -t` until explicitly marked POSIX), prompt-only same-window handoff, live covering mount & target filesystem device revalidation at launch time (including kernel mount IDs on Linux `/proc/self/mountinfo`), trusted absolute-path Finder/File Explorer/Files reveal, native terminal launch, and safe OpenSSH terminal launch.
-- **Paseo integrated terminal**: open and focus a Paseo terminal at the exact selected directory (or file's parent, including recursive search hits) on the active host.
-- **Industrial UI & bilingual support**: narrow 240–360 pt Explorer dock, wide 600/840 pt inspector & preview pane, compact touch mode, English & Simplified Chinese (`en` / `zh-CN`), and full cloud CI/CD verification (including live runtime evaluation of both `.tar.gz` and `.zip` release archives) across Linux, macOS, and Windows.
+**Vela** is the official brand release (evolving from early `FilePort` previews) of the VS Code-grade File Explorer plugin for **Paseo (`>= 0.18.1`)**.
+
+## Highlights
+
+- **Brand Identity & Visual Overhaul** — Renamed plugin ID and brand to **Vela** (`id: "vela"`), featuring a new obsidian-indigo sail-folder app icon (`assets/icon.png`), cohesive light/dark hero banners, accurate multi-tab Explorer UI screenshots, and reorganized bilingual documentation (`README.md`, `README.zh-CN.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `docs/USER_GUIDE.md`, `docs/USER_GUIDE.zh-CN.md`).
+- **Native Multi-Tab File Opening** — Removed the redundant single-file custom editor; double-clicking any file opens it directly inside Paseo's native multi-tab editor/viewer so multiple files stay open simultaneously.
+- **VS Code-Style Floating Context Menu** — Instant floating right-click menu with smooth right-click row switching and zero modal interruptions.
+- **Zero-Touch Local Mount Auto-Discovery & Desktop Integration** — Automatic inference and persistence of SMB, SSHFS, macFUSE, FUSE-T, WinFsp, and GVFS local mounts (`/Users/alice → Z:\`) with bidirectional sync between sidebar and settings, zero pairing codes, and automatic zero-local-plugin desktop fallback.
+- **Cross-Workspace & Cross-Host Copy / Cut / Paste** — Server-side copy/move across workspaces on the same host and SHA-256-verified chunked streaming across distinct Paseo hosts.
+- **Full Drag-and-Drop** — Internal tree drag onto folders, `..`, and across workspace/host panels (with 550 ms hover auto-expand on collapsed folders), plus external OS file/folder drop uploads.
+- **Universal OS Clipboard Paste** — Direct `Ctrl+V` / `Cmd+V`, **Windows `Win+V` Clipboard History**, and Right-click **Paste** support across Windows, macOS, and Linux for files, folders, screenshots/images, HTML inline images, and text snippets.
+- **Automatic Legacy Migration** — Existing `$PASEO_HOME/plugin-data/file-port` stores migrate cleanly into `$PASEO_HOME/plugin-data/vela` on first launch while preserving the legacy store untouched.
+
+## Verification
+
+All builds, static boundary audits, asset & i18n parity checks, TypeScript checks, ESLint checks, unit & integration tests, Paseo CJS bundle evaluations, CodeQL scans, and `.tar.gz` / `.zip` archive parity checks run in GitHub Actions CI across Ubuntu (Node 22 & 24), macOS, and Windows.
