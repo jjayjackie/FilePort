@@ -235,8 +235,9 @@ export class FilePortService {
           existingEntry: await this.fs.buildEntry(session, authRoot.rootId, conflictPath, st),
         };
       } else {
-        const { existingEntry: _omit, ...restConflict } = baseReceipt.conflict;
-        baseReceipt.conflict = restConflict;
+        const nextConflict = { ...baseReceipt.conflict };
+        delete nextConflict.existingEntry;
+        baseReceipt.conflict = nextConflict;
       }
     }
     return { found: true, receipt: baseReceipt };
