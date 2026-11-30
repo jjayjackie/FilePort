@@ -2454,7 +2454,7 @@ test("Universal OS clipboard extraction (Win+V screenshots/HTML/text/JSON, macOS
   assert.equal(pastedPayloads.length, 1);
   detach();
 
-  // 6. StagedClipboardBrowserFile streams bytes and closes transfer handle automatically
+  // 6. StagedClipboardBrowserFile streams bytes, keeps lease open across retries, and closes explicitly on close()
   let closedId = "";
   const stagedData = new TextEncoder().encode("staged-bytes-123");
   const stagedFile = new transfers.StagedClipboardBrowserFile(
@@ -2478,5 +2478,8 @@ test("Universal OS clipboard extraction (Win+V screenshots/HTML/text/JSON, macOS
   );
   const readBuf = await stagedFile.slice(0, stagedData.byteLength).arrayBuffer();
   assert.equal(Buffer.from(readBuf).toString("utf8"), "staged-bytes-123");
+  // Lease stays open after final slice so final-chunk / Keep Both conflict retries succeed!
+  assert.equal(closedId, "");
+  await stagedFile.close();
   assert.equal(closedId, "f".repeat(64));
 });
