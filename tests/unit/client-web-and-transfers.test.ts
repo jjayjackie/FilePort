@@ -16,7 +16,7 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
 async function loadClientModules() {
-  const [webBuild, transfersBuild, actionsBuild, connectionsBuild] = await Promise.all([
+  const [webBuild, transfersBuild, actionsBuild, editorBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
       entryPoints: ["client/web.ts"],
@@ -61,7 +61,7 @@ async function loadClientModules() {
     }),
     build({
       absWorkingDir: repoRoot,
-      entryPoints: ["client/connections.tsx"],
+      entryPoints: ["client/editor.tsx"],
       bundle: true,
       write: false,
       format: "cjs",
@@ -131,6 +131,7 @@ async function loadClientModules() {
           SettingsSelect: () => null,
           SettingsSwitch: () => null,
           Icon: () => null,
+          Loading: () => null,
           Modal: Object.assign(() => null, { Content: () => null }),
           ScrollView: () => null,
           TextInput: () => null,
@@ -158,11 +159,11 @@ async function loadClientModules() {
     actionsBuild.outputFiles[0].text,
     "actions.cjs",
   ) as typeof import("../../client/actions");
-  const connections = evalMod(
-    connectionsBuild.outputFiles[0].text,
-    "connections.cjs",
-  ) as typeof import("../../client/connections");
-  return { web, transfers, actions, connections };
+  const editor = evalMod(
+    editorBuild.outputFiles[0].text,
+    "editor.cjs",
+  ) as typeof import("../../client/editor");
+  return { web, transfers, actions, editor };
 }
 
 function makeFakeFile(name: string, content: string) {
@@ -239,48 +240,116 @@ test("resolveCapturedDropItems drains >100 webkit entries and preserves sibling 
   assert.ok(result.items.some((i) => i.kind === "file" && i.relativeSegments.join("/") === "sibling.txt"));
 });
 
-test("same-window handoff bus validates destination host before consumption and never auto-launches", async () => {
-  const { web } = await loadClientModules();
+test("floating context menu clamps cleanly, zero-pairing desktop bridge auto-routes SSH hosts, and computeLineDiff tracks changes", async () => {
+  const { web, editor } = await loadClientModules();
 
-  let promptedReqId: string | null = null;
-  const unregister = web.registerLocalDesktopReceiver("srv_desktop_L", async (req) => {
-    promptedReqId = req.requestId;
-    return { accepted: true, status: "prompted" };
+  // 1. Floating context menu position clamper keeps popover inside narrow & wide panels
+  const nearBottomRight = web.clampFloatingMenuPosition({
+    anchorX: 290,
+    anchorY: 580,
+    menuWidth: 248,
+    menuHeight: 340,
+    containerWidth: 320,
+    containerHeight: 600,
+  });
+  assert.ok(nearBottomRight.left >= 6 && nearBottomRight.left + 248 <= 320);
+  assert.ok(nearBottomRight.top >= 6 && nearBottomRight.top + 340 <= 600);
+
+  const normalPos = web.clampFloatingMenuPosition({
+    anchorX: 40,
+    anchorY: 60,
+    menuWidth: 248,
+    menuHeight: 300,
+    containerWidth: 800,
+    containerHeight: 700,
+  });
+  assert.equal(normalPos.left, 40);
+  assert.equal(normalPos.top, 60);
+
+  // 2. Zero-pairing Desktop RPC Bridge auto-matches local GUI host listing the SSH host!
+  const unregLocal = web.registerDesktopHostBridge({
+    key: "test-local-gui",
+    hostId: "srv_local_L",
+    label: "MacBook",
+    cachedInfo: {
+      capabilities: {
+        hostInstanceId: "a".repeat(64),
+        os: "darwin",
+        pathFlavor: "posix",
+        hostname: "macbook.local",
+        homePath: "/Users/alice",
+        allowWiderRootGrants: true,
+        supportsNativeDesktopOpen: true,
+        desktopOpenUnavailableReason: null,
+        availableTerminals: ["Terminal"],
+        fileManagerLabel: "finder",
+      },
+      selfServerId: "srv_local_L",
+      connectedHosts: [
+        {
+          serverId: "srv_remote_R",
+          label: "Build Box",
+          targetDescription: "ssh://alice@build.example.com:2222 (daemon port 6767)",
+        },
+      ],
+    },
+    refreshInfo: async () => null,
+    executeDesktop: async () => ({
+      status: "launched",
+      effectiveAction: "reveal",
+      targetLabel: "Finder",
+      resolvedLocalPath: "/Volumes/build/app.ts",
+      detail: "/Volumes/build/app.ts",
+      reason: null,
+      candidates: [],
+    }),
+    discoverMounts: async () => ({
+      mounts: [],
+      scannedAt: new Date().toISOString(),
+      capabilities: {
+        hostInstanceId: "a".repeat(64),
+        os: "darwin",
+        pathFlavor: "posix",
+        hostname: "macbook.local",
+        homePath: "/Users/alice",
+        allowWiderRootGrants: true,
+        supportsNativeDesktopOpen: true,
+        desktopOpenUnavailableReason: null,
+        availableTerminals: ["Terminal"],
+        fileManagerLabel: "finder",
+      },
+    }),
+    listMappings: async () => ({ revision: "rev-0", mappings: [] }),
+    saveMapping: async () => ({ status: "saved", revision: "rev-1", mappings: [] }),
   });
 
   try {
-    const req = web.storePendingHandoffRequest({
-      desktopHostId: "srv_desktop_L",
-      remoteHostId: "srv_remote_R",
-      remoteHostName: "build.example.com",
-      remotePath: "/srv/projects/app.ts",
-      remoteFlavor: "posix",
-      entryKind: "file",
-      action: "reveal",
-    });
+    const forRemote = await web.findBestDesktopBridge("srv_remote_R");
+    assert.ok(forRemote);
+    assert.equal(forRemote.isLocalSelf, false);
+    assert.equal(forRemote.bridge.hostId, "srv_local_L");
+    assert.equal(forRemote.sshTargetHint, "ssh://alice@build.example.com:2222 (daemon port 6767)");
 
-    const outcome = await web.dispatchDesktopHandoff(req);
-    assert.equal(outcome.accepted, true);
-    assert.equal(outcome.status, "prompted");
-    assert.equal(promptedReqId, req.requestId);
-
-    // Wrong host peeking / attempting consumption MUST NOT delete the pending request!
-    const wrongConsume = web.consumePendingHandoffRequest(req.requestId, "srv_remote_R");
-    assert.equal(wrongConsume.status, "wrong_host");
-    assert.ok(web.peekPendingHandoffRequest(req.requestId));
-
-    // Matching host L consumes it ONCE
-    const rightConsume = web.consumePendingHandoffRequest(req.requestId, "srv_desktop_L");
-    assert.equal(rightConsume.status, "consumed");
-    if (rightConsume.status === "consumed") {
-      assert.equal(rightConsume.request.remotePath, "/srv/projects/app.ts");
-    }
-
-    // Second consume fails (single-use)
-    assert.equal(web.consumePendingHandoffRequest(req.requestId, "srv_desktop_L").status, "missing");
+    const forLocal = await web.findBestDesktopBridge("srv_local_L");
+    assert.ok(forLocal);
+    assert.equal(forLocal.isLocalSelf, true);
+    assert.equal(forLocal.bridge.hostId, "srv_local_L");
   } finally {
-    unregister();
+    unregLocal();
   }
+
+  // 3. Direct side-editor unified line diff computes accurate context, removals, and additions
+  const diff = editor.computeLineDiff("line1\nold2\nline3", "line1\nnew2a\nnew2b\nline3");
+  assert.deepEqual(
+    diff.map((d) => [d.kind, d.text]),
+    [
+      ["context", "line1"],
+      ["del", "old2"],
+      ["add", "new2a"],
+      ["add", "new2b"],
+      ["context", "line3"],
+    ],
+  );
 });
 
 test("TransferQueue blocks colliding subtrees without flattening, unblocks unrelated files on conflict, and reconciles ambiguous commits", async () => {
@@ -639,14 +708,7 @@ test("Round 2 client fixes: bubbling row-to-folder drop captures hovered target,
   assert.equal(txRes.items.length, 2, "Must have exactly 1 dir + 1 file with ZERO duplicates from partial handle walk");
   assert.equal(txRes.skippedCount, 1, "Invalid descendant name '../bad' must increment skippedCount");
 
-  // 3. Pairing credentials stay strictly in memory (never written to browser storage!)
-  const cred = { secret: "a".repeat(64), hostInstanceId: "b".repeat(64), epoch: 2 };
-  web.savePairedCredential("srv_mem_test", cred);
-  assert.deepEqual(web.readPairedCredential("srv_mem_test"), cred);
-  web.clearPairedCredential("srv_mem_test");
-  assert.equal(web.readPairedCredential("srv_mem_test"), null);
-
-  // 4. TransferQueue sets `canKeepBoth: false` for boundary_denied conflicts!
+  // 3. TransferQueue sets `canKeepBoth: false` for boundary_denied conflicts!
   const q2 = new transfers.TransferQueue();
   const deniedRpc: TransferRpcBindings = {
     wireEcho: async (b) => b,
@@ -941,16 +1003,10 @@ test("Round 4 client resilience: transient commit disconnect reconciles with bac
   assert.equal(formattedSix, "Skipped (a, b, c (+3))");
 });
 
-test("Round 5 client (#24, #28): lost upload.finish retried when lease is transferring, unknown post-restart outcome releases queue slot, and manual locator preserves trailing spaces", async () => {
-  const { transfers, connections } = await loadClientModules();
+test("Round 5 client (#24): lost upload.finish retried when lease is transferring, and unknown post-restart outcome releases queue slot", async () => {
+  const { transfers } = await loadClientModules();
 
-  // 1. LOW #28: Manual text locator preserves leading & trailing spaces in valid filenames!
-  const parsedSpace = connections.parseManualLocatorInput("devbox:/srv/app/trailing ");
-  assert.ok(parsedSpace && parsedSpace.kind === "handoff");
-  assert.equal(parsedSpace.remoteHostId, "devbox");
-  assert.equal(parsedSpace.remotePath, "/srv/app/trailing ");
-
-  // 2. MEDIUM #24a: Lost upload.finish request (transfer.status returns `transferring` with all bytes acked) -> retries upload.finish and commits!
+  // 1. MEDIUM #24a: Lost upload.finish request (transfer.status returns `transferring` with all bytes acked) -> retries upload.finish and commits!
   const qLostFinish = new transfers.TransferQueue({ pollBaseMs: 5, pollMaxMs: 20 });
   let finishAttempts = 0;
   let lostAbortCalls = 0;

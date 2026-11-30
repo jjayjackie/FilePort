@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { canonicalRequestHashClient, hmacSha256HexClient } from "../../client/crypto";
-import { HostSettingsSchema, type DesktopProof, type DiscoveredMount } from "../../shared/schemas";
+import { HostSettingsSchema, type DiscoveredMount } from "../../shared/schemas";
 import {
   buildSshArgv,
   detectInteractiveGuiSession,
@@ -16,7 +15,7 @@ import {
   type DesktopLaunchEnvironment,
   type ExecCommand,
 } from "../../server/desktop/launch";
-import { desktopOpen } from "../../shared/contracts";
+import { desktopExecute, desktopOpen } from "../../shared/contracts";
 import { FilePortService } from "../../server/service";
 import {
   parseWindowsIcaclsPrincipals,
@@ -25,42 +24,12 @@ import {
   writePrivateTextAtomic,
 } from "../../server/storage";
 
-function makeBoundProof(input: {
-  deviceId: string;
-  secretHex: string;
-  hostInstanceId: string;
-  epoch: number;
-  scope: string;
-  requestPayload: unknown;
-}): DesktopProof {
-  const timestamp = Date.now();
-  const nonce = randomBytes(16).toString("hex");
-  const requestHash = canonicalRequestHashClient(input.scope, input.requestPayload);
-  const signingInput = `${input.hostInstanceId}:${input.epoch}:${input.scope}:${requestHash}:${input.deviceId}:${timestamp}:${nonce}`;
-  const signature = hmacSha256HexClient(input.secretHex, signingInput);
-  return {
-    deviceId: input.deviceId,
-    hostInstanceId: input.hostInstanceId,
-    epoch: input.epoch,
-    timestamp,
-    nonce,
-    requestHash,
-    signature,
-  };
-}
-
-async function readPairingCodeFromFile(filePath: string): Promise<string> {
-  const text = await readFile(filePath, "utf8");
-  const m = text.match(/Code:\s*([A-Z0-9]{6})/);
-  assert.ok(m, `Expected 6-char pairing code in ${filePath}`);
-  return m[1];
-}
-
-test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remount/revision revalidation at open time, and OS openers", async () => {
+test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH mounts, remount/revision revalidation, and OS openers", async () => {
   const root = await mkdtemp(join(tmpdir(), "fileport-desktop-test-"));
   const remoteWsDir = join(root, "remote-srv", "projects", "demo");
   const localMountDir = join(root, "local-volumes", "build-projects");
   const localMountDir2 = join(root, "local-volumes", "build-projects-mirror");
+  const localHomeMountDir = join(root, "local-volumes", "home-mount");
   const outsideLocalDir = join(root, "outside-local-secret");
   const remoteDataDir = join(root, "remote-data");
   const localDataDir = join(root, "local-data");
@@ -68,8 +37,10 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
   await mkdir(remoteWsDir, { recursive: true });
   await mkdir(join(localMountDir, "demo"), { recursive: true });
   await mkdir(join(localMountDir2, "demo"), { recursive: true });
+  await mkdir(join(localHomeMountDir, "work"), { recursive: true });
   await mkdir(outsideLocalDir, { recursive: true });
   await writeFile(join(localMountDir, "demo", "o'malley; $bad -file.ts"), "export const x = 1;\n", "utf8");
+  await writeFile(join(localHomeMountDir, "work", "notes.md"), "# Home-relative mount\n", "utf8");
   await writeFile(join(outsideLocalDir, "secret.txt"), "outside", "utf8");
   // Symlink / junction inside mount escaping outside the mount
   await symlink(outsideLocalDir, join(localMountDir, "demo", "escape-mount"), process.platform === "win32" ? "junction" : "dir");
@@ -108,6 +79,22 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
             supportsPosixCwd: true,
             note: null,
           },
+          {
+            mountId: "mnt_home_rel",
+            liveInstanceId: "linux-mnt-109",
+            protocol: "sshfs",
+            localMountpoint: localHomeMountDir,
+            remoteUri: null,
+            remoteHost: "homebox.example.com",
+            remoteUser: "alice",
+            remotePort: 22,
+            remotePrefix: null,
+            mountRoot: "/",
+            fsType: simulatedPlatform === "win32" ? "WinFsp.Np" : "macfuse",
+            requiresExplicitMapping: true,
+            supportsPosixCwd: true,
+            note: null,
+          },
         ]
       : [];
 
@@ -136,88 +123,47 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     await desktopService.init();
     await remoteService.init();
 
-    const deviceId = "dev-desktop-e2e-001";
-    const deviceSecret = randomBytes(32).toString("hex");
+    const deviceId = "direct";
+    const hostileName = "o'malley; $bad -file.ts";
 
-    // 0. Headless remote host REFUSES desktop pairing!
-    await assert.rejects(
-      () => remoteService.pairing.begin(deviceId, "MacBook Pro"),
-      /headless|GUI/i,
-    );
-
-    // 1. Out-of-band file pairing: RPC response MUST NOT include challengeCode!
-    const challenge = await desktopService.pairing.begin(deviceId, "MacBook Pro");
-    assert.equal("challengeCode" in challenge, false, "Challenge code must never be returned over RPC");
-    const realCode = await readPairingCodeFromFile(challenge.challengeFilePath);
-
-    await assert.rejects(
-      () =>
-        desktopService.pairing.finish({
-          challengeId: challenge.challengeId,
-          challengeCode: "ZZZZZZ",
-          deviceId,
-          deviceLabel: "MacBook Pro",
-          deviceSecret,
-          replaceExisting: false,
-        }),
-      /Invalid pairing challenge code/,
-    );
-    const paired = await desktopService.pairing.finish({
-      challengeId: challenge.challengeId,
-      challengeCode: realCode,
-      deviceId,
-      deviceLabel: "MacBook Pro",
-      deviceSecret,
-      replaceExisting: false,
+    // 0. Zero-pairing, zero-mapping 1-click executeAction auto-matches SSHFS mount via sshTargetHint!
+    const autoReveal = await desktopService.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_remote_ssh",
+      sshTargetHint: "ssh://alice@build.example.com:2222 (daemon port 6767)",
+      remotePath: `/srv/projects/demo/${hostileName}`,
+      remoteFlavor: "posix",
+      action: "reveal",
     });
-    assert.equal(paired.paired, true);
+    desktopExecute.output.parse(autoReveal);
+    assert.equal(autoReveal.status, "launched");
 
-    // Existing paired device cannot be silently overwritten when replaceExisting=false
-    const challenge2 = await desktopService.pairing.begin(deviceId, "Attacker");
-    const code2 = await readPairingCodeFromFile(challenge2.challengeFilePath);
-    await assert.rejects(
-      () =>
-        desktopService.pairing.finish({
-          challengeId: challenge2.challengeId,
-          challengeCode: code2,
-          deviceId,
-          deviceLabel: "Attacker",
-          deviceSecret: randomBytes(32).toString("hex"),
-          replaceExisting: false,
-        }),
-      /already paired|replaceExisting/i,
-    );
-
-    // Proof binds hostInstanceId, epoch, scope, and exact canonical request arguments (and rejects replays!)
-    const proof1 = makeBoundProof({
-      deviceId,
-      secretHex: deviceSecret,
-      hostInstanceId: paired.hostInstanceId,
-      epoch: paired.epoch,
-      scope: "mapping.list",
-      requestPayload: {},
+    // 0b. Zero-pairing 1-click "Open With..." (`open-default`) works directly!
+    const autoOpenDefault = await desktopService.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_remote_ssh",
+      sshTargetHint: "ssh://alice@build.example.com:2222 (daemon port 6767)",
+      remotePath: `/srv/projects/demo/${hostileName}`,
+      remoteFlavor: "posix",
+      action: "open-default",
     });
-    await desktopService.pairing.verifyProof(proof1, "mapping.list", {});
-    await assert.rejects(
-      () => desktopService.pairing.verifyProof(proof1, "mapping.list", {}),
-      /replay rejected/i,
-    );
+    desktopExecute.output.parse(autoOpenDefault);
+    assert.equal(autoOpenDefault.status, "launched");
+    assert.equal(autoOpenDefault.effectiveAction, "open-default");
 
-    // Tampering request arguments invalidates requestHash!
-    const proofTampered = makeBoundProof({
-      deviceId,
-      secretHex: deviceSecret,
-      hostInstanceId: paired.hostInstanceId,
-      epoch: paired.epoch,
-      scope: "desktop.open",
-      requestPayload: { actionToken: "a".repeat(64) },
+    // 0c. Zero-mapping auto-match for home-relative SSHFS mount (`remotePrefix: null` + `remoteHomePath`)!
+    const homeAutoReveal = await desktopService.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_home_ssh",
+      remoteHostName: "homebox.example.com",
+      remoteHomePath: "/home/alice",
+      remotePath: "/home/alice/work/notes.md",
+      remoteFlavor: "posix",
+      action: "reveal",
     });
-    await assert.rejects(
-      () => desktopService.pairing.verifyProof(proofTampered, "desktop.open", { actionToken: "b".repeat(64) }),
-      /does not match/i,
-    );
+    assert.equal(homeAutoReveal.status, "launched");
 
-    // 2. Save explicit mount mapping with revision guard
+    // 1. Save explicit mount mapping with revision guard
     const initialList = await desktopService.mappings.list();
     const saved = await desktopService.mappings.save(initialList.revision, {
       id: "map-build-1",
@@ -256,7 +202,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     });
     assert.equal(staleSave.status, "conflict");
 
-    // 3. Sibling prefix `/srv/projects-old` MUST NOT match `/srv/projects`
+    // 2. Sibling prefix `/srv/projects-old` MUST NOT match `/srv/projects`
     const siblingRes = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -267,7 +213,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     });
     assert.equal(siblingRes.status, "unbound");
 
-    // 4. Symlink inside mounted directory escaping outside the mount MUST be rejected!
+    // 3. Symlink inside mounted directory escaping outside the mount MUST be rejected!
     const escapeRes = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -279,8 +225,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     assert.equal(escapeRes.status, "unavailable");
     assert.equal(escapeRes.actionToken, null);
 
-    // 5. Matched file with hostile characters reveals via exact argv (Finder `/usr/bin/open -R`)
-    const hostileName = "o'malley; $bad -file.ts";
+    // 4. Matched file with hostile characters reveals via exact argv (Finder `/usr/bin/open -R`)
     const resolvedReveal = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -313,7 +258,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       /invalid|expired|consumed/i,
     );
 
-    // 6. Remount (changed mountId OR changed ephemeral liveInstanceId) BETWEEN resolve and open MUST be rejected!
+    // 5. Remount (changed mountId OR changed ephemeral liveInstanceId) BETWEEN resolve and open MUST be rejected!
     const tokBeforeRemount = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -347,7 +292,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     );
     currentLiveInstanceId = "linux-mnt-101";
 
-    // 7. Native terminal uses saved hostSettings.preferredTerminal ("iTerm" / "wt") automatically!
+    // 6. Native terminal uses saved hostSettings.preferredTerminal ("iTerm" / "wt") automatically!
     const resolvedTerm = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -369,7 +314,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       assert.equal(executedCommands.at(-1)?.args[1], "iTerm");
     }
 
-    // 8. Disabling/editing mapping BETWEEN resolve and open invalidates the issued actionToken!
+    // 7. Disabling/editing mapping BETWEEN resolve and open invalidates the issued actionToken!
     const tokBeforeEdit = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -393,7 +338,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       enabled: true,
     });
 
-    // 9. Offline mount refuses reveal, while SSH terminal still works cleanly
+    // 8. Offline mount refuses reveal, while SSH terminal still works cleanly
     mountOnline = false;
     const offlineRes = await desktopService.desktopResolver.resolveAction({
       deviceId,
@@ -447,7 +392,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/osascript");
     }
 
-    // 10. Tied mappings return status "ambiguous"
+    // 9. Tied mappings return status "ambiguous"
     mountOnline = true;
     await desktopService.mappings.save(reenabled.revision, {
       id: "map-build-2",
@@ -475,36 +420,6 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     });
     assert.equal(ambigRes.status, "ambiguous");
     assert.equal(ambigRes.candidates.length, 2);
-
-    // 11. Unauthenticated revoke is DENIED; authenticated proof revoke succeeds & bumps epoch!
-    await assert.rejects(() => desktopService.pairing.revoke({ deviceId }), /requires a valid proof/i);
-    const revokeProof = makeBoundProof({
-      deviceId,
-      secretHex: deviceSecret,
-      hostInstanceId: paired.hostInstanceId,
-      epoch: paired.epoch,
-      scope: "desktop.pair.revoke",
-      requestPayload: { deviceId },
-    });
-    const rev = await desktopService.pairing.revoke({ deviceId, proof: revokeProof });
-    assert.equal(rev.revoked, true);
-    assert.ok(rev.epoch > paired.epoch);
-    await assert.rejects(
-      () =>
-        desktopService.pairing.verifyProof(
-          makeBoundProof({
-            deviceId,
-            secretHex: deviceSecret,
-            hostInstanceId: paired.hostInstanceId,
-            epoch: rev.epoch,
-            scope: "desktop.open",
-            requestPayload: { actionToken: "a".repeat(64) },
-          }),
-          "desktop.open",
-          { actionToken: "a".repeat(64) },
-        ),
-      /not paired/i,
-    );
   } finally {
     await desktopService.dispose();
     await remoteService.dispose();
@@ -721,109 +636,6 @@ test("Linux local_workspace authenticates via RootManager cap, rejects unmapped 
     assert.equal(lookup, null);
   } finally {
     await svc.dispose();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("pairing v2 serializes concurrent verifyProof + revoke across restart and invalidates legacy v1 stores", async () => {
-  const root = await mkdtemp(join(tmpdir(), "fileport-pair-v2-"));
-  const dataDir = join(root, "data");
-  await mkdir(dataDir, { recursive: true });
-
-  try {
-    // 1. Legacy v1 desktop-pairing.json is explicitly invalidated with legacyRePairRequired: true!
-    const legacyDeviceId = "dev-legacy-v1-001";
-    const legacySecret = randomBytes(32).toString("hex");
-    await writePrivateJsonAtomic(join(dataDir, "desktop-pairing.json"), {
-      version: 1,
-      epoch: 3,
-      devices: [
-        {
-          deviceId: legacyDeviceId,
-          deviceLabel: "Old Client",
-          deviceSecret: legacySecret,
-          pairedAt: new Date().toISOString(),
-        },
-      ],
-      recentNonces: [],
-    });
-
-    const guiEnv: DesktopLaunchEnvironment = {
-      platform: "darwin",
-      hasGuiSession: () => true,
-      isExecutableAvailable: async () => true,
-      exec: async () => {},
-    };
-    const svc1 = new FilePortService({
-      dataDir,
-      resolveWorkspaceDirectory: async () => root,
-      launchEnv: guiEnv,
-    });
-    await svc1.init();
-    const legacyStatus = await svc1.pairing.getStatus(legacyDeviceId);
-    assert.equal(legacyStatus.paired, false);
-    assert.equal(legacyStatus.legacyRePairRequired, true);
-    assert.ok(legacyStatus.epoch > 3);
-
-    // 2. Concurrent pairing challenges write distinct files without clobbering each other!
-    const chA = await svc1.pairing.begin("dev-concurrent-A", "Device A");
-    const chB = await svc1.pairing.begin("dev-concurrent-B", "Device B");
-    assert.notEqual(chA.challengeFilePath, chB.challengeFilePath);
-    const codeA = await readPairingCodeFromFile(chA.challengeFilePath);
-    const codeB = await readPairingCodeFromFile(chB.challengeFilePath);
-    const secretA = randomBytes(32).toString("hex");
-    const secretB = randomBytes(32).toString("hex");
-    const pairedA = await svc1.pairing.finish({
-      challengeId: chA.challengeId,
-      challengeCode: codeA,
-      deviceId: "dev-concurrent-A",
-      deviceLabel: "Device A",
-      deviceSecret: secretA,
-      replaceExisting: false,
-    });
-    await svc1.pairing.finish({
-      challengeId: chB.challengeId,
-      challengeCode: codeB,
-      deviceId: "dev-concurrent-B",
-      deviceLabel: "Device B",
-      deviceSecret: secretB,
-      replaceExisting: false,
-    });
-
-    // 3. Concurrent verifyProof + revoke NEVER resurrects revoked device on restart!
-    const verifyProof = makeBoundProof({
-      deviceId: "dev-concurrent-A",
-      secretHex: secretA,
-      hostInstanceId: pairedA.hostInstanceId,
-      epoch: pairedA.epoch,
-      scope: "mapping.list",
-      requestPayload: {},
-    });
-    const revokeProof = makeBoundProof({
-      deviceId: "dev-concurrent-A",
-      secretHex: secretA,
-      hostInstanceId: pairedA.hostInstanceId,
-      epoch: pairedA.epoch,
-      scope: "desktop.pair.revoke",
-      requestPayload: { deviceId: "dev-concurrent-A" },
-    });
-    await Promise.allSettled([
-      svc1.pairing.verifyProof(verifyProof, "mapping.list", {}),
-      svc1.pairing.revoke({ deviceId: "dev-concurrent-A", proof: revokeProof }),
-    ]);
-    await svc1.dispose();
-
-    // Restart from disk: Device A MUST stay revoked, Device B MUST stay paired!
-    const svc2 = new FilePortService({
-      dataDir,
-      resolveWorkspaceDirectory: async () => root,
-      launchEnv: guiEnv,
-    });
-    await svc2.init();
-    assert.equal((await svc2.pairing.getStatus("dev-concurrent-A")).paired, false);
-    assert.equal((await svc2.pairing.getStatus("dev-concurrent-B")).paired, true);
-    await svc2.dispose();
-  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

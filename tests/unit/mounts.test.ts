@@ -3,6 +3,7 @@ import test from "node:test";
 import { parseDarwinMountOutput } from "../../server/desktop/mounts/darwin";
 import { parseGioMountList, parseLinuxMountInfo, unescapeMountInfoField } from "../../server/desktop/mounts/linux";
 import { parseSshfsWinUnc, parseWindowsNetUseOutput, parseWindowsSmbMappingsJson } from "../../server/desktop/mounts/win32";
+import { parseSshConfigAliases, parseSshTargetHint } from "../../server/desktop/resolve";
 
 test("Linux /proc/self/mountinfo parser parses mountRoot, escaped spaces, IPv6 SSHFS, and strips credentials", () => {
   assert.equal(unescapeMountInfoField("/mnt/my\\040build\\040box"), "/mnt/my build box");
@@ -201,4 +202,37 @@ Disconnected T:        \\\\offline\\share          Microsoft Windows Network
   assert.equal(netUse[2].localMountpoint, "R:\\");
   assert.equal(netUse[2].remoteHost, "files.corp");
   assert.equal(netUse[2].remotePrefix, "/My  Double  Space  Share");
+});
+
+test("parseSshConfigAliases and parseSshTargetHint resolve Host aliases and Paseo SSH target descriptions", () => {
+  const aliases = parseSshConfigAliases(`
+# Global defaults must be skipped
+Host *
+  ServerAliveInterval 60
+
+Host devbox build-alias
+  HostName 192.168.1.50
+  User alice
+  Port 2222
+
+Host gpu-node
+  HostName=gpu.internal.example
+  User=mlops
+`);
+  assert.equal(aliases.length, 3);
+  assert.deepEqual(aliases[0], { alias: "devbox", hostName: "192.168.1.50", user: "alice", port: 2222 });
+  assert.deepEqual(aliases[1], { alias: "build-alias", hostName: "192.168.1.50", user: "alice", port: 2222 });
+  assert.deepEqual(aliases[2], { alias: "gpu-node", hostName: "gpu.internal.example", user: "mlops" });
+
+  assert.deepEqual(parseSshTargetHint("ssh://alice@192.168.1.50:2222 (daemon port 6767)"), {
+    host: "192.168.1.50",
+    user: "alice",
+    port: 2222,
+  });
+  assert.deepEqual(parseSshTargetHint("ssh://[2001:db8::10]:2200 (daemon port 6767)"), {
+    host: "2001:db8::10",
+    port: 2200,
+  });
+  assert.equal(parseSshTargetHint("http://127.0.0.1:6767"), null);
+  assert.equal(parseSshTargetHint("ssh://-oProxyCommand=bad"), null);
 });

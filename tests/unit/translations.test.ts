@@ -44,7 +44,7 @@ test("en.json and zh-CN.json have identical keys, matching placeholders, and loc
 });
 
 test("client UI components do not hardcode untranslated English UI literals or raw enum strings", async () => {
-  for (const relPath of ["client/panel.tsx", "client/actions.tsx", "client/connections.tsx", "client/transfers.ts"]) {
+  for (const relPath of ["client/panel.tsx", "client/editor.tsx", "client/ui.tsx", "client/actions.tsx", "client/connections.tsx", "client/transfers.ts"]) {
     const src = await readFile(join(root, relPath), "utf8");
     assert.equal(/label="Lock"|label="Load more…"|label="Revoke"/.test(src), false, `Untranslated label in ${relPath}`);
     assert.equal(/`Paired · \$\{/.test(src), false, `Untranslated Paired string in ${relPath}`);

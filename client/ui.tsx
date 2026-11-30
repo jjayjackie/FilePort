@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -9,6 +9,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
+import { attachHoverListener, clampFloatingMenuPosition } from "./web";
 
 /**
  * Clean industrial UI primitives strictly styled with Paseo theme tokens (`theme.colors.*`).
@@ -222,12 +223,210 @@ export function Banner({
 export interface ActionMenuItem {
   id: string;
   label: string;
-  icon: string;
+  icon?: string;
+  shortcut?: string;
   tone?: Tone;
   disabled?: boolean;
   hint?: string;
   group?: string;
   onPress(): void;
+}
+
+function FloatingMenuRow({
+  theme,
+  item,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  item: ActionMenuItem;
+  onSelect(): void;
+}) {
+  const c = theme.colors;
+  const rowRef = useRef<unknown>(null);
+  const [hovered, setHovered] = useState(false);
+
+  useEffect(() => {
+    return attachHoverListener(rowRef.current, setHovered);
+  }, []);
+
+  const active = hovered && !item.disabled;
+  const fg = active
+    ? c.accentForeground
+    : item.tone === "danger"
+      ? c.statusDanger
+      : item.disabled
+        ? c.foregroundMuted
+        : c.foreground;
+  const shortcutFg = active ? c.accentForeground : c.foregroundMuted;
+
+  return (
+    <View ref={rowRef as never}>
+      <Pressable
+        accessibilityRole="menuitem"
+        accessibilityLabel={item.label}
+        accessibilityState={{ disabled: Boolean(item.disabled) }}
+        disabled={item.disabled}
+        onPress={onSelect}
+        style={({ pressed }) => ({
+          minHeight: 26,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 14,
+          paddingHorizontal: 12,
+          paddingVertical: 4,
+          marginHorizontal: 4,
+          borderRadius: 4,
+          backgroundColor: active || (pressed && !item.disabled) ? c.accent : "transparent",
+          opacity: item.disabled ? 0.45 : 1,
+        })}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            color: fg,
+            fontSize: 12,
+            fontWeight: "400",
+          }}
+        >
+          {item.label}
+        </Text>
+        {item.shortcut ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: shortcutFg,
+              fontSize: 11,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {item.shortcut}
+          </Text>
+        ) : null}
+      </Pressable>
+    </View>
+  );
+}
+
+/**
+ * VS Code-style anchored floating context menu rendered inside the Explorer panel (ZERO `<Modal>` dialog!).
+ * Clamps automatically against panel width/height and highlights hovered rows with Paseo theme accent tokens.
+ */
+export function FloatingContextMenu({
+  theme,
+  open,
+  anchor,
+  containerWidth,
+  containerHeight,
+  items,
+  onClose,
+}: {
+  theme: PluginTheme;
+  open: boolean;
+  anchor: { x: number; y: number } | null;
+  containerWidth: number;
+  containerHeight: number;
+  items: readonly ActionMenuItem[];
+  onClose(): void;
+}) {
+  const c = theme.colors;
+  if (!open || !anchor || items.length === 0) return null;
+
+  let separatorCount = 0;
+  for (let i = 1; i < items.length; i += 1) {
+    if (items[i].group !== items[i - 1].group) separatorCount += 1;
+  }
+  const menuWidth = 248;
+  const estimatedHeight = items.length * 26 + separatorCount * 9 + 10;
+  const pos = clampFloatingMenuPosition({
+    anchorX: anchor.x,
+    anchorY: anchor.y,
+    menuWidth,
+    menuHeight: estimatedHeight,
+    containerWidth: Math.max(containerWidth, 260),
+    containerHeight: Math.max(containerHeight, 260),
+  });
+
+  let lastGroup: string | undefined;
+
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        zIndex: 90,
+      }}
+    >
+      {/* Invisible full-panel click-outside dismissal layer */}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Close menu"
+        onPress={onClose}
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          left: pos.left,
+          top: pos.top,
+          width: Math.min(menuWidth, Math.max(180, containerWidth - 12)),
+          maxHeight: pos.maxHeight,
+          zIndex: 100,
+          backgroundColor: c.surface1,
+          borderWidth: 1,
+          borderColor: c.border,
+          borderRadius: 6,
+          paddingVertical: 4,
+          shadowColor: c.foreground,
+          shadowOpacity: 0.22,
+          shadowRadius: 12,
+          shadowOffset: { width: 0, height: 6 },
+          elevation: 8,
+        }}
+      >
+        <ScrollView style={{ maxHeight: pos.maxHeight - 8 }}>
+          <View>
+            {items.map((item, idx) => {
+              const showSep = idx > 0 && item.group !== lastGroup;
+              lastGroup = item.group;
+              return (
+                <View key={item.id}>
+                  {showSep ? (
+                    <View
+                      style={{
+                        height: 1,
+                        backgroundColor: c.border,
+                        marginVertical: 4,
+                        marginHorizontal: 6,
+                      }}
+                    />
+                  ) : null}
+                  <FloatingMenuRow
+                    theme={theme}
+                    item={item}
+                    onSelect={() => {
+                      onClose();
+                      item.onPress();
+                    }}
+                  />
+                </View>
+              );
+            })}
+          </View>
+        </ScrollView>
+      </View>
+    </View>
+  );
 }
 
 export function ActionMenuModal({
@@ -288,7 +487,7 @@ export function ActionMenuModal({
                       opacity: item.disabled ? 0.45 : 1,
                     })}
                   >
-                    <Icon name={item.icon} size={15} color={fg} />
+                    {item.icon ? <Icon name={item.icon} size={15} color={fg} /> : null}
                     <View style={{ flex: 1 }}>
                       <Text numberOfLines={1} style={{ color: fg, fontSize: 13, fontWeight: "500" }}>
                         {item.label}

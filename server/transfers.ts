@@ -22,8 +22,10 @@ import {
   type TransferStatus,
 } from "../shared/schemas";
 import {
+  assertVolumeSupportsHardLinks,
   buildKeepBothName,
   createDisplacedBackupVerified,
+  DisplacementUncertainError,
   disposeVerifiedBackup,
   type FilesystemService,
   formatRevision,
@@ -565,18 +567,29 @@ export class TransferManager {
       });
 
       // Helper to reissue a session-bound entry handle using the ACTUAL published path (including Keep Both suffix!).
+      // NEVER falls back to unsuffixed `join(parentDir, input.name)` for `keepBoth` when publishedPath is unknown!
       const reissueCommittedReceipt = async (
         receipt: OperationReceipt,
         persistedPublishedPath?: string,
       ): Promise<OperationReceipt> => {
         if (receipt.status !== "committed") return receipt;
-        const actualPath = persistedPublishedPath ?? receipt.entry?.displayPath ?? join(parentDir, input.name);
+        const actualPath =
+          persistedPublishedPath ??
+          receipt.entry?.displayPath ??
+          (input.policy === "keepBoth" ? undefined : join(parentDir, input.name));
+        if (!actualPath) {
+          const withoutEntry: OperationReceipt = { ...receipt };
+          delete withoutEntry.entry;
+          return withoutEntry;
+        }
         const authRoot = this.roots.findAuthorizingRoot(session, actualPath);
         const st = await statOptional(actualPath).catch(() => null);
         if (authRoot && st) {
           return { ...receipt, entry: await this.fsService.buildEntry(session, authRoot.rootId, actualPath, st) };
         }
-        return receipt;
+        const withoutEntry: OperationReceipt = { ...receipt };
+        delete withoutEntry.entry;
+        return withoutEntry;
       };
 
       // Check existing in-memory active lease for this op ID BEFORE allocating a second lease!
@@ -612,7 +625,10 @@ export class TransferManager {
       }
 
       const existingRecord = await this.journal.lookupRecord(input.op, requestHash);
-      if (existingRecord && existingRecord.receipt.status === "committed") {
+      if (
+        existingRecord &&
+        (existingRecord.receipt.status === "committed" || existingRecord.receipt.status === "indeterminate")
+      ) {
         // Reissue a fresh session-bound cap for the ACTUAL persisted published path (not input.name on Keep Both!).
         const reissued = await reissueCommittedReceipt(
           existingRecord.receipt,
@@ -1042,32 +1058,38 @@ export class TransferManager {
 
         // Create a verified owner-only private staging DIRECTORY on the destination volume BEFORE creating
         // the staging temp file so Windows inherited foreign ACEs on shared workspaces can NEVER reach
-        // staged upload bytes even momentarily!
+        // staged upload bytes even momentarily! ALWAYS run full owner-SID + SID-only DACL + (dev, ino)
+        // verification (trustedPrivateParent = false) because `lease.parentDir` is a user workspace!
         localTmpDir = join(lease.parentDir, `${STAGING_PREFIX}dir-${process.pid}-${randomCap().slice(0, 10)}`);
         await mkdir(localTmpDir, { recursive: false, mode: 0o700 });
-        await ensurePrivateDir(localTmpDir, true);
-        const dirStat = await lstat(localTmpDir, { bigint: true });
-        localTmpDirId = { dev: dirStat.dev, ino: dirStat.ino };
+        const verifiedTmpDirId = await ensurePrivateDir(localTmpDir, false);
+        if (verifiedTmpDirId.ino === 0n) {
+          throw new Error("Cross-volume staging directory lacks verifiable filesystem inode identity");
+        }
+        localTmpDirId = verifiedTmpDirId;
         lease.localTempDir = localTmpDir;
         lease.localTempDirIdentity = localTmpDirId;
 
         localTmpPath = join(localTmpDir, `${STAGING_PREFIX}pub-${process.pid}-${randomCap().slice(0, 12)}.tmp`);
         localWriter = await open(localTmpPath, "wx", 0o600);
         const tmpStat = await localWriter.stat({ bigint: true });
+        if (tmpStat.ino === 0n) {
+          throw new Error("Cross-volume staging file lacks verifiable filesystem inode identity");
+        }
         localTmpId = { dev: tmpStat.dev, ino: tmpStat.ino };
-        // Enforce & verify owner-only permissions/ACL on BOTH POSIX (0600) AND Windows (owner-SID + SID-only DACL)
-        // BEFORE writing a single byte! On Windows, close before icacls then reopen & verify (dev, ino).
+        // Enforce & verify owner-only permissions/ACL on BOTH POSIX (0600) AND Windows (full owner-SID +
+        // SID-only DACL, NEVER skipping owner-SID check under a user workspace!) BEFORE writing any byte!
         if (process.platform === "win32") {
           await localWriter.close();
           localWriter = null;
-          await ensurePrivateFile(localTmpPath, true);
+          await ensurePrivateFile(localTmpPath, false);
           localWriter = await open(localTmpPath, "r+");
           const reopenedStat = await localWriter.stat({ bigint: true });
           if (reopenedStat.dev !== localTmpId.dev || reopenedStat.ino !== localTmpId.ino) {
             throw new Error("Cross-volume staging file changed concurrently during ACL verification");
           }
         } else {
-          await ensurePrivateFile(localTmpPath, true, localWriter);
+          await ensurePrivateFile(localTmpPath, false, localWriter);
         }
         lease.localTempPath = localTmpPath;
         lease.localTempIdentity = localTmpId;
@@ -1273,6 +1295,8 @@ export class TransferManager {
             // Write-ahead verified displacement (protects mounted targets AND competing editor atomic saves!)
             let verifiedBackup: VerifiedBackupResult;
             try {
+              // Fail closed BEFORE displacing live target if the volume lacks hard-link support!
+              await assertVolumeSupportsHardLinks(lease.parentDir);
               verifiedBackup = await createDisplacedBackupVerified({
                 destPath: desiredPath,
                 expectedIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
@@ -1310,23 +1334,68 @@ export class TransferManager {
                     stagePath: stagePathToPublish,
                     stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
                     stageDisposable: true,
+                    expectedFinalMode: existingMode,
                   });
+                },
+                onUnrestoredDisplacement: async (info) => {
+                  await this.journal
+                    .updateIntentEvidence(input.op, {
+                      phase: "backup_created",
+                      targetPath: desiredPath,
+                      expectedSha256: input.sha256,
+                      backupPath: info.backupPath,
+                      ...(info.actualIdentity ? { backupIdentity: info.actualIdentity } : {}),
+                      backupPlanned: false,
+                      stagePath: stagePathToPublish,
+                      stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
+                      stageDisposable: true,
+                    })
+                    .catch(() => {});
                 },
               });
             } catch (dispErr) {
+              if (dispErr instanceof DisplacementUncertainError) {
+                await cleanupLocalTmp();
+                await this.cleanupUploadLease(lease, "indeterminate", dispErr.message);
+                const warning = makeConflict({
+                  code: "partial_cleanup",
+                  message: dispErr.message,
+                  affectedNames: [basename(dispErr.backupPath)],
+                  affectedCount: 1,
+                });
+                const uncertainReceipt: OperationReceipt = {
+                  op: input.op,
+                  status: "indeterminate",
+                  warnings: [warning],
+                  message: boundWireText(dispErr.message, 512),
+                  committedAt: new Date().toISOString(),
+                };
+                lease.finalReceipt = uncertainReceipt;
+                return uncertainReceipt;
+              }
               const code = (dispErr as NodeJS.ErrnoException)?.code;
-              if (code === "REVISION_MISMATCH" || code === "ENOENT" || code === "EACCES" || code === "PROTECTED_PATH" || code === "BOUNDARY_DENIED") {
+              if (
+                code === "EOPNOTSUPP" ||
+                code === "ENOTSUP" ||
+                code === "REVISION_MISMATCH" ||
+                code === "ENOENT" ||
+                code === "EACCES" ||
+                code === "PROTECTED_PATH" ||
+                code === "BOUNDARY_DENIED"
+              ) {
                 await cleanupLocalTmp();
                 await this.cleanupUploadLease(lease, "conflict");
                 const curDest = await statOptional(desiredPath);
                 const conflictCode: MutationConflict["code"] =
-                  code === "ENOENT"
-                    ? "not_found"
-                    : code === "PROTECTED_PATH" || code === "EACCES"
-                      ? "protected_path"
-                      : code === "BOUNDARY_DENIED"
-                        ? "boundary_denied"
-                        : "revision_mismatch";
+                  code === "EOPNOTSUPP" || code === "ENOTSUP"
+                    ? "unsupported"
+                    : code === "ENOENT"
+                      ? "not_found"
+                      : code === "PROTECTED_PATH" || code === "EACCES"
+                        ? "protected_path"
+                        : code === "BOUNDARY_DENIED"
+                          ? "boundary_denied"
+                          : "revision_mismatch";
                 const conflictReceipt: OperationReceipt = {
                   op: input.op,
                   status: "conflict",
@@ -1361,7 +1430,51 @@ export class TransferManager {
               stagePath: stagePathToPublish,
               stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
               stageDisposable: true,
+              expectedFinalMode: existingMode,
             });
+
+            // Re-verify ancestor chain & live write authority AFTER journal write and BEFORE publish!
+            let postEvidenceRevokedReason: string | null = null;
+            try {
+              await this.roots.verifyAncestorChainUnchanged(currentRoot, ancestorIdentities);
+              if (
+                lease.abortedByRevocation ||
+                !this.roots.hasWriteAccess(session, lease.parentDir) ||
+                !this.roots.hasWriteAccess(session, desiredPath) ||
+                this.roots.isBlockedByReadPolicyForCreate(desiredPath, "file")
+              ) {
+                postEvidenceRevokedReason = "Write authority revoked before replace publication";
+              }
+            } catch (ancErr) {
+              postEvidenceRevokedReason = ancErr instanceof Error ? ancErr.message : String(ancErr);
+            }
+            if (postEvidenceRevokedReason) {
+              const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+              if (rb.restored) {
+                replaceRollbackState.backup = null;
+              }
+              await cleanupLocalTmp();
+              await this.cleanupUploadLease(lease, rb.restored ? "conflict" : "indeterminate", postEvidenceRevokedReason);
+              const warnings = rb.restored
+                ? undefined
+                : [
+                    makeConflict({
+                      code: "partial_cleanup",
+                      message: `Displaced original could not be restored after revocation; preserved backup ${basename(verifiedBackup.backupPath)}`,
+                      affectedNames: [basename(verifiedBackup.backupPath)],
+                      affectedCount: 1,
+                    }),
+                  ];
+              const deniedReceipt: OperationReceipt = {
+                op: input.op,
+                status: rb.restored ? "conflict" : "indeterminate",
+                conflict: makeConflict({ code: "boundary_denied", message: postEvidenceRevokedReason }),
+                ...(warnings ? { warnings, message: warnings[0].message } : {}),
+                committedAt: new Date().toISOString(),
+              };
+              lease.finalReceipt = deniedReceipt;
+              return deniedReceipt;
+            }
 
             // Publish EXCLUSIVELY into the vacated desiredPath (NEVER overwrite-capable rename — preserves competing saves!).
             try {
@@ -1540,7 +1653,7 @@ export class TransferManager {
           ) {
             throw new Error(`Destination path is restricted by read-only policy: ${basename(destCandidate)}`);
           }
-          // Record EXACT chosen candidate targetPath + priorTargetRev: null BEFORE publishing!
+          // Record EXACT chosen candidate targetPath + priorTargetRev: null + expectedFinalMode BEFORE publishing!
           await this.journal.updateIntentEvidence(input.op, {
             phase: "publishing",
             targetPath: destCandidate,
@@ -1549,6 +1662,7 @@ export class TransferManager {
             stagePath: stagePathToPublish,
             stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
             stageDisposable: true,
+            expectedFinalMode: targetNewFileMode,
           });
           // Re-verify authority & ancestor chain AFTER journal write and IMMEDIATELY BEFORE EACH candidate publish!
           await this.roots.verifyAncestorChainUnchanged(currentRoot, ancestorIdentities);
@@ -2271,7 +2385,8 @@ export class TransferManager {
           lease.phase === "conflict" ||
           lease.phase === "aborted" ||
           lease.phase === "expired" ||
-          lease.phase === "failed";
+          lease.phase === "failed" ||
+          lease.phase === "indeterminate";
         if (isTerminal && now > lease.expiresAtMs + 30 * 60 * 1000) {
           if (lease.direction === "upload") await this.cleanupUploadLease(lease, lease.phase);
           else await this.cleanupDownloadLease(lease, lease.phase);

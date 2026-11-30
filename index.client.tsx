@@ -1,115 +1,121 @@
 import type {
   PluginClientContext,
   PluginIcon,
-  PluginOpenScreenInput,
-  PluginScreenProps,
-  PluginSidebarItemProps,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { useSettings } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useEffect } from "react";
-import { ConnectionsScreen, SettingsScreen } from "./client/connections";
+import { useCallback, useEffect } from "react";
+import { SettingsScreen } from "./client/connections";
+import { FilePortEditorPanel } from "./client/editor";
 import filePortSvg from "./client/icons/file-port.svg";
 import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
 import { disposeHostTransferQueue } from "./client/transfers";
 import {
-  peekPendingHandoffRequest,
-  registerLocalDesktopReceiver,
-  type DesktopHandoffRequest,
+  registerDesktopHostBridge,
+  type DesktopInfoSnapshot,
+  type RegisteredDesktopHostBridge,
 } from "./client/web";
-import { deviceSettingsDefinition } from "./shared/schemas";
+import {
+  desktopExecute,
+  desktopInfo,
+  mappingList,
+  mappingSave,
+  mountsDiscover,
+} from "./shared/contracts";
 
-const CONNECTIONS_SCREEN_ID = "connections";
 const PANEL_ID = "browser";
+const EDITOR_PANEL_ID = "editor";
 const SETTINGS_ID = "settings";
 
 export const FILE_PORT_ICON: PluginIcon = { svg: filePortSvg };
 
 /**
- * Registers FilePort in Paseo:
- * - Workspace & Explorer sidebar panel (`locations: ["explorer", "workspace"]`)
- * - Global Connections screen & sidebar row for desktop pairing and SSH mount mappings
- * - Settings screen for host policies and device preferences
- * - Command Center entries to open FilePort directly inside Explorer or open Connections
- * - Prompt-only same-window handoff receiver on L (NEVER auto-launches or discloses local paths to R)
+ * Registers FilePort in Paseo with zero pairing and zero screen hijacking:
+ * - Explorer & Workspace File Browser panel (`locations: ["explorer", "workspace"]`)
+ * - Direct Side Editor & Diff panel (`locations: ["workspace"]`) for 1-click file opening & compare
+ * - Settings screen for host policies and optional SSH mount overrides
+ * - Command Center entry to open FilePort directly inside Explorer
+ * - Live zero-pairing in-window Desktop RPC Bridge so remote SSH workspaces invoke local Finder /
+ *   File Explorer / Default App / Native Terminal immediately in 1 click without switching screens!
  */
 export default function contribute(client: PluginClientContext) {
-  let activeHostId: string | null = null;
-  let unregisterReceiver: (() => void) | null = null;
-  // Fail-closed until device settings affirmatively report ready with enableSameWindowHandoff === true.
-  let sameWindowHandoffEnabled = false;
+  let boundHostId: string | null = null;
+  const bridgeKey = `fp-${Math.random().toString(36).slice(2)}-${Date.now()}`;
 
-  const openScreenStable = (input: PluginOpenScreenInput) => client.openScreen(input);
-
-  function ensureLocalReceiverRegistered(hostId: string) {
-    if (activeHostId === hostId && unregisterReceiver) return;
-    unregisterReceiver?.();
-    activeHostId = hostId;
-    unregisterReceiver = registerLocalDesktopReceiver(hostId, async (req: DesktopHandoffRequest) => {
-      // Enforce the device's same-window handoff consent preference strictly AT the receiver!
-      if (!sameWindowHandoffEnabled) {
-        return {
-          accepted: false,
-          status: "rejected",
-          message: "Same-window desktop handoff is disabled on this device",
-        };
+  const bridge: RegisteredDesktopHostBridge = {
+    key: bridgeKey,
+    cachedInfo: null,
+    async refreshInfo(): Promise<DesktopInfoSnapshot | null> {
+      try {
+        const info = await client.rpc(desktopInfo, {});
+        bridge.cachedInfo = info;
+        if (!bridge.hostId && info.selfServerId) {
+          bridge.hostId = info.selfServerId;
+        }
+        return info;
+      } catch {
+        return bridge.cachedInfo;
       }
-      // Verify the request exists in the pending handoff queue, targets this host L, and has not expired.
-      const pending = peekPendingHandoffRequest(req.requestId);
-      if (!pending || pending.desktopHostId !== hostId || Date.now() > pending.expiresAtMs) {
-        return {
-          accepted: false,
-          status: "rejected",
-          message: "Desktop handoff request is invalid or expired",
-        };
-      }
-      // Prompt-only on L: open L's Connections confirmation screen so the user inspects origin,
-      // action, and resolved destination on L and gives a fresh local confirmation click.
-      // NEVER auto-launch and NEVER return local paths or SSH commands to the originating host R!
-      client.openScreen({
-        screenId: CONNECTIONS_SCREEN_ID,
-        params: { req: pending.requestId },
+    },
+    executeDesktop(input) {
+      return client.rpc(desktopExecute, {
+        mode: input.mode ?? "remote_mount",
+        localSession: input.localSession,
+        localTargetCap: input.localTargetCap,
+        remoteHostId: input.remoteHostId,
+        remoteHostName: input.remoteHostName,
+        remoteHomePath: input.remoteHomePath,
+        sshTargetHint: input.sshTargetHint,
+        remotePath: input.remotePath,
+        remoteParentDir: input.remoteParentDir,
+        remoteFlavor: input.remoteFlavor ?? "posix",
+        remoteShellFlavor: input.remoteShellFlavor,
+        action: input.action,
+        preferredMappingId: input.preferredMappingId,
+        preferredLocalPath: input.preferredLocalPath,
+        terminalId: input.terminalId,
       });
-      return {
-        accepted: true,
-        status: "prompted",
-      };
-    });
-  }
+    },
+    discoverMounts(forceRefresh = false) {
+      return client.rpc(mountsDiscover, { forceRefresh });
+    },
+    listMappings() {
+      return client.rpc(mappingList, {});
+    },
+    saveMapping(expectedRevision, mapping) {
+      return client.rpc(mappingSave, { expectedRevision, mapping });
+    },
+  };
 
-  function useSyncDesktopReceiver(hostId: string) {
-    const devicePrefs = useSettings(deviceSettingsDefinition);
-    const handoffAllowed =
-      devicePrefs.status === "ready" && devicePrefs.values.enableSameWindowHandoff === true;
-    useEffect(() => {
-      sameWindowHandoffEnabled = handoffAllowed;
-    }, [handoffAllowed]);
-    useEffect(() => {
-      ensureLocalReceiverRegistered(hostId);
-    }, [hostId]);
-  }
+  const unregisterBridge = registerDesktopHostBridge(bridge);
+  // Warm desktop capabilities & connected host list immediately in background so first right-click is instant!
+  void bridge.refreshInfo();
 
-  function SidebarItem({ host, currentScreen, openScreen }: PluginSidebarItemProps) {
-    useSyncDesktopReceiver(host.id);
-    return (
-      <SidebarRow
-        icon={FILE_PORT_ICON}
-        active={currentScreen?.screenId === CONNECTIONS_SCREEN_ID}
-        onPress={() => openScreen({ screenId: CONNECTIONS_SCREEN_ID })}
-      />
-    );
+  function useBindBridgeIdentity(hostId: string, label: string) {
+    useEffect(() => {
+      boundHostId = hostId;
+      bridge.hostId = hostId;
+      bridge.label = label;
+      if (!bridge.cachedInfo) {
+        void bridge.refreshInfo();
+      }
+    }, [hostId, label]);
   }
 
   function BoundFilePortPanel(props: PluginWorkspacePanelProps) {
-    useSyncDesktopReceiver(props.host.id);
-    return <FilePortPanel {...props} openScreen={openScreenStable} />;
+    useBindBridgeIdentity(props.host.id, props.host.label);
+    const openSideEditor = useCallback(() => {
+      client.openPanel(EDITOR_PANEL_ID, {
+        workspaceId: props.workspaceId,
+        location: "workspace",
+      });
+    }, [props.workspaceId]);
+    return <FilePortPanel {...props} openSideEditor={openSideEditor} />;
   }
 
-  function BoundConnectionsScreen(props: PluginScreenProps) {
-    useSyncDesktopReceiver(props.host.id);
-    return <ConnectionsScreen {...props} />;
+  function BoundFilePortEditorPanel(props: PluginWorkspacePanelProps) {
+    useBindBridgeIdentity(props.host.id, props.host.label);
+    return <FilePortEditorPanel {...props} />;
   }
 
   const removers = [
@@ -120,15 +126,12 @@ export default function contribute(client: PluginClientContext) {
       locations: ["explorer", "workspace"],
       Component: BoundFilePortPanel,
     }),
-    client.addScreen({
-      id: CONNECTIONS_SCREEN_ID,
-      title: messages.message("app.connectionsTitle"),
-      Component: BoundConnectionsScreen,
-    }),
-    client.addSidebarHeaderItem({
-      id: "file-port-connections",
-      title: messages.message("app.sidebarConnections"),
-      Component: SidebarItem,
+    client.addWorkspacePanel({
+      id: EDITOR_PANEL_ID,
+      title: messages.message("app.editorTitle"),
+      icon: "FileCode2",
+      locations: ["workspace"],
+      Component: BoundFilePortEditorPanel,
     }),
     client.addSettingsScreen({
       id: SETTINGS_ID,
@@ -161,25 +164,13 @@ export default function contribute(client: PluginClientContext) {
         openPanel(PANEL_ID, { location: "explorer" });
       },
     }),
-    client.addCommandCenterItem({
-      id: "open-file-port-connections",
-      title: messages.message("app.openConnections"),
-      icon: "HardDrive",
-      context: "global",
-      keywords: ["fileport", "mount", "sshfs", "finder", "explorer", "terminal", "pairing", "挂载", "配对"],
-      onSelect({ openScreen }) {
-        openScreen({ screenId: CONNECTIONS_SCREEN_ID });
-      },
-    }),
   ];
 
   return async () => {
-    sameWindowHandoffEnabled = false;
-    unregisterReceiver?.();
-    unregisterReceiver = null;
-    if (activeHostId) {
-      disposeHostTransferQueue(activeHostId);
-      activeHostId = null;
+    unregisterBridge();
+    if (boundHostId) {
+      disposeHostTransferQueue(boundHostId);
+      boundHostId = null;
     }
     for (const remove of removers) await remove();
   };

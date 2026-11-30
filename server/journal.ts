@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, readdir, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import {
@@ -16,12 +16,19 @@ import {
   canonicalRequestHash,
   ensurePrivateDir,
   isInternalArtifactName,
+  isProcessAlive,
   KeyedMutex,
+  randomCap,
   readPrivateJson,
   safeTruncate,
+  withPrivateFileLock,
   writePrivateJsonAtomic,
 } from "./storage";
 import { hasUsableFileIdentity, isPathWithin } from "./roots";
+import { removeOwnedStageTree, unlinkIfOwned } from "./safe-remove";
+
+/** Module-level registry of live `OperationJournal` instances inside the current process. */
+const ACTIVE_JOURNAL_WORKERS = new Set<string>();
 
 export const ObjectIdentitySchema = z.strictObject({
   dev: z.string().min(1).max(64),
@@ -54,6 +61,8 @@ export const SingleItemEvidenceSchema = z.strictObject({
    * or `false` ALWAYS preserves durable user data (such as recoverable Trash payloads or live sources)!
    */
   stageDisposable: z.boolean().optional(),
+  /** Intended final POSIX permission mode to apply and verify on the published inode before settling. */
+  expectedFinalMode: z.number().int().min(0).max(0o7777).optional(),
   /** Stable per-item payload metadata used to reconstruct faithful typed batch results on recovery. */
   trashItem: TrashItemSchema.optional(),
   reclaimedBytes: z.number().int().nonnegative().optional(),
@@ -120,6 +129,9 @@ const JournalRecordV2Schema = z.strictObject({
   rawRequestHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   /** Canonical workspace root owning this operation (enforces workspace isolation in `op.status`). */
   ownerWorkspaceRoot: z.string().max(4096).optional(),
+  /** Live worker ownership metadata preventing sibling workers from recovering active `in_flight` ops. */
+  ownerPid: z.number().int().positive().optional(),
+  ownerWorkerId: z.string().min(1).max(64).optional(),
   state: z.enum(["in_flight", "settled"]),
   evidence: RecoveryEvidenceSchema.optional(),
   receipt: OperationReceiptSchema.optional(),
@@ -162,21 +174,88 @@ export async function readObjectIdentity(targetPath: string): Promise<ObjectIden
   }
 }
 
-async function readStatSnapshot(targetPath: string): Promise<StatSnapshot | null> {
+type StatInspection =
+  | { status: "ok"; snap: StatSnapshot }
+  | { status: "missing" }
+  | { status: "error"; code?: string; message: string };
+
+async function inspectStatSnapshot(targetPath: string): Promise<StatInspection> {
   try {
     const st = await lstat(targetPath, { bigint: true });
     return {
-      dev: String(st.dev),
-      ino: String(st.ino),
-      size: st.size,
-      mtimeNs: st.mtimeNs,
-      mode: Number(st.mode),
-      isFile: st.isFile(),
-      isDirectory: st.isDirectory(),
-      isSymbolicLink: st.isSymbolicLink(),
+      status: "ok",
+      snap: {
+        dev: String(st.dev),
+        ino: String(st.ino),
+        size: st.size,
+        mtimeNs: st.mtimeNs,
+        mode: Number(st.mode),
+        isFile: st.isFile(),
+        isDirectory: st.isDirectory(),
+        isSymbolicLink: st.isSymbolicLink(),
+      },
     };
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { status: "missing" };
+    return {
+      status: "error",
+      code,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function readStatSnapshot(targetPath: string): Promise<StatSnapshot | null> {
+  const res = await inspectStatSnapshot(targetPath);
+  return res.status === "ok" ? res.snap : null;
+}
+
+function isRecordOwnerAlive(rec: JournalRecord): boolean {
+  if (typeof rec.ownerPid !== "number") return false;
+  if (rec.ownerPid === process.pid) {
+    return typeof rec.ownerWorkerId === "string" && ACTIVE_JOURNAL_WORKERS.has(rec.ownerWorkerId);
+  }
+  return isProcessAlive(rec.ownerPid);
+}
+
+/**
+ * Applies and verifies intended final POSIX permissions on a published regular file inode
+ * without following symlinks, verifying `(dev, ino)` before `fchmod`.
+ */
+async function applyFinalModeInRecovery(
+  targetPath: string,
+  expectedSnap: StatSnapshot,
+  expectedFinalMode: number,
+): Promise<{ ok: boolean; reason?: string }> {
+  if (process.platform === "win32") return { ok: true };
+  let fd: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const flags =
+      constants.O_RDONLY |
+      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+      (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+    fd = await open(targetPath, flags);
+    const fdStat = await fd.stat({ bigint: true });
+    if (!fdStat.isFile() || String(fdStat.dev) !== expectedSnap.dev || String(fdStat.ino) !== expectedSnap.ino) {
+      return { ok: false, reason: "Published file identity changed before recovery permission finalization" };
+    }
+    const desired = expectedFinalMode & 0o7777;
+    if ((Number(fdStat.mode) & 0o7777) !== desired) {
+      await fd.chmod(desired);
+      const post = await fd.stat({ bigint: true });
+      if ((Number(post.mode) & 0o777) !== (desired & 0o777)) {
+        return {
+          ok: false,
+          reason: `Recovery permission finalization mismatch: expected ${(desired & 0o777).toString(8)}, got ${(Number(post.mode) & 0o777).toString(8)}`,
+        };
+      }
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  } finally {
+    if (fd) await fd.close().catch(() => {});
   }
 }
 
@@ -213,26 +292,56 @@ async function removeDisposableStageIfOwned(
   expectedIdentity: ObjectIdentity | undefined,
   stageDisposable: boolean | undefined,
   dataDir: string,
-): Promise<boolean> {
-  if (!isProvenDisposableStage(targetPath, expectedIdentity, stageDisposable, dataDir)) return false;
-  if (!targetPath || !expectedIdentity) return false;
-  const current = await readStatSnapshot(targetPath);
-  if (!current || current.isSymbolicLink || !sameIdentity(current, expectedIdentity)) return false;
+): Promise<{ cleaned: boolean; warning?: MutationConflict }> {
+  if (!isProvenDisposableStage(targetPath, expectedIdentity, stageDisposable, dataDir)) {
+    return { cleaned: false };
+  }
+  if (!targetPath || !expectedIdentity) return { cleaned: false };
+  const inspected = await inspectStatSnapshot(targetPath);
+  if (inspected.status === "missing") return { cleaned: true };
+  if (inspected.status === "error") {
+    return {
+      cleaned: false,
+      warning: makeConflict({
+        code: "partial_cleanup",
+        message: `Could not inspect disposable stage during recovery (${inspected.message}); preserved on disk`,
+      }),
+    };
+  }
+  const current = inspected.snap;
+  if (current.isSymbolicLink || !sameIdentity(current, expectedIdentity)) return { cleaned: false };
   try {
     if (current.isDirectory) {
-      await rm(targetPath, { recursive: true, force: false });
-    } else {
-      await unlink(targetPath);
+      // Mount-aware, identity-checked recursive removal (never crosses st_dev or Linux mountpoints!).
+      await removeOwnedStageTree(targetPath, expectedIdentity);
+      return { cleaned: true };
     }
-    return true;
-  } catch {
-    return false;
+    const res = await unlinkIfOwned(targetPath, BigInt(expectedIdentity.dev), BigInt(expectedIdentity.ino));
+    if (!res.unlinked) {
+      return {
+        cleaned: false,
+        warning: makeConflict({
+          code: "partial_cleanup",
+          message: res.reason ?? "Could not safely unlink disposable stage file during recovery",
+        }),
+      };
+    }
+    return { cleaned: true };
+  } catch (error) {
+    return {
+      cleaned: false,
+      warning: makeConflict({
+        code: "partial_cleanup",
+        message: `Preserved disposable stage after safe cleanup check failed: ${error instanceof Error ? error.message : String(error)}`,
+      }),
+    };
   }
 }
 
 /**
  * Disposes a displaced backup using the exact same non-recursive, revision-aware safety rules
  * as live disposal:
+ * - Distinguishes `ENOENT` from inspection errors (`EACCES`/`EIO`), NEVER treating an unreadable backup as disposed!
  * - Directory backup: MUST match `(dev, ino)` AND still be completely empty, removed strictly via `rmdir`.
  * - File backup: MUST match `(dev, ino)` AND exact recorded `backupExpectedRev`, removed via `unlink`.
  * - Never recursively deletes or swallows errors — returns explicit warning when preserved!
@@ -252,8 +361,18 @@ async function disposeBackupVerifiedInRecovery(
       }),
     };
   }
-  const snap = await readStatSnapshot(backupPath);
-  if (!snap) return { disposed: true };
+  const inspected = await inspectStatSnapshot(backupPath);
+  if (inspected.status === "missing") return { disposed: true };
+  if (inspected.status === "error") {
+    return {
+      disposed: false,
+      warning: makeConflict({
+        code: "partial_cleanup",
+        message: `Cannot inspect displaced backup during recovery (${inspected.message}); preserved on disk`,
+      }),
+    };
+  }
+  const snap = inspected.snap;
   if (snap.isSymbolicLink || !sameIdentity(snap, backupIdentity)) {
     return {
       disposed: false,
@@ -443,6 +562,8 @@ const BATCH_SCOPES = new Set(["trash.put", "trash.purge", "job.copy", "job.move"
 export class OperationJournal {
   private readonly dataDir: string;
   private readonly filePath: string;
+  private readonly lockPath: string;
+  readonly workerId: string;
   private readonly mutex = new KeyedMutex();
   private readonly records = new Map<string, JournalRecord>();
   private loadPromise: Promise<void> | null = null;
@@ -451,6 +572,13 @@ export class OperationJournal {
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.filePath = join(dataDir, "operation-journal.json");
+    this.lockPath = join(dataDir, ".operation-journal.lock");
+    this.workerId = randomCap().slice(0, 16);
+    ACTIVE_JOURNAL_WORKERS.add(this.workerId);
+  }
+
+  dispose(): void {
+    ACTIVE_JOURNAL_WORKERS.delete(this.workerId);
   }
 
   getIsolatedMalformedCount(): number {
@@ -479,17 +607,53 @@ export class OperationJournal {
       return { outcome: "failed", message: "Item had already failed prior to interruption", warnings };
     }
 
+    // 0. Trash permanent purge item: targetPath lives inside `<dataDir>/trash` with recorded reclaimedBytes.
+    //    Distinguishes verified ENOENT (purged) vs still-present (not purged) vs inspection error (indeterminate).
+    if (
+      ev?.phase === "cleanup" &&
+      ev.targetPath &&
+      typeof ev.reclaimedBytes === "number" &&
+      !ev.backupPath &&
+      isPathWithin(resolve(join(this.dataDir, "trash")), resolve(ev.targetPath))
+    ) {
+      const inspected = await inspectStatSnapshot(ev.targetPath);
+      if (inspected.status === "missing") {
+        return { outcome: "committed", message: "Verified trash item purged on disk during restart recovery", warnings };
+      }
+      if (inspected.status === "ok") {
+        return { outcome: "failed", message: "Trash item was not purged before interruption; still intact in trash", warnings };
+      }
+      warnings.push(
+        makeConflict({
+          code: "partial_cleanup",
+          message: `Could not inspect trash purge item during recovery: ${inspected.message}`,
+        }),
+      );
+      return { outcome: "indeterminate", message: warnings[0].message, warnings };
+    }
+
     // 1. Displaced backup reconciliation (covers BOTH pre-rename `backup_planned` AND post-rename!).
     if (ev?.backupPath && ev.targetPath) {
-      const bakSnap = await readStatSnapshot(ev.backupPath);
-      const tgtSnap = await readStatSnapshot(ev.targetPath);
+      const bakInspect = await inspectStatSnapshot(ev.backupPath);
+      const tgtInspect = await inspectStatSnapshot(ev.targetPath);
+      if (bakInspect.status === "error" || tgtInspect.status === "error") {
+        const errMsg =
+          bakInspect.status === "error"
+            ? `Cannot inspect displaced backup (${bakInspect.message})`
+            : `Cannot inspect target (${tgtInspect.status === "error" ? tgtInspect.message : "unknown"})`;
+        warnings.push(makeConflict({ code: "partial_cleanup", message: errMsg }));
+        return { outcome: "indeterminate", message: errMsg, warnings };
+      }
+      const bakSnap = bakInspect.status === "ok" ? bakInspect.snap : null;
+      const tgtSnap = tgtInspect.status === "ok" ? tgtInspect.snap : null;
       const bakOwned = sameIdentity(bakSnap, ev.backupIdentity);
 
       // Crash happened BEFORE rename(targetPath, backupPath): backup absent and target still has original identity!
       if (!bakSnap && tgtSnap && (ev.phase === "backup_planned" || ev.backupPlanned)) {
         const expectedOrig = ev.backupIdentity ?? ev.priorTargetIdentity;
         if (sameIdentity(tgtSnap, expectedOrig)) {
-          await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (stgClean.warning) warnings.push(stgClean.warning);
           return {
             outcome: "failed",
             message: "Interrupted before target displacement; original target untouched",
@@ -503,10 +667,10 @@ export class OperationJournal {
         if (restored) {
           // If an isolated live source was moved to stagePath (`stageDisposable: false`), restore it too!
           if (ev.stageDisposable === false && ev.sourcePath && ev.stagePath && ev.stageIdentity) {
-            const srcSnap = await readStatSnapshot(ev.sourcePath);
-            const stgSnap = await readStatSnapshot(ev.stagePath);
-            if (!srcSnap && stgSnap && sameIdentity(stgSnap, ev.stageIdentity)) {
-              const srcRestored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stgSnap);
+            const srcInspect = await inspectStatSnapshot(ev.sourcePath);
+            const stgInspect = await inspectStatSnapshot(ev.stagePath);
+            if (srcInspect.status === "missing" && stgInspect.status === "ok" && sameIdentity(stgInspect.snap, ev.stageIdentity)) {
+              const srcRestored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stgInspect.snap);
               if (!srcRestored) {
                 warnings.push(
                   makeConflict({
@@ -515,15 +679,23 @@ export class OperationJournal {
                   }),
                 );
               }
+            } else if (srcInspect.status === "error" || stgInspect.status === "error") {
+              warnings.push(
+                makeConflict({
+                  code: "partial_cleanup",
+                  message: "Could not verify isolated source state during recovery; preserved on disk",
+                }),
+              );
             }
           }
           // NEVER delete durable user data (only proven opt-in disposable temps with `stageDisposable === true`)!
-          await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (stgClean.warning) warnings.push(stgClean.warning);
           return {
             outcome: warnings.length > 0 ? "indeterminate" : "failed",
             message:
               warnings.length > 0
-                ? "Restored displaced target backup, but isolated source remains preserved on disk"
+                ? "Restored displaced target backup, but cleanup or isolated source restoration was incomplete"
                 : "Interrupted operation rolled back cleanly from backup after daemon restart",
             warnings,
           };
@@ -537,18 +709,31 @@ export class OperationJournal {
 
       if (bakOwned && tgtSnap) {
         const inPublishOrCleanup = ev.phase === "publishing" || ev.phase === "cleanup";
-        const matchedByStageInode = inPublishOrCleanup && sameIdentity(tgtSnap, ev.stageIdentity);
-        let matchedByNewDigest = false;
-        if (
-          !matchedByStageInode &&
+        // STRICT publication proof: NEVER delete a displaced original based solely on matching SHA-256
+        // bytes (a competing editor could have written identical bytes while FilePort never published!).
+        // Require the target inode on disk to match the recorded staged object identity!
+        const matchedByStageInode =
           inPublishOrCleanup &&
-          ev.expectedSha256 &&
-          tgtSnap.isFile &&
-          (ev.priorTargetIdentity ? !sameIdentity(tgtSnap, ev.priorTargetIdentity) : ev.priorTargetRev === null)
-        ) {
-          matchedByNewDigest = (await sha256OfFile(ev.targetPath)) === ev.expectedSha256;
-        }
-        if (matchedByStageInode || matchedByNewDigest) {
+          sameIdentity(tgtSnap, ev.stageIdentity) &&
+          (!ev.expectedSha256 || (tgtSnap.isFile && (await sha256OfFile(ev.targetPath)) === ev.expectedSha256));
+        if (matchedByStageInode) {
+          // Apply & verify intended final POSIX mode BEFORE disposing the backup!
+          if (ev.expectedFinalMode !== undefined && process.platform !== "win32" && tgtSnap.isFile) {
+            const modeApplied = await applyFinalModeInRecovery(ev.targetPath, tgtSnap, ev.expectedFinalMode);
+            if (!modeApplied.ok) {
+              warnings.push(
+                makeConflict({
+                  code: "partial_cleanup",
+                  message: modeApplied.reason ?? "Could not finalize file permissions during recovery; backup preserved",
+                }),
+              );
+              return {
+                outcome: "indeterminate",
+                message: "Published target verified, but final permissions could not be applied; displaced backup preserved",
+                warnings,
+              };
+            }
+          }
           const disp = await disposeBackupVerifiedInRecovery(
             ev.backupPath,
             ev.backupIdentity,
@@ -558,18 +743,20 @@ export class OperationJournal {
           if (!disp.disposed && disp.warning) {
             warnings.push(disp.warning);
           }
-          await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (stgClean.warning) warnings.push(stgClean.warning);
           return {
-            outcome: disp.disposed ? "committed" : "indeterminate",
-            message: disp.disposed
-              ? "Verified committed target identity on disk during restart recovery"
-              : "Committed target verified, but displaced backup was preserved because safe disposal verification failed",
+            outcome: disp.disposed && !stgClean.warning ? "committed" : "indeterminate",
+            message:
+              disp.disposed && !stgClean.warning
+                ? "Verified committed target identity on disk during restart recovery"
+                : "Committed target verified, but displaced backup or temp cleanup requires inspection",
             warnings,
           };
         }
         return {
           outcome: "indeterminate",
-          message: "Interrupted operation left both target and backup; verify target and preserved backup",
+          message: "Interrupted operation left both target and backup without matching published inode; verify target and preserved backup",
           warnings,
         };
       }
@@ -577,17 +764,22 @@ export class OperationJournal {
 
     // 2. Crash before publication even started (`phase === "staging"`): requires concrete targetPath proof.
     if (ev?.phase === "staging" && ev.targetPath) {
-      const tgtSnap = await readStatSnapshot(ev.targetPath);
+      const tgtInspect = await inspectStatSnapshot(ev.targetPath);
+      if (tgtInspect.status === "error") {
+        warnings.push(makeConflict({ code: "partial_cleanup", message: `Cannot inspect target during staging recovery: ${tgtInspect.message}` }));
+        return { outcome: "indeterminate", message: warnings[0].message, warnings };
+      }
+      const tgtSnap = tgtInspect.status === "ok" ? tgtInspect.snap : null;
       const targetUntouched =
         (ev.priorTargetRev === null && tgtSnap === null) ||
         sameIdentity(tgtSnap, ev.priorTargetIdentity);
       if (targetUntouched) {
         // Restore isolated live source if it was moved out of sourcePath prior to publish.
         if (ev.stageDisposable === false && ev.sourcePath && ev.stagePath && ev.stageIdentity) {
-          const srcSnap = await readStatSnapshot(ev.sourcePath);
-          const stgSnap = await readStatSnapshot(ev.stagePath);
-          if (!srcSnap && stgSnap && sameIdentity(stgSnap, ev.stageIdentity)) {
-            const restored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stgSnap);
+          const srcInspect = await inspectStatSnapshot(ev.sourcePath);
+          const stgInspect = await inspectStatSnapshot(ev.stagePath);
+          if (srcInspect.status === "missing" && stgInspect.status === "ok" && sameIdentity(stgInspect.snap, ev.stageIdentity)) {
+            const restored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stgInspect.snap);
             if (!restored) {
               return {
                 outcome: "indeterminate",
@@ -597,10 +789,13 @@ export class OperationJournal {
             }
           }
         }
-        await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+        const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+        if (stgClean.warning) warnings.push(stgClean.warning);
         return {
-          outcome: "failed",
-          message: "Operation interrupted during staging before publication",
+          outcome: stgClean.warning ? "indeterminate" : "failed",
+          message: stgClean.warning
+            ? "Operation interrupted during staging, but temporary stage cleanup failed"
+            : "Operation interrupted during staging before publication",
           warnings,
         };
       }
@@ -609,15 +804,23 @@ export class OperationJournal {
     // 3. Publication/cleanup phase without backup: require proof that target is OUR published object,
     //    NEVER trusting a matching SHA-256 on an already-existing identical file!
     if (ev?.targetPath && (ev.phase === "publishing" || ev.phase === "cleanup")) {
-      const tgtSnap = await readStatSnapshot(ev.targetPath);
+      const tgtInspect = await inspectStatSnapshot(ev.targetPath);
+      if (tgtInspect.status === "error") {
+        warnings.push(makeConflict({ code: "partial_cleanup", message: `Cannot inspect published target during recovery: ${tgtInspect.message}` }));
+        return { outcome: "indeterminate", message: warnings[0].message, warnings };
+      }
+      const tgtSnap = tgtInspect.status === "ok" ? tgtInspect.snap : null;
       if (tgtSnap) {
         const matchedStageInode =
           sameIdentity(tgtSnap, ev.stageIdentity) &&
           (!ev.expectedSha256 || (tgtSnap.isFile && (await sha256OfFile(ev.targetPath)) === ev.expectedSha256));
 
-        const stageGone = !ev.stagePath || (await readStatSnapshot(ev.stagePath)) === null;
+        const stageInspect = ev.stagePath ? await inspectStatSnapshot(ev.stagePath) : { status: "missing" as const };
+        const stageGone = stageInspect.status === "missing";
+        // Only fall back to digest-only absent-prior match for legacy records lacking `stageIdentity`!
         const matchedNewAbsentTarget =
           !matchedStageInode &&
+          !ev.stageIdentity &&
           ev.priorTargetRev === null &&
           Boolean(ev.expectedSha256) &&
           tgtSnap.isFile &&
@@ -625,20 +828,39 @@ export class OperationJournal {
           (await sha256OfFile(ev.targetPath)) === ev.expectedSha256;
 
         if (matchedStageInode || matchedNewAbsentTarget) {
-          await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (ev.expectedFinalMode !== undefined && process.platform !== "win32" && tgtSnap.isFile) {
+            const modeApplied = await applyFinalModeInRecovery(ev.targetPath, tgtSnap, ev.expectedFinalMode);
+            if (!modeApplied.ok) {
+              warnings.push(
+                makeConflict({
+                  code: "partial_cleanup",
+                  message: modeApplied.reason ?? "Could not finalize file permissions during recovery",
+                }),
+              );
+              return {
+                outcome: "indeterminate",
+                message: "Published target verified, but final permissions could not be applied during recovery",
+                warnings,
+              };
+            }
+          }
+          const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (stgClean.warning) warnings.push(stgClean.warning);
           return {
-            outcome: "committed",
-            message: "Verified published target identity on disk during restart recovery",
+            outcome: stgClean.warning ? "indeterminate" : "committed",
+            message: stgClean.warning
+              ? "Verified published target, but temporary stage cleanup failed"
+              : "Verified published target identity on disk during restart recovery",
             warnings,
           };
         }
       } else if (ev.priorTargetRev === null && ev.stagePath && ev.stageIdentity) {
-        const stageSnap = await readStatSnapshot(ev.stagePath);
-        if (sameIdentity(stageSnap, ev.stageIdentity)) {
-          if (ev.stageDisposable === false && ev.sourcePath && stageSnap) {
-            const srcSnap = await readStatSnapshot(ev.sourcePath);
-            if (!srcSnap) {
-              const restored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stageSnap);
+        const stageInspect = await inspectStatSnapshot(ev.stagePath);
+        if (stageInspect.status === "ok" && sameIdentity(stageInspect.snap, ev.stageIdentity)) {
+          if (ev.stageDisposable === false && ev.sourcePath) {
+            const srcInspect = await inspectStatSnapshot(ev.sourcePath);
+            if (srcInspect.status === "missing") {
+              const restored = await restoreBackupExclusive(ev.stagePath, ev.sourcePath, stageInspect.snap);
               if (!restored) {
                 return {
                   outcome: "indeterminate",
@@ -648,10 +870,13 @@ export class OperationJournal {
               }
             }
           }
-          await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          const stgClean = await removeDisposableStageIfOwned(ev.stagePath, ev.stageIdentity, ev.stageDisposable, this.dataDir);
+          if (stgClean.warning) warnings.push(stgClean.warning);
           return {
-            outcome: "failed",
-            message: "Interrupted before target publication; preserved durable state and cleaned disposable temp",
+            outcome: stgClean.warning ? "indeterminate" : "failed",
+            message: stgClean.warning
+              ? "Interrupted before publication, but disposable stage cleanup failed"
+              : "Interrupted before target publication; preserved durable state and cleaned disposable temp",
             warnings,
           };
         }
@@ -745,6 +970,44 @@ export class OperationJournal {
             reconstructedResultData = { ...rec.resultData, jobResult: { committedPaths: paths, conflicts: [] } };
           }
         }
+      } else if (committedCount > 0) {
+        // Carry partial applied batch outcomes faithfully through replay alongside indeterminate status!
+        if (rec.scope === "trash.put") {
+          const trashed = committedItems.map((i) => i.trashItem).filter((t): t is NonNullable<typeof t> => Boolean(t));
+          if (trashed.length > 0) {
+            reconstructedResultData = {
+              ...rec.resultData,
+              trashPut: {
+                trashed,
+                conflicts: warnings.length > 0 ? warnings.slice(0, 16) : [makeConflict({ code: "partial_cleanup", message })],
+              },
+            };
+          }
+        } else if (rec.scope === "trash.purge") {
+          const reclaimedBytes = committedItems.reduce((sum, i) => sum + (i.reclaimedBytes ?? 0), 0);
+          reconstructedResultData = {
+            ...rec.resultData,
+            trashPurge: {
+              purgedCount: committedCount,
+              reclaimedBytes,
+              hasMore: failedCount > 0 || indeterminateCount > 0,
+              remainingCount: failedCount + indeterminateCount,
+            },
+          };
+        } else if (rec.scope === "job.copy" || rec.scope === "job.move") {
+          const paths = committedItems
+            .map((i) => i.publishedPath ?? i.targetPath)
+            .filter((p): p is string => Boolean(p));
+          if (paths.length > 0) {
+            reconstructedResultData = {
+              ...rec.resultData,
+              jobResult: {
+                committedPaths: paths,
+                conflicts: warnings.length > 0 ? warnings.slice(0, 16) : [makeConflict({ code: "partial_cleanup", message })],
+              },
+            };
+          }
+        }
       }
 
       return validateJournalRecord({
@@ -771,11 +1034,25 @@ export class OperationJournal {
           ...(single.warnings.length > 0 ? { warnings: single.warnings.slice(0, 16) } : {}),
         },
       };
+    } else if (single.outcome === "committed" && rec.scope === "upload" && ev?.targetPath && ev.expectedSha256) {
+      const pubPath = ev.publishedPath ?? ev.targetPath;
+      const st = await readStatSnapshot(pubPath);
+      if (st?.isFile) {
+        reconstructedSingleResult = {
+          ...rec.resultData,
+          uploadDigest: {
+            size: Number(st.size),
+            sha256: ev.expectedSha256,
+            publishedPath: pubPath,
+          },
+        };
+      }
     }
     return validateJournalRecord({
       ...rec,
       state: "settled",
       ...(reconstructedSingleResult ? { resultData: reconstructedSingleResult } : {}),
+      ...(ev ? { evidence: { ...ev, ...(single.outcome === "committed" && ev.targetPath ? { publishedPath: ev.publishedPath ?? ev.targetPath } : {}) } } : {}),
       receipt: {
         op: rec.op,
         status: single.outcome,
@@ -786,13 +1063,16 @@ export class OperationJournal {
     });
   }
 
-  private async loadInternal(): Promise<void> {
-    // Establish private-store trust BEFORE reading or acting on recovery evidence!
-    await ensurePrivateDir(this.dataDir);
-    // Propagate I/O or JSON syntax failures (readPrivateJson returns null ONLY for ENOENT).
+  private async readRecordsFromDiskUnlocked(): Promise<{
+    records: Map<string, JournalRecord>;
+    legacyUpgrade: boolean;
+    malformedCount: number;
+  }> {
     const raw = await readPrivateJson<unknown>(this.filePath);
-    if (raw === null) return;
-
+    const loaded = new Map<string, JournalRecord>();
+    if (raw === null) {
+      return { records: loaded, legacyUpgrade: false, malformedCount: 0 };
+    }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("Persisted operation-journal.json has invalid envelope; refusing to overwrite");
     }
@@ -800,24 +1080,20 @@ export class OperationJournal {
     if ((envelope.version !== 2 && envelope.version !== 1) || !Array.isArray(envelope.records)) {
       throw new Error("Persisted operation-journal.json has unsupported version or records list");
     }
-
-    const loadedRecords: JournalRecord[] = [];
-    let dirty = envelope.version === 1;
-
+    let malformedCount = 0;
     for (const item of envelope.records) {
       if (envelope.version === 2) {
         const parsed = JournalRecordV2Schema.safeParse(item);
         if (parsed.success) {
-          loadedRecords.push(parsed.data);
+          loaded.set(parsed.data.op, parsed.data);
         } else {
-          this.isolatedMalformedRecords += 1;
-          dirty = true;
+          malformedCount += 1;
         }
       } else {
         const parsed = JournalRecordLegacyV1Schema.safeParse(item);
         if (parsed.success) {
           const r = parsed.data;
-          loadedRecords.push({
+          loaded.set(r.op, {
             op: r.op,
             scope: r.scope ?? "legacy",
             requestHash: r.requestHash,
@@ -826,29 +1102,70 @@ export class OperationJournal {
             recordedAtMs: r.recordedAtMs,
           });
         } else {
-          this.isolatedMalformedRecords += 1;
-          dirty = true;
+          malformedCount += 1;
         }
       }
     }
+    return { records: loaded, legacyUpgrade: envelope.version === 1, malformedCount };
+  }
 
-    const cutoff = Date.now() - RECORD_TTL_MS;
-    for (const rec of loadedRecords) {
-      if (rec.recordedAtMs < cutoff && rec.state === "settled") {
-        dirty = true;
-        continue;
+  private async loadInternal(): Promise<void> {
+    // Establish private-store trust BEFORE reading or acting on recovery evidence!
+    await ensurePrivateDir(this.dataDir);
+    // Serialize startup recovery & merge across live workers/processes using an exclusive lockfile!
+    await withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_JOURNAL_WORKERS, async () => {
+      const { records: diskMap, legacyUpgrade, malformedCount } = await this.readRecordsFromDiskUnlocked();
+      this.isolatedMalformedRecords += malformedCount;
+      let dirty = legacyUpgrade || malformedCount > 0;
+
+      const cutoff = Date.now() - RECORD_TTL_MS;
+      const merged = new Map<string, JournalRecord>();
+      for (const rec of diskMap.values()) {
+        if (rec.recordedAtMs < cutoff && rec.state === "settled") {
+          dirty = true;
+          continue;
+        }
+        if (rec.state === "in_flight") {
+          // NEVER reconcile another live worker's active `in_flight` operation!
+          if (isRecordOwnerAlive(rec)) {
+            merged.set(rec.op, rec);
+            continue;
+          }
+          const reconciled = await this.reconcileInterruptedRecord(rec);
+          merged.set(reconciled.op, reconciled);
+          dirty = true;
+        } else {
+          merged.set(rec.op, rec);
+        }
       }
-      if (rec.state === "in_flight") {
-        const reconciled = await this.reconcileInterruptedRecord(rec);
-        this.records.set(reconciled.op, reconciled);
-        dirty = true;
-      } else {
-        this.records.set(rec.op, rec);
+      if (dirty) {
+        const serialized = [...merged.values()].map((rec) => validateJournalRecord(rec));
+        await writePrivateJsonAtomic(this.filePath, {
+          version: 2 as const,
+          records: serialized,
+        });
       }
+      this.records.clear();
+      for (const [k, v] of merged) {
+        this.records.set(k, v);
+      }
+    });
+  }
+
+  private async refreshRecordIfNeeded(op: string): Promise<JournalRecord | undefined> {
+    const local = this.records.get(op);
+    if (local && local.state === "settled") return local;
+    try {
+      const { records: diskMap } = await this.readRecordsFromDiskUnlocked();
+      const fresh = diskMap.get(op);
+      if (fresh) {
+        this.records.set(op, fresh);
+        return fresh;
+      }
+    } catch {
+      // Fall back to in-memory cache if read fails transiently.
     }
-    if (dirty) {
-      await this.persistMap(this.records);
-    }
+    return local;
   }
 
   hashRequest(scope: string, payload: unknown): string {
@@ -875,7 +1192,7 @@ export class OperationJournal {
     targetPath?: string;
   } | null> {
     await this.ensureLoaded();
-    const record = this.records.get(op);
+    const record = await this.refreshRecordIfNeeded(op);
     if (!record) return null;
     if (!record.ownerWorkspaceRoot || record.ownerWorkspaceRoot !== ownerWorkspaceRoot) {
       return null;
@@ -912,7 +1229,7 @@ export class OperationJournal {
     expectedRequestHash?: string,
   ): Promise<{ receipt: OperationReceipt; resultData?: JournalResultData } | null> {
     await this.ensureLoaded();
-    const record = this.records.get(op);
+    const record = await this.refreshRecordIfNeeded(op);
     if (!record) return null;
     if (expectedRequestHash && record.requestHash !== expectedRequestHash) {
       throw new Error(`Operation ID ${op} was already used with a different request payload`);
@@ -940,7 +1257,7 @@ export class OperationJournal {
     resultData?: JournalResultData;
   } | null> {
     await this.ensureLoaded();
-    const record = this.records.get(op);
+    const record = await this.refreshRecordIfNeeded(op);
     if (!record || record.state !== "settled" || !record.receipt) return null;
     if (record.scope !== expectedScope) {
       throw new Error(`Operation ID ${op} was already used for a different operation (${record.scope})`);
@@ -977,31 +1294,27 @@ export class OperationJournal {
     return next;
   }
 
-  /** Persists a candidate map BEFORE mutating `this.records`, keeping memory transactional on disk failure. */
+  /**
+   * Transactional cross-worker read-modify-write update under exclusive lockfile so concurrent
+   * workers sharing a dataDir NEVER overwrite each other's receipts or live `in_flight` intents!
+   */
   private async commitRecordTransactional(record: JournalRecord, shouldPrune = false): Promise<void> {
     const validated = validateJournalRecord(record);
     await this.mutex.run("persist", async () => {
-      const candidate = new Map(this.records);
-      candidate.set(validated.op, validated);
-      const finalMap = shouldPrune ? this.buildPrunedCopy(candidate) : candidate;
-      const serialized = [...finalMap.values()].map((rec) => validateJournalRecord(rec));
-      await writePrivateJsonAtomic(this.filePath, {
-        version: 2 as const,
-        records: serialized,
-      });
-      this.records.clear();
-      for (const [k, v] of finalMap) {
-        this.records.set(k, v);
-      }
-    });
-  }
-
-  private async persistMap(map: Map<string, JournalRecord>): Promise<void> {
-    await this.mutex.run("persist", async () => {
-      const serialized = [...map.values()].map((rec) => validateJournalRecord(rec));
-      await writePrivateJsonAtomic(this.filePath, {
-        version: 2 as const,
-        records: serialized,
+      await withPrivateFileLock(this.lockPath, this.workerId, ACTIVE_JOURNAL_WORKERS, async () => {
+        const { records: diskMap } = await this.readRecordsFromDiskUnlocked();
+        const candidate = new Map(diskMap);
+        candidate.set(validated.op, validated);
+        const finalMap = shouldPrune ? this.buildPrunedCopy(candidate) : candidate;
+        const serialized = [...finalMap.values()].map((rec) => validateJournalRecord(rec));
+        await writePrivateJsonAtomic(this.filePath, {
+          version: 2 as const,
+          records: serialized,
+        });
+        this.records.clear();
+        for (const [k, v] of finalMap) {
+          this.records.set(k, v);
+        }
       });
     });
   }
@@ -1020,7 +1333,7 @@ export class OperationJournal {
     const requestHash = this.hashRequest(scope, payload);
     return this.mutex.run(`op:${op}`, async () => {
       await this.ensureLoaded();
-      const existing = this.records.get(op);
+      const existing = await this.refreshRecordIfNeeded(op);
       if (existing) {
         if (existing.requestHash !== requestHash) {
           throw new Error(`Operation ID ${op} was already used with a different request payload`);
@@ -1037,6 +1350,8 @@ export class OperationJournal {
         requestHash,
         ...(options?.rawRequestHash ? { rawRequestHash: options.rawRequestHash } : {}),
         ...(options?.ownerWorkspaceRoot ? { ownerWorkspaceRoot: options.ownerWorkspaceRoot } : {}),
+        ownerPid: process.pid,
+        ownerWorkerId: this.workerId,
         state: "in_flight",
         evidence: initialEvidence,
         recordedAtMs: Date.now(),
@@ -1175,7 +1490,7 @@ export class OperationJournal {
   ): Promise<{ alreadySettled: OperationReceipt | null; resultData?: JournalResultData }> {
     return this.mutex.run(`op:${op}`, async () => {
       await this.ensureLoaded();
-      const existing = this.records.get(op);
+      const existing = await this.refreshRecordIfNeeded(op);
       if (existing) {
         if (existing.requestHash !== requestHash) {
           throw new Error(`Operation ID ${op} was already used with a different request payload`);
@@ -1191,6 +1506,8 @@ export class OperationJournal {
         requestHash,
         ...(options?.rawRequestHash ? { rawRequestHash: options.rawRequestHash } : {}),
         ...(options?.ownerWorkspaceRoot ? { ownerWorkspaceRoot: options.ownerWorkspaceRoot } : {}),
+        ownerPid: process.pid,
+        ownerWorkerId: this.workerId,
         state: "in_flight",
         evidence,
         recordedAtMs: Date.now(),

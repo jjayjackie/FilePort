@@ -584,6 +584,49 @@ export async function launchRevealInFileManager(
 }
 
 /**
+ * Opens a verified local file or folder with the operating system's registered default application
+ * using argv-only trusted absolute executable paths (zero shell interpretation).
+ */
+export async function launchOpenWithDefaultApp(
+  env: DesktopLaunchEnvironment,
+  localPath: string,
+): Promise<{ targetLabel: string }> {
+  if (!env.hasGuiSession()) {
+    throw new Error("No interactive desktop GUI session is available on this host");
+  }
+  const absPath = env.platform === "win32" ? localPath : resolve(localPath);
+
+  if (env.platform === "darwin") {
+    await env.exec({ command: "/usr/bin/open", args: ["--", absPath], detached: true });
+    return { targetLabel: "Default App" };
+  }
+
+  if (env.platform === "win32") {
+    const explorerPath =
+      (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
+      defaultTrustedWindowsPath("explorer.exe");
+    await env.exec({ command: explorerPath, args: [absPath], detached: true });
+    return { targetLabel: "Default App" };
+  }
+
+  if (env.platform === "linux") {
+    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", dirname(absPath));
+    if (xdgOpenPath) {
+      await env.exec({ command: xdgOpenPath, args: [absPath], detached: true });
+      return { targetLabel: "Default App" };
+    }
+    const gioPath = await resolvePosixExecForEnv(env, "gio", dirname(absPath));
+    if (gioPath) {
+      await env.exec({ command: gioPath, args: ["open", absPath], detached: true });
+      return { targetLabel: "Default App" };
+    }
+    throw new Error("Neither xdg-open nor gio is available in trusted absolute PATH locations");
+  }
+
+  throw new Error(`Default app open is not supported on platform: ${env.platform}`);
+}
+
+/**
  * Opens an allowlisted native OS terminal at the verified local directory,
  * always executing the exact verified absolute executable path outside `localDir`.
  */

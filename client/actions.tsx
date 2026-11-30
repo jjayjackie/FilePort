@@ -64,6 +64,8 @@ export async function pollPendingOperationReceipt(
   callOpStatus: (input: { session: string; op: string }) => Promise<{
     found: boolean;
     receipt?: import("../shared/schemas").OperationReceipt;
+    trashPut?: { trashed: TrashItem[]; conflicts: MutationConflict[] };
+    trashPurge?: { purgedCount: number; reclaimedBytes: number; hasMore?: boolean; remainingCount?: number };
   }>,
   session: string,
   op: string,

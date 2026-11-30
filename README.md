@@ -4,7 +4,7 @@
 
 # FilePort
 
-**Browse workspace and parent directories, drag-and-drop files to SSH/remote hosts, and confirm mapped desktop file-manager & terminal actions from [Paseo](https://paseo.sh).**
+**VS Code-style File Explorer for [Paseo](https://paseo.sh): zero-pairing right-click menu, parent directory navigation, direct side editor & diff, drag-and-drop SSH uploads, and 1-click Reveal in File Explorer / Finder & Terminal.**
 
 English · [简体中文](./README.zh-CN.md)
 
@@ -15,7 +15,7 @@ English · [简体中文](./README.zh-CN.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/explorer-en-dark.png">
-  <img alt="FilePort Explorer sidebar and wide inspector showing clickable parent breadcrumbs, action menu modal, inspector preview, and chunked upload transfer bar" src="./assets/screenshots/explorer-en-light.png" width="100%">
+  <img alt="FilePort VS Code-style Explorer sidebar with floating right-click context menu, parent breadcrumbs, and direct side editor tab" src="./assets/screenshots/explorer-en-light.png" width="100%">
 </picture>
 
 <sub>Preview with synthetic sample data.</sub>
@@ -24,51 +24,44 @@ English · [简体中文](./README.zh-CN.md)
 
 ## Features
 
-- ⬆️ **Parent directory & multi-root navigation**: step above the workspace root with **Up**, `..`, individual clickable breadcrumb segments, Back/Forward history, and Workspace / Home / Authorized Roots / consent-aware Recent Directories quick jumps — backed by explicit session-scoped or revocable read-only / read-write root grants.
-- 📥 **Desktop-to-SSH drag-and-drop uploads**: drop files or nested folders (including empty directories and folders with >100 items, targeting the hovered folder or current directory) or paste files directly into a remote Paseo host over Paseo's existing plugin RPC connection — no SSHFS mount or second SSH login required. Uses 256 KiB binary `Uint8Array` frames with automatic 192 KiB canonical base64 fallback, incremental SHA-256 verification, atomic no-replace staging, mode-preserving replacement, and non-blocking `Skip` / `Keep both` / `Replace` conflict resolution.
-- 📤 **Asynchronous file & folder downloads**: prepare file downloads and POSIX `ustar` `.tar` folder archives in cancellable background jobs (`download.prepare`), acquiring the browser File System Access save handle on the click gesture (with bounded 32 MiB Blob fallback).
-- 🖥️ **SSH mount detection & confirmed desktop actions**: pair your local desktop Paseo daemon using an isolated owner-only local verification file (`pairing-code-<id>.txt`, keeping the client HMAC secret strictly in memory for the window session), discover active **SSHFS / macFUSE / Fuse-T / GVFS SFTP / SMB / NFS / SSHFS-Win** mounts, manage persistent remote-to-local prefix mappings (with in-place editing and desktop-controlled remote SSH shell flavor defaulting to plain `ssh -t` until explicitly marked POSIX), and trigger **Show in Finder / File Explorer / Files**, **Open in Native Terminal**, or **Open SSH Terminal** — always requiring local confirmation on the desktop host and revalidating the covering live mount on the final target path (including Linux `/proc/self/mountinfo` kernel mount IDs and live mount-table + target filesystem device identity on macOS/Windows), mapping revision, and canonical mapped-prefix containment immediately before launch.
-- 🐚 **Paseo integrated terminal at exact directory**: open and focus a Paseo terminal at the selected directory (or file's parent, including recursive search hits) on the active host.
-- 🗂️ **Complete industrial file workbench**: inline `/` filter, bounded cancellable paginated recursive filename search, bounded text/hex preview + safely escaped Paseo workspace `<Markdown>` file links, create/rename/duplicate/cut/copy/paste, workspace-isolated per-host recoverable trash with alternate restore targets and two-step permanent purge, full keyboard navigation, and responsive layouts from narrow 240 pt Explorer docks to wide desktop panes.
-- 🌐 **Bilingual & theme-native**: English and Simplified Chinese (`en` / `zh-CN`) following Paseo's app locale, built strictly with Paseo light/dark theme tokens.
+- 🖱️ **VS Code-style floating right-click menu (zero modals, zero pairing)**: right-click any file, folder, or empty space to open a crisp anchored popover menu right at the pointer with right-aligned keyboard shortcuts (`Ctrl+Enter`, `Shift+Alt+R`, `Ctrl+X/C/V`, `Shift+Alt+C`, `F2`, `Del`, `Shift+Del`) — **Open to the Side**, **Open With…**, **Reveal in File Explorer / Finder**, **Open in Integrated Terminal**, **Open in External Terminal**, **Select for Compare / Compare with Selected**, **Cut / Copy / Paste**, **Download…**, **Copy Path / Relative Path**, **Rename…**, **Move to Trash**, and **Delete Permanently**.
+- ⚡ **Zero-pairing 1-click desktop & SSH mount integration**: works immediately out of the box on local workspaces AND mounted SSH workspaces. FilePort automatically detects your local GUI Paseo daemon in the same window and matches active **SSHFS / macFUSE / FUSE-T / WinFsp / GVFS SFTP / SMB / NFS** mounts (including `~/.ssh/config` aliases and home-relative mounts) with live mount-table & canonical prefix verification — no pairing codes, no screen switching, no confirmation jumps. If an SSH host isn't mounted yet, an inline quick-bind dialog lets you pick a local mount right inside the Explorer.
+- 📝 **Direct 1-click side editor & file compare**: double-clicking a file or choosing **Open to the Side** opens it straight in Paseo's workspace side tab (including files in parent directories above the workspace root!) with inline text editing & atomic save, Text/Hex toggle, and **Select for Compare** unified diff view.
+- ⬆️ **Expandable file tree & parent directory navigation**: expand/collapse folders inline, rename or create files/folders inline without modal dialogs, and step above the workspace root via **Up**, `..`, clickable breadcrumb segments, Back/Forward history, and authorized roots.
+- 📥 **Desktop-to-SSH drag-and-drop uploads & downloads**: drag files or nested folders (preserving empty directories and >100-item folders, targeting hovered folders or the current directory) or paste directly to remote SSH hosts over Paseo RPC using 256 KiB binary chunks (192 KiB base64 fallback), SHA-256 verification, atomic staging, and non-blocking conflict resolution. Download individual files or POSIX `.tar` folder archives via cancellable background jobs.
+- 🐚 **Integrated & external terminals at exact directory**: open and focus Paseo's integrated terminal or your native OS / SSH terminal directly at any selected folder (or file's parent directory).
+- 🌐 **Bilingual & theme-native**: English and Simplified Chinese (`en` / `zh-CN`) following Paseo's locale, styled strictly with Paseo light/dark theme tokens.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  UI["FilePort Panel<br/>(Explorer / Workspace)"] -- "Binary / Base64 RPC<br/>(256 KiB / 192 KiB chunks)" --> R["Remote Paseo Host (R)<br/>grants · fs · transfers · trash"]
-  UI -- "Prompt-only handoff<br/>or locator to Connections" --> L["Local Desktop Host (L)<br/>local file pairing · mounts · mappings"]
-  L -- "argv-only execFile / detached spawn<br/>(confirmed single-use token)" --> OS["Finder / Explorer / Files<br/>Native & SSH Terminals"]
+  UI["FilePort Explorer & Side Editor<br/>(Floating Context Menu · Tree · Diff)"] -- "Binary / Base64 RPC<br/>(256 KiB / 192 KiB chunks)" --> R["Active Paseo Host (Local or SSH)<br/>grants · fs · editor · transfers · trash"]
+  UI -- "Zero-pairing in-window bridge<br/>(desktop.info · desktop.execute)" --> L["Local Desktop Host (Auto-detected)<br/>~/.ssh/config · live mounts · mappings"]
+  L -- "argv-only execFile / detached spawn<br/>(live mount & canonical containment check)" --> OS["Finder / File Explorer / Default App<br/>External & SSH Terminals"]
 ```
 
 ## Platform & capability matrix
 
 | Capability | Desktop / Web (Local Host) | Desktop / Web (Remote SSH Host) | Mobile (iOS / Android) |
 | --- | --- | --- | --- |
-| Parent navigation & explicit root grants | Full | Full | Full |
-| Create / rename / copy / move / trash / search | Full | Full | Full |
-| Open in Paseo Terminal at directory | Full | Full | Full |
-| Drag-and-drop & picker upload / download | Full | Full | View & manage server files only |
-| Show in Finder / File Explorer / Files | Direct (paired desktop daemon) | Prompt-confirmed handoff to paired desktop host L | Manual locator handoff |
-| Open in Native / SSH Terminal | Direct (paired desktop daemon) | Prompt-confirmed mapped dir or `ssh -t` on desktop host L | Manual locator handoff |
+| Expandable tree, parent navigation & inline rename/create | Full | Full | Full |
+| Direct side editor, atomic save & file compare diff | Full | Full | Full |
+| Open in Integrated Terminal at directory | Full | Full | Full |
+| Drag-and-drop & picker upload / `.tar` download | Full | Full | View & manage server files |
+| Reveal in Finder / File Explorer & Open With… | 1-click direct (zero pairing) | 1-click auto-matched local mount (zero pairing) | — |
+| Open in External Terminal | 1-click native terminal | 1-click mounted dir or native `ssh -t` | — |
 
 ## Install
 
-Requires Paseo **0.18.1+**, with **Settings → Plugins → Enable plugins** turned on. Install on each remote host you browse, and also on your local desktop host if you want Finder/Explorer reveal and native terminal integration:
+Requires Paseo **0.18.1+**, with **Settings → Plugins → Enable plugins** turned on. Install on your local desktop host and on any remote SSH host you browse:
 
 ```bash
 paseo plugin add git:jjayjackie/FilePort
 paseo --host <remote-url> plugin add git:jjayjackie/FilePort
 ```
 
-Open **FilePort** from the Explorer sidebar **`+`** launcher, or run **Open FilePort in Explorer** from the Command Center (<kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd>).
-
-To bind mounted SSH folders for **Show in Finder / File Explorer** and **Open in Native Terminal**:
-
-1. Open **FilePort** in the sidebar (Connections) while connected to your local desktop host and start local pairing.
-2. Read the one-time 6-character code from the owner-only local file shown in the UI (`pairing-code-<id>.txt` on your desktop machine) and enter it to complete pairing (device secrets remain strictly in memory for the current window session).
-3. Click **Bind** on any discovered SSHFS/SMB/NFS mount (or add a mapping manually, such as remote `/srv/projects` → local `/Volumes/build-projects`) and select the target remote Paseo host.
-4. Set your **Paired desktop host ID** in **Settings → FilePort** (auto-populated when first paired). Remote desktop actions route to your desktop Connections confirmation card so you can review and confirm the mapped destination before launching.
+Open **FilePort** from the Explorer sidebar **`+`** launcher, or run **Open FilePort in Explorer** from the Command Center (<kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd>). Standard local workspaces and mounted SSHFS/macFUSE/FUSE-T/WinFsp/GVFS workspaces work immediately with zero setup. Optional custom mount overrides live under **Settings → FilePort**.
 
 <details>
 <summary>Install from a release archive instead</summary>
@@ -91,7 +84,7 @@ curl -fsSLO "${BASE_URL}/SHA256SUMS.txt" &&
 
 ## Development & CI/CD
 
-All dependency installation, runtime-boundary and registry audits, asset/i18n parity checks, TypeScript checks (client & server), ESLint, unit and multi-host integration tests (Ubuntu Node 22/24, macOS, Windows), Paseo-compatible CJS esbuild compilation and live runtime evaluation (including both `.tar.gz` and `.zip` release archives), blocking dependency audits, CodeQL analysis, and releases run exclusively on GitHub-hosted runners in [GitHub Actions](./.github/workflows/ci.yml).
+All dependency installation, boundary audits, asset/i18n parity checks, TypeScript checks (client & server), ESLint, unit & multi-host integration tests (Ubuntu Node 22/24, macOS, Windows), Paseo-compatible CJS esbuild compilation and live runtime evaluation, blocking dependency audits, CodeQL analysis, and releases run exclusively on GitHub-hosted runners in [GitHub Actions](./.github/workflows/ci.yml).
 
 ## License
 

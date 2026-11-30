@@ -172,11 +172,8 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
           continue;
         }
         remotePath = parts[0];
-      } else if (parts.length === 2 && parts[1] && !parts[1].startsWith("\\\\") && !/\s{2,}/.test(parts[0])) {
-        // Exactly two columns separated by 2+ spaces (e.g. localized network provider name) with zero ambiguity.
-        remotePath = parts[0];
       } else {
-        // Ambiguous extra whitespace-delimited columns with unrecognized provider -> reject instead of truncating!
+        // Ambiguous multi-column row without a recognized Windows network provider boundary -> omit instead of truncating!
         continue;
       }
     }

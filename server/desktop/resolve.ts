@@ -1,4 +1,5 @@
-import { access, constants, lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
   dirnameForFlavor,
@@ -10,6 +11,7 @@ import {
 import type {
   DesktopActionKind,
   DesktopCandidate,
+  DesktopExecuteResult,
   DesktopResolveResult,
   EntryKind,
   HostSettings,
@@ -26,11 +28,92 @@ import {
   detectAvailableTerminals,
   launchNativeSshTerminal,
   launchNativeTerminalAtDir,
+  launchOpenWithDefaultApp,
   launchRevealInFileManager,
 } from "./launch";
 import type { MountMappingStore } from "./mappings";
 import type { MountDiscoveryService } from "./mounts/index";
 import { sanitizeSftpUri } from "./mounts/linux";
+
+export interface SshConfigAliasEntry {
+  alias: string;
+  hostName?: string;
+  user?: string;
+  port?: number;
+}
+
+/**
+ * Pure parser for `~/.ssh/config` host blocks (best-effort, read-only, ignores wildcard patterns)
+ * so SSHFS mounts using a Host alias (`devbox`) match Paseo SSH targets using IP/HostName (`192.168.1.50`)
+ * and vice versa without manual pairing or configuration.
+ */
+export function parseSshConfigAliases(raw: string): SshConfigAliasEntry[] {
+  const entries: SshConfigAliasEntry[] = [];
+  let currentAliases: SshConfigAliasEntry[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const match = /^([A-Za-z][A-Za-z0-9_-]*)(?:\s*=\s*|\s+)(.+)$/.exec(line);
+    if (!match) continue;
+    const key = match[1].toLowerCase();
+    const val = match[2].trim();
+    if (key === "host") {
+      currentAliases = [];
+      for (const token of val.split(/\s+/)) {
+        const clean = token.trim();
+        if (!clean || clean.includes("*") || clean.includes("?") || clean.startsWith("!")) continue;
+        const entry: SshConfigAliasEntry = { alias: clean };
+        entries.push(entry);
+        currentAliases.push(entry);
+      }
+      continue;
+    }
+    if (currentAliases.length === 0) continue;
+    if (key === "hostname") {
+      for (const item of currentAliases) item.hostName = val;
+    } else if (key === "user") {
+      for (const item of currentAliases) item.user = val;
+    } else if (key === "port") {
+      const parsedPort = Number.parseInt(val, 10);
+      if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+        for (const item of currentAliases) item.port = parsedPort;
+      }
+    }
+  }
+  return entries;
+}
+
+/** Parses Paseo's `HostSummary.targetDescription` (e.g. `ssh://alice@192.168.1.50:2222 (daemon port 6767)`). */
+export function parseSshTargetHint(hint?: string | null): {
+  host: string;
+  user?: string;
+  port?: number;
+} | null {
+  if (!hint) return null;
+  const trimmed = hint.trim();
+  const m = /^ssh:\/\/(?:([^@\s/:]+)@)?(\[[^\]]+\]|[^:\s/]+)(?::(\d{1,5}))?/i.exec(trimmed);
+  if (!m) return null;
+  const user = m[1]?.trim() || undefined;
+  const rawHost = m[2].startsWith("[") && m[2].endsWith("]") ? m[2].slice(1, -1) : m[2];
+  if (!isSafeSshHost(rawHost)) return null;
+  const port = m[3] ? Number.parseInt(m[3], 10) : undefined;
+  return {
+    host: rawHost,
+    ...(user ? { user } : {}),
+    ...(port && Number.isInteger(port) && port >= 1 && port <= 65535 ? { port } : {}),
+  };
+}
+
+async function readLocalSshConfigAliases(): Promise<SshConfigAliasEntry[]> {
+  try {
+    const home = homedir();
+    if (!home) return [];
+    const text = await readFile(join(home, ".ssh", "config"), "utf8");
+    return parseSshConfigAliases(text);
+  } catch {
+    return [];
+  }
+}
 
 interface PendingDesktopAction {
   token: string;
@@ -132,12 +215,14 @@ export class DesktopActionResolver {
   }
 
   async resolveAction(input: {
-    deviceId: string;
+    deviceId?: string;
     mode?: "local_workspace" | "remote_handoff";
     localSession?: string;
     localTargetCap?: string;
     remoteHostId?: string;
     remoteHostName?: string;
+    remoteHomePath?: string | null;
+    sshTargetHint?: string;
     remotePath?: string;
     remoteParentDir?: string;
     remoteFlavor: PlatformFlavor;
@@ -146,6 +231,7 @@ export class DesktopActionResolver {
     preferredMappingId?: string;
     preferredLocalPath?: string;
   }): Promise<DesktopResolveResult> {
+    const deviceId = input.deviceId?.trim() || "direct";
     this.pruneTokens();
     const availableTerminals = await detectAvailableTerminals(this.launchEnv);
     const mode = input.mode ?? "remote_handoff";
@@ -229,7 +315,7 @@ export class DesktopActionResolver {
       const finalStat = await lstat(finalPath, { bigint: true }).catch(() => null);
 
       return this.issueLocalMatch({
-        deviceId: input.deviceId,
+        deviceId,
         requestedAction: input.action,
         effectiveAction,
         mode: "local_workspace",
@@ -365,7 +451,7 @@ export class DesktopActionResolver {
           remoteShellFlavor: shellFlavor,
         });
         const issued = this.createToken({
-          deviceId: input.deviceId,
+          deviceId,
           effectiveAction: "open-ssh-terminal",
           mode: "remote_handoff",
           localSession: null,
@@ -432,10 +518,13 @@ export class DesktopActionResolver {
           liveCheck.mount.protocol !== "unknown" &&
           chosen.mapping.protocol === liveCheck.mount.protocol;
 
-        const isSshProto = chosen.mapping.protocol === "sshfs" || chosen.mapping.protocol === "sftp";
-        const expectedPort = chosen.mapping.sshPort ?? (isSshProto ? 22 : null);
-        const actualPort = liveCheck.mount.remotePort ?? (isSshProto ? 22 : null);
-        const portMatches = expectedPort === actualPort;
+        const isSshProto =
+          chosen.mapping.protocol === "sshfs" ||
+          chosen.mapping.protocol === "sftp" ||
+          chosen.mapping.protocol === "fuse-t";
+        const expectedPort = isSshProto ? (chosen.mapping.sshPort ?? 22) : null;
+        const actualPort = isSshProto ? (liveCheck.mount.remotePort ?? 22) : null;
+        const portMatches = !isSshProto || expectedPort === actualPort;
 
         const expectedUser = chosen.mapping.sshUser?.trim() || null;
         const actualUser = liveCheck.mount.remoteUser?.trim() || null;
@@ -517,7 +606,7 @@ export class DesktopActionResolver {
       const finalTargetStat = await lstat(targetPath, { bigint: true }).catch(() => null);
 
       return this.issueLocalMatch({
-        deviceId: input.deviceId,
+        deviceId,
         requestedAction: input.action,
         effectiveAction: input.action,
         mode: "remote_handoff",
@@ -537,8 +626,108 @@ export class DesktopActionResolver {
       });
     }
 
-    // Case 3: Automatic discovery match (fresh OS scan, ONLY unambiguous verified mounts with !requiresExplicitMapping).
+    // Case 3: Zero-config automatic mount discovery + ~/.ssh/config alias & home-prefix matching!
     const { mounts } = await this.discovery.discover(true);
+    const parsedHint = parseSshTargetHint(input.sshTargetHint);
+    const sshAliases = await readLocalSshConfigAliases();
+
+    // Build canonical set of lowercased candidate hostnames / IPs / SSH config aliases for this remote host.
+    const candidateHosts = new Set<string>();
+    const addHost = (h?: string | null) => {
+      const clean = h?.trim().toLowerCase();
+      if (clean) candidateHosts.add(clean);
+    };
+    addHost(input.remoteHostName);
+    addHost(parsedHint?.host);
+    // Expand via ~/.ssh/config in BOTH directions (alias -> HostName AND HostName -> alias).
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const entry of sshAliases) {
+        const a = entry.alias.toLowerCase();
+        const hn = entry.hostName?.toLowerCase();
+        if (hn && candidateHosts.has(a) && !candidateHosts.has(hn)) {
+          candidateHosts.add(hn);
+          expanded = true;
+        } else if (hn && candidateHosts.has(hn) && !candidateHosts.has(a)) {
+          candidateHosts.add(a);
+          expanded = true;
+        }
+      }
+    }
+
+    // Zero-config SSH terminal fallback when no explicit mapping exists yet: use sshTargetHint or live SSHFS/SFTP mount!
+    if (input.action === "open-ssh-terminal") {
+      const matchingSshMount = mounts.find(
+        (m) =>
+          (m.protocol === "sshfs" || m.protocol === "sftp" || m.protocol === "fuse-t") &&
+          m.remoteHost &&
+          candidateHosts.has(m.remoteHost.toLowerCase()),
+      );
+      const sshHost =
+        parsedHint?.host ??
+        matchingSshMount?.remoteHost ??
+        (input.remoteHostName && isSafeSshHost(input.remoteHostName) ? input.remoteHostName : null);
+      if (sshHost && isSafeSshHost(sshHost)) {
+        const aliasMeta = sshAliases.find(
+          (e) => e.alias.toLowerCase() === sshHost.toLowerCase() || e.hostName?.toLowerCase() === sshHost.toLowerCase(),
+        );
+        const sshUser = parsedHint?.user ?? matchingSshMount?.remoteUser ?? aliasMeta?.user ?? null;
+        const sshPort = parsedHint?.port ?? matchingSshMount?.remotePort ?? aliasMeta?.port ?? null;
+        const remoteDir =
+          input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
+            ? input.remoteParentDir
+            : remotePath;
+        const shellFlavor: RemoteShellFlavor =
+          input.remoteShellFlavor ?? (input.remoteFlavor === "posix" ? "posix" : "unknown");
+        const { displayPreview } = buildSshArgv({
+          host: sshHost,
+          user: sshUser,
+          port: sshPort,
+          remoteDir,
+          remoteFlavor: input.remoteFlavor,
+          remoteShellFlavor: shellFlavor,
+        });
+        const issued = this.createToken({
+          deviceId,
+          effectiveAction: "open-ssh-terminal",
+          mode: "remote_handoff",
+          localSession: null,
+          localTargetCap: null,
+          mappingId: null,
+          mappingRevision: null,
+          expectedMountId: null,
+          expectedLiveInstanceId: null,
+          expectedLocalDev: null,
+          containmentRoots: [],
+          localMountpoint: null,
+          localPath: null,
+          remoteUri: null,
+          verifiedEntryKind: "directory",
+          sshTarget: {
+            host: sshHost,
+            user: sshUser,
+            port: sshPort,
+            remoteDir,
+            remoteFlavor: input.remoteFlavor,
+            remoteShellFlavor: shellFlavor,
+          },
+        });
+        return {
+          status: "matched",
+          requestedAction: input.action,
+          effectiveAction: "open-ssh-terminal",
+          resolvedLocalPath: null,
+          sshCommandPreview: displayPreview,
+          actionToken: issued.token,
+          expiresAt: issued.expiresAt,
+          reason: null,
+          candidates: [],
+          availableTerminals,
+        };
+      }
+    }
+
     const autoMatches: Array<{
       candidate: DesktopCandidate;
       mountId: string;
@@ -548,53 +737,73 @@ export class DesktopActionResolver {
       supportsPosixCwd: boolean;
       depth: number;
     }> = [];
-    const expectedHost = input.remoteHostName?.trim().toLowerCase() ?? "";
 
-    if (expectedHost && input.action !== "open-ssh-terminal") {
+    if (candidateHosts.size > 0 && input.action !== "open-ssh-terminal") {
       const hostMounts = mounts.filter(
-        (m) => !m.requiresExplicitMapping && m.remoteHost && m.remoteHost.toLowerCase() === expectedHost && m.remotePrefix,
+        (m) => m.remoteHost && candidateHosts.has(m.remoteHost.toLowerCase()),
       );
       for (const mount of hostMounts) {
-        const match = matchRemotePrefix(mount.remotePrefix!, remotePath, input.remoteFlavor, this.localFlavor());
-        if (!match.matched) continue;
+        const candidatePrefixes: string[] = [];
+        const pushPrefix = (p?: string | null) => {
+          const clean = p?.trim();
+          if (clean && isAbsolutePathForFlavor(clean, input.remoteFlavor) && !candidatePrefixes.includes(clean)) {
+            candidatePrefixes.push(clean);
+          }
+        };
+        pushPrefix(mount.remotePrefix);
+        if (!mount.remotePrefix) {
+          pushPrefix(input.remoteHomePath);
+          pushPrefix("/");
+        }
 
-        if (mount.localMountpoint) {
-          const localPath = join(mount.localMountpoint, ...match.relativeSegments);
-          autoMatches.push({
-            candidate: {
-              source: "auto-mount",
-              label: `${mount.protocol.toUpperCase()} · ${mount.remoteUser ? `${mount.remoteUser}@` : ""}${mount.localMountpoint}`,
-              localPath,
-              protocol: mount.protocol,
-              mappingId: null,
-            },
-            mountId: mount.mountId,
-            liveInstanceId: mount.liveInstanceId ?? null,
-            localMountpoint: mount.localMountpoint,
-            remoteUri: null,
-            supportsPosixCwd: mount.supportsPosixCwd,
-            depth: match.prefixDepth,
-          });
-        } else if (mount.remoteUri) {
-          const baseClean = sanitizeSftpUri(mount.remoteUri);
-          if (!baseClean) continue;
-          const tail = match.relativeSegments.map(encodeURIComponent).join("/");
-          const uriTarget = tail ? `${baseClean.replace(/\/+$/, "")}/${tail}` : baseClean;
-          autoMatches.push({
-            candidate: {
-              source: "auto-mount",
-              label: `${mount.protocol.toUpperCase()} · ${baseClean}`,
-              localPath: uriTarget,
-              protocol: mount.protocol,
-              mappingId: null,
-            },
-            mountId: mount.mountId,
-            liveInstanceId: mount.liveInstanceId ?? null,
-            localMountpoint: null,
-            remoteUri: uriTarget,
-            supportsPosixCwd: false,
-            depth: match.prefixDepth,
-          });
+        for (const prefix of candidatePrefixes) {
+          const match = matchRemotePrefix(prefix, remotePath, input.remoteFlavor, this.localFlavor());
+          if (!match.matched) continue;
+
+          if (mount.localMountpoint) {
+            const localPath = join(mount.localMountpoint, ...match.relativeSegments);
+            if (!mount.remotePrefix || mount.requiresExplicitMapping) {
+              const existsCheck = await this.inspectAndContainLocalTarget(localPath, [mount.localMountpoint]);
+              if (!existsCheck.ok) continue;
+            }
+            autoMatches.push({
+              candidate: {
+                source: "auto-mount",
+                label: `${mount.protocol.toUpperCase()} · ${mount.remoteUser ? `${mount.remoteUser}@` : ""}${mount.localMountpoint}`,
+                localPath,
+                protocol: mount.protocol,
+                mappingId: null,
+              },
+              mountId: mount.mountId,
+              liveInstanceId: mount.liveInstanceId ?? null,
+              localMountpoint: mount.localMountpoint,
+              remoteUri: null,
+              supportsPosixCwd: mount.supportsPosixCwd,
+              depth: match.prefixDepth,
+            });
+            break;
+          } else if (mount.remoteUri && !mount.requiresExplicitMapping) {
+            const baseClean = sanitizeSftpUri(mount.remoteUri);
+            if (!baseClean) continue;
+            const tail = match.relativeSegments.map(encodeURIComponent).join("/");
+            const uriTarget = tail ? `${baseClean.replace(/\/+$/, "")}/${tail}` : baseClean;
+            autoMatches.push({
+              candidate: {
+                source: "auto-mount",
+                label: `${mount.protocol.toUpperCase()} · ${baseClean}`,
+                localPath: uriTarget,
+                protocol: mount.protocol,
+                mappingId: null,
+              },
+              mountId: mount.mountId,
+              liveInstanceId: mount.liveInstanceId ?? null,
+              localMountpoint: null,
+              remoteUri: uriTarget,
+              supportsPosixCwd: false,
+              depth: match.prefixDepth,
+            });
+            break;
+          }
         }
       }
     }
@@ -619,7 +828,6 @@ export class DesktopActionResolver {
       if (input.preferredLocalPath) {
         const exact = autoMatches.find((t) => t.candidate.localPath === input.preferredLocalPath);
         if (!exact) {
-          // NEVER silently fall back to `autoMatches[0]` when an explicit selection is stale!
           return {
             status: "ambiguous",
             requestedAction: input.action,
@@ -636,7 +844,10 @@ export class DesktopActionResolver {
         chosen = exact;
       }
 
-      if (input.action === "open-native-terminal" && (!chosen.supportsPosixCwd || !chosen.localMountpoint)) {
+      if (
+        (input.action === "open-native-terminal" || input.action === "open-default") &&
+        (!chosen.supportsPosixCwd || !chosen.localMountpoint)
+      ) {
         return {
           status: "unavailable",
           requestedAction: input.action,
@@ -645,7 +856,7 @@ export class DesktopActionResolver {
           sshCommandPreview: null,
           actionToken: null,
           expiresAt: null,
-          reason: "GVFS URI mount supports file-manager reveal but not POSIX terminal working directory",
+          reason: "GVFS URI mount supports file-manager reveal but not direct local filesystem launch",
           candidates: [chosen.candidate],
           availableTerminals,
         };
@@ -667,7 +878,6 @@ export class DesktopActionResolver {
             availableTerminals,
           };
         }
-        // Verify effective mount on the final canonical target (rejecting nested mounts covering the file!).
         const liveTargetCheck = await this.discovery.verifyLiveMount(
           check.canonicalPath,
           chosen.mountId,
@@ -696,7 +906,7 @@ export class DesktopActionResolver {
         const finalTargetStat = await lstat(targetPath, { bigint: true }).catch(() => null);
 
         return this.issueLocalMatch({
-          deviceId: input.deviceId,
+          deviceId,
           requestedAction: input.action,
           effectiveAction: input.action,
           mode: "remote_handoff",
@@ -716,9 +926,8 @@ export class DesktopActionResolver {
         });
       }
 
-      // Sanitized GVFS URI reveal
       return this.issueLocalMatch({
-        deviceId: input.deviceId,
+        deviceId,
         requestedAction: input.action,
         effectiveAction: "reveal",
         mode: "remote_handoff",
@@ -748,15 +957,80 @@ export class DesktopActionResolver {
       expiresAt: null,
       reason:
         input.action === "open-ssh-terminal"
-          ? "No confirmed SSH host mapping exists for this remote host. Configure SSH host details in FilePort Connections."
-          : "No verified local mount mapping covers this remote path. Bind a local mount in FilePort Connections.",
+          ? "No SSH host target found for this remote workspace."
+          : "No active local mount matched this remote path. Mount via SSHFS/SMB/NFS or bind a local folder.",
       candidates: [],
       availableTerminals,
     };
   }
 
+  /**
+   * 1-step zero-pairing desktop execution: resolves AND immediately launches Finder / File Explorer /
+   * Files / Default App / Native Terminal / SSH Terminal in a single RPC round-trip!
+   */
+  async executeAction(input: {
+    mode?: "local_workspace" | "remote_mount";
+    localSession?: string;
+    localTargetCap?: string;
+    remoteHostId?: string;
+    remoteHostName?: string;
+    remoteHomePath?: string | null;
+    sshTargetHint?: string;
+    remotePath?: string;
+    remoteParentDir?: string;
+    remoteFlavor: PlatformFlavor;
+    remoteShellFlavor?: RemoteShellFlavor;
+    action: DesktopActionKind;
+    preferredMappingId?: string;
+    preferredLocalPath?: string;
+    terminalId?: string;
+  }): Promise<DesktopExecuteResult> {
+    const resolved = await this.resolveAction({
+      deviceId: "direct",
+      mode: input.mode === "remote_mount" ? "remote_handoff" : (input.mode ?? "local_workspace"),
+      localSession: input.localSession,
+      localTargetCap: input.localTargetCap,
+      remoteHostId: input.remoteHostId,
+      remoteHostName: input.remoteHostName,
+      remoteHomePath: input.remoteHomePath,
+      sshTargetHint: input.sshTargetHint,
+      remotePath: input.remotePath,
+      remoteParentDir: input.remoteParentDir,
+      remoteFlavor: input.remoteFlavor,
+      remoteShellFlavor: input.remoteShellFlavor,
+      action: input.action,
+      preferredMappingId: input.preferredMappingId,
+      preferredLocalPath: input.preferredLocalPath,
+    });
+    if (resolved.status !== "matched" || !resolved.actionToken) {
+      return {
+        status: resolved.status === "matched" ? "unavailable" : resolved.status,
+        effectiveAction: resolved.effectiveAction,
+        targetLabel: null,
+        resolvedLocalPath: resolved.resolvedLocalPath,
+        detail: null,
+        reason: resolved.reason,
+        candidates: resolved.candidates,
+      };
+    }
+    const opened = await this.openAction({
+      deviceId: "direct",
+      actionToken: resolved.actionToken,
+      terminalId: input.terminalId,
+    });
+    return {
+      status: "launched",
+      effectiveAction: opened.effectiveAction,
+      targetLabel: opened.targetLabel,
+      resolvedLocalPath: resolved.resolvedLocalPath,
+      detail: opened.detail ?? resolved.resolvedLocalPath,
+      reason: null,
+      candidates: [],
+    };
+  }
+
   async openAction(input: {
-    deviceId: string;
+    deviceId?: string;
     actionToken: string;
     terminalId?: string;
   }): Promise<{
@@ -765,9 +1039,10 @@ export class DesktopActionResolver {
     targetLabel: string;
     detail?: string;
   }> {
+    const deviceId = input.deviceId?.trim() || "direct";
     this.pruneTokens();
     const pending = this.pendingTokens.get(input.actionToken);
-    if (!pending || pending.deviceId !== input.deviceId) {
+    if (!pending || pending.deviceId !== deviceId) {
       throw new Error("Desktop action token is invalid, expired, or already consumed");
     }
     this.pendingTokens.delete(input.actionToken);
@@ -827,6 +1102,19 @@ export class DesktopActionResolver {
         throw new Error("Target filesystem device changed between resolution and launch; resolve again");
       }
       verifiedKind = recheck.actualKind;
+    }
+
+    if (pending.effectiveAction === "open-default") {
+      if (!pending.localPath) {
+        throw new Error("Default app open requires a verified local path");
+      }
+      const res = await launchOpenWithDefaultApp(this.launchEnv, pending.localPath);
+      return {
+        launched: true,
+        effectiveAction: "open-default",
+        targetLabel: res.targetLabel,
+        detail: safeTruncate(pending.localPath, 512),
+      };
     }
 
     if (pending.effectiveAction === "reveal" || pending.effectiveAction === "open-containing-folder") {

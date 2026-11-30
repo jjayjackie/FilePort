@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, realpath, rename, rmdir, unlink, utimes } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { isValidSegmentName } from "../shared/frames";
@@ -11,15 +11,18 @@ import {
   type TrashItem,
 } from "../shared/schemas";
 import {
+  assertVolumeSupportsHardLinks,
   buildKeepBothName,
   checkIsMountpoint,
   createDisplacedBackupVerified,
+  DisplacementUncertainError,
   disposeVerifiedBackup,
   entryKindFromStats,
   type FilesystemService,
   formatRevision,
   publishDirectoryNoReplace,
   publishFileNoReplace,
+  publishSymlinkNoReplace,
   readLinuxMountpoints,
   removeOwnedStageTree,
   removeVerifiedManifestSource,
@@ -39,6 +42,7 @@ import {
   readPrivateJson,
   safeTruncate,
   STAGING_PREFIX,
+  syncDirectory,
   writePrivateJsonAtomic,
 } from "./storage";
 
@@ -342,6 +346,7 @@ export class TrashService {
 
       const trashed: TrashItem[] = [];
       const conflicts: MutationConflict[] = [];
+      let hadUncertain = false;
 
       try {
         let itemIndex = 0;
@@ -466,10 +471,13 @@ export class TrashService {
               priorTargetRev: null,
               stagePath: sourcePath,
               stageIdentity: { dev: String(st.dev), ino: String(st.ino) },
+              // Record trashItem BEFORE moving so crash recovery after move reconstructs trashPut accurately!
+              trashItem: item,
               // Live user source is NEVER disposable on crash recovery!
               stageDisposable: false,
             });
             const moveResult = await this.moveCrossVolumeAware({
+              session,
               sourcePath,
               destPath,
               expectedSourceRev: currentRev,
@@ -498,6 +506,9 @@ export class TrashService {
               );
             }
           } catch (error) {
+            if (error instanceof DisplacementUncertainError) {
+              hadUncertain = true;
+            }
             if (!movedToTrash) {
               // NEVER recursively discard destDir if a payload exists inside it! Only remove meta.json + empty dir.
               const payloadExists = await statOptional(destPath);
@@ -508,7 +519,7 @@ export class TrashService {
             }
             conflicts.push(
               makeConflict({
-                code: "boundary_denied",
+                code: error instanceof DisplacementUncertainError ? "partial_cleanup" : "boundary_denied",
                 message: error instanceof Error ? error.message : "Failed to move entry to trash",
                 affectedNames: [originalName],
                 affectedCount: 1,
@@ -532,7 +543,8 @@ export class TrashService {
           requestHash,
           {
             op: input.op,
-            status: "committed",
+            status: hadUncertain ? "indeterminate" : "committed",
+            ...(conflicts.length > 0 ? { conflict: conflicts[0], warnings: conflicts.slice(0, 10) } : {}),
             message: `Moved ${trashed.length} item(s) to trash (${conflicts.length} conflict(s))`,
             committedAt: new Date().toISOString(),
           },
@@ -546,6 +558,7 @@ export class TrashService {
           {
             ownerWorkspaceRoot: sessionCheck.workspaceGrant.canonicalPath,
             rawRequestHash,
+            preserveEvidence: hadUncertain,
           },
         );
         return result;
@@ -758,6 +771,8 @@ export class TrashService {
                 };
               }
               try {
+                // Fail closed BEFORE displacing live target if the volume lacks hard-link support!
+                await assertVolumeSupportsHardLinks(targetDir);
                 verifiedBackup = await createDisplacedBackupVerified({
                   destPath: desiredPath,
                   expectedIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
@@ -780,9 +795,49 @@ export class TrashService {
                       stageDisposable: false,
                     });
                   },
+                  onUnrestoredDisplacement: async (info) => {
+                    await updateEvidence({
+                      phase: "backup_created",
+                      targetPath: desiredPath,
+                      backupPath: info.backupPath,
+                      ...(info.actualIdentity ? { backupIdentity: info.actualIdentity } : {}),
+                      backupPlanned: false,
+                      stageDisposable: false,
+                    }).catch(() => {});
+                  },
                 });
               } catch (err) {
-                if ((err as NodeJS.ErrnoException)?.code === "REVISION_MISMATCH") {
+                if (err instanceof DisplacementUncertainError) {
+                  const warn = makeConflict({
+                    code: "partial_cleanup",
+                    message: err.message,
+                    affectedNames: [basename(err.backupPath)],
+                    affectedCount: 1,
+                  });
+                  return {
+                    op: input.op,
+                    status: "indeterminate",
+                    warnings: [warn],
+                    message: err.message,
+                    committedAt: new Date().toISOString(),
+                  };
+                }
+                const errCode = (err as NodeJS.ErrnoException)?.code;
+                if (errCode === "EOPNOTSUPP" || errCode === "ENOTSUP") {
+                  return {
+                    op: input.op,
+                    status: "conflict",
+                    conflict: makeConflict({
+                      code: "unsupported",
+                      message:
+                        err instanceof Error
+                          ? err.message
+                          : `Filesystem does not support atomic exclusive restore: ${item.originalName}`,
+                    }),
+                    committedAt: new Date().toISOString(),
+                  };
+                }
+                if (errCode === "REVISION_MISMATCH") {
                   return {
                     op: input.op,
                     status: "conflict",
@@ -873,6 +928,7 @@ export class TrashService {
 
             // Always publish EXCLUSIVELY into the vacated or absent finalDest (NEVER overwrite-capable rename!).
             moveResult = await this.moveCrossVolumeAware({
+              session,
               sourcePath: srcPayload,
               destPath: finalDest,
               expectedSourceRev: formatRevision(srcStat),
@@ -886,6 +942,21 @@ export class TrashService {
                 !this.roots.isBlockedByReadPolicyForCreate(finalDest, itemPolicyKind),
             });
             if (moveResult.partialDestinationLeft) {
+              if (verifiedBackup) {
+                const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+                if (rb.restored) {
+                  verifiedBackup = null;
+                } else {
+                  warnings.push(
+                    makeConflict({
+                      code: "partial_cleanup",
+                      message: `Displaced restore backup could not be restored automatically and was preserved on disk: ${basename(verifiedBackup.backupPath)}`,
+                      affectedNames: [basename(verifiedBackup.backupPath)],
+                      affectedCount: 1,
+                    }),
+                  );
+                }
+              }
               warnings.push(
                 makeConflict({
                   code: "partial_cleanup",
@@ -1151,49 +1222,65 @@ export class TrashService {
 
       let purgedCount = 0;
       let reclaimedBytes = 0;
-      let sinceLastIndexPersist = 0;
-      const pendingEvidence: Array<{
-        itemKey: string;
-        phase: "committed";
-        targetPath: string;
-        reclaimedBytes: number;
-        stageDisposable: false;
-      }> = [];
+      const PURGE_CHECKPOINT_BATCH = 25;
       const trashBase = resolve(this.trashRoot);
 
       try {
-        for (const trashId of boundedIds) {
-          const rec = this.records.get(trashId);
-          if (!rec || !this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
-          // Recheck destructive purge authorization at token consumption time!
-          if (!this.canSessionPurgeTrash(session, rec)) continue;
-          const ownedDir = resolve(this.itemDir(trashId));
-          if (dirname(ownedDir) !== trashBase) continue;
-          await safeRemoveTree(ownedDir);
-          this.records.delete(trashId);
-          purgedCount += 1;
-          reclaimedBytes += rec.item.size;
-          sinceLastIndexPersist += 1;
-          pendingEvidence.push({
-            itemKey: `purge-${trashId}`,
-            phase: "committed",
-            targetPath: ownedDir,
-            reclaimedBytes: rec.item.size,
-            stageDisposable: false,
-          });
-          if (sinceLastIndexPersist >= 25) {
-            await this.persistIndex();
-            await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence);
-            pendingEvidence.length = 0;
-            sinceLastIndexPersist = 0;
+        // Process in write-ahead partitions of 25: journal every item in the partition BEFORE unlinking
+        // any of them so a crash mid-partition accurately reconciles purged (ENOENT) vs remaining items!
+        for (let offset = 0; offset < boundedIds.length; offset += PURGE_CHECKPOINT_BATCH) {
+          const sliceIds = boundedIds.slice(offset, offset + PURGE_CHECKPOINT_BATCH);
+          const plannedChunk: Array<{
+            trashId: string;
+            rec: StoredTrashRecord;
+            ownedDir: string;
+          }> = [];
+          for (const trashId of sliceIds) {
+            const rec = this.records.get(trashId);
+            if (!rec || !this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
+            // Recheck destructive purge authorization at token consumption time!
+            if (!this.canSessionPurgeTrash(session, rec)) continue;
+            const ownedDir = resolve(this.itemDir(trashId));
+            if (dirname(ownedDir) !== trashBase) continue;
+            plannedChunk.push({ trashId, rec, ownedDir });
           }
-        }
-        if (sinceLastIndexPersist > 0 || purgedCount > 0) {
+          if (plannedChunk.length === 0) continue;
+
+          // Write-ahead durability BEFORE removing any payload in this partition!
+          await this.journal.upsertBatchItemsEvidence(
+            input.op,
+            plannedChunk.map((entry) => ({
+              itemKey: `purge-${entry.trashId}`,
+              phase: "cleanup" as const,
+              targetPath: entry.ownedDir,
+              reclaimedBytes: entry.rec.item.size,
+              stageDisposable: false,
+            })),
+          );
+
+          const committedChunk: Array<{
+            itemKey: string;
+            phase: "committed";
+            targetPath: string;
+            reclaimedBytes: number;
+            stageDisposable: false;
+          }> = [];
+          for (const entry of plannedChunk) {
+            await safeRemoveTree(entry.ownedDir);
+            this.records.delete(entry.trashId);
+            purgedCount += 1;
+            reclaimedBytes += entry.rec.item.size;
+            committedChunk.push({
+              itemKey: `purge-${entry.trashId}`,
+              phase: "committed",
+              targetPath: entry.ownedDir,
+              reclaimedBytes: entry.rec.item.size,
+              stageDisposable: false,
+            });
+          }
+
           await this.persistIndex();
-        }
-        if (pendingEvidence.length > 0) {
-          await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence);
-          pendingEvidence.length = 0;
+          await this.journal.upsertBatchItemsEvidence(input.op, committedChunk);
         }
         const remainingCount = [...this.records.values()].filter((rec) =>
           this.canSessionPurgeTrash(session, rec),
@@ -1225,9 +1312,6 @@ export class TrashService {
         if (purgedCount > 0) {
           await this.persistIndex().catch(() => {});
         }
-        if (pendingEvidence.length > 0) {
-          await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence).catch(() => {});
-        }
         await this.journal
           .recordSettled(
             input.op,
@@ -1257,13 +1341,16 @@ export class TrashService {
    * - Verifies `expectedSourceRev` and live write authority (`checkAuthority`) BEFORE touching source/destination!
    * - When `exclusivePrivateDestParent === true` (e.g. `trash.put` into an exclusively created private `0700` item dir),
    *   same-volume move uses a single atomic `rename(sourcePath, destPath)` (preserving inode & metadata with zero splitting!).
-   * - When publishing into a shared user directory (`exclusivePrivateDestParent === false`), files use OS-atomic
-   *   `publishFileNoReplace` and directories use private-staged `publishLiveDirectoryNoReplace` (preserving symlinks
-   *   without following, validating read-only policy descendants, and verifying destination SHA-256!).
+   * - When publishing into a shared user directory (`exclusivePrivateDestParent === false`), symlinks use OS-atomic
+   *   `publishSymlinkNoReplace`, files use OS-atomic `publishFileNoReplace`, and directories use private-staged
+   *   `publishLiveDirectoryNoReplace` (preserving symlinks without following, validating read-only policy descendants,
+   *   and verifying destination SHA-256!).
    * - Cross-volume `EXDEV` stages with full SHA-256 `CopiedTreeManifest`, checks live authority & read-only policy,
-   *   captures stage identity for ownership-aware cleanup, and verifies destination bytes before isolated source cleanup!
+   *   captures stage identity AT creation (`onStageRootCreated`) for ownership-aware cleanup, and verifies destination
+   *   bytes before isolated source cleanup!
    */
   private async moveCrossVolumeAware(input: {
+    session?: SessionRecord;
     sourcePath: string;
     destPath: string;
     expectedSourceRev: string;
@@ -1279,18 +1366,31 @@ export class TrashService {
       throw new Error("Source entry changed concurrently before move; original preserved");
     }
     const destParentStat = await lstat(dirname(input.destPath), { bigint: true });
+    const srcIdentity: ObjectIdentity = { dev: String(srcStat.dev), ino: String(srcStat.ino) };
+    const destParentIdentity: ObjectIdentity = { dev: String(destParentStat.dev), ino: String(destParentStat.ino) };
     const sameVolume = srcStat.dev === destParentStat.dev;
 
     if (sameVolume) {
       if (input.exclusivePrivateDestParent) {
         // Parent dir was exclusively created by FilePort (`0700`); single atomic rename has zero competitors & zero splitting!
         await rename(input.sourcePath, input.destPath);
+        await syncDirectory(dirname(input.destPath)).catch(() => {});
+        await syncDirectory(dirname(input.sourcePath)).catch(() => {});
         return {};
+      }
+      if (srcStat.isSymbolicLink()) {
+        const pubSym = await publishSymlinkNoReplace(input.sourcePath, input.destPath, { removeSource: true });
+        return pubSym.sourceRemoved
+          ? {}
+          : {
+              partialSourceCleanupError: pubSym.sourceCleanupError ?? "Source symlink unlink failed",
+              preservedPaths: [basename(input.sourcePath)],
+            };
       }
       if (!srcStat.isDirectory()) {
         const pub = await publishFileNoReplace(input.sourcePath, input.destPath, {
           removeSource: true,
-          mode: Number(srcStat.mode) & 0o777,
+          mode: Number(srcStat.mode) & 0o7777,
         });
         return pub.sourceRemoved
           ? {}
@@ -1309,8 +1409,11 @@ export class TrashService {
       }
       // Restoring a directory into a shared user directory via private staging (preserving symlinks & checking RO policy)!
       const moved = await this.fsService.publishLiveDirectoryNoReplace({
+        session: input.session,
         sourceDir: input.sourcePath,
         destDir: input.destPath,
+        expectedSourceIdentity: srcIdentity,
+        expectedDestParentIdentity: destParentIdentity,
         maxDepth: 64,
         maxEntries: 50_000,
         allowSourcePrefix: input.allowSourcePrefix,
@@ -1337,13 +1440,16 @@ export class TrashService {
 
     // Cross-volume EXDEV fallback: stage completely in destination directory with full SHA-256 manifest!
     const stageDest = join(dirname(input.destPath), `${STAGING_PREFIX}tr-${process.pid}-${randomCap().slice(0, 10)}`);
-    let stageIdentity: ObjectIdentity | undefined;
+    const stageState: { identity?: ObjectIdentity } = {};
     let published = false;
     let copyRes: Awaited<ReturnType<FilesystemService["copyTreeSafe"]>>;
     try {
       copyRes = await this.fsService.copyTreeSafe({
+        session: input.session,
         sourcePath: input.sourcePath,
         destPath: stageDest,
+        expectedSourceIdentity: srcIdentity,
+        expectedDestParentIdentity: destParentIdentity,
         maxDepth: 64,
         maxEntries: 50_000,
         counter: { count: 0 },
@@ -1353,9 +1459,14 @@ export class TrashService {
         policyDestRoot: input.exclusivePrivateDestParent ? undefined : input.destPath,
         allowSourcePrefix: input.allowSourcePrefix,
         deferRootDirMode: srcStat.isDirectory(),
+        onStageRootCreated: async (stageId) => {
+          stageState.identity = stageId;
+        },
       });
-      const stagedPre = await statOptional(stageDest);
-      stageIdentity = stagedPre ? { dev: String(stagedPre.dev), ino: String(stagedPre.ino) } : undefined;
+      if (!stageState.identity) {
+        const stagedPre = await statOptional(stageDest);
+        stageState.identity = stagedPre ? { dev: String(stagedPre.dev), ino: String(stagedPre.ino) } : undefined;
+      }
       if (copyRes.skippedCount > 0) {
         throw new Error("Cross-volume trash/restore skipped entries; refusing to delete source");
       }
@@ -1383,17 +1494,28 @@ export class TrashService {
         if (srcStat.isDirectory() && copyRes.manifest.rootDirMode !== undefined && process.platform !== "win32") {
           await chmod(input.destPath, copyRes.manifest.rootDirMode);
         }
+        if (srcStat.isDirectory() && copyRes.manifest.rootDirAtime && copyRes.manifest.rootDirMtime) {
+          await utimes(input.destPath, copyRes.manifest.rootDirAtime, copyRes.manifest.rootDirMtime).catch(() => {});
+        }
+        await syncDirectory(dirname(input.destPath)).catch(() => {});
+      } else if (srcStat.isSymbolicLink()) {
+        const pub = await publishSymlinkNoReplace(stageDest, input.destPath, { removeSource: true });
+        if (!pub.sourceRemoved && stageState.identity) {
+          await removeOwnedStageTree(stageDest, stageState.identity).catch(() => {});
+        }
       } else if (srcStat.isFile()) {
         const pub = await publishFileNoReplace(stageDest, input.destPath, {
           removeSource: true,
-          mode: Number(srcStat.mode) & 0o777,
+          mode: Number(srcStat.mode) & 0o7777,
         });
-        if (!pub.sourceRemoved && stageIdentity) {
-          await removeOwnedStageTree(stageDest, stageIdentity).catch(() => {});
+        if (!pub.sourceRemoved && stageState.identity) {
+          await removeOwnedStageTree(stageDest, stageState.identity).catch(() => {});
         }
       } else {
         const pub = await publishDirectoryNoReplace(stageDest, input.destPath, {
           finalMode: copyRes.manifest.rootDirMode,
+          preserveAtime: copyRes.manifest.rootDirAtime,
+          preserveMtime: copyRes.manifest.rootDirMtime,
         });
         if (pub.partialDestinationLeft) {
           return {
@@ -1405,8 +1527,8 @@ export class TrashService {
       }
       published = true;
     } catch (error) {
-      if (!published && stageIdentity) {
-        await removeOwnedStageTree(stageDest, stageIdentity).catch(() => {});
+      if (!published && stageState.identity) {
+        await removeOwnedStageTree(stageDest, stageState.identity).catch(() => {});
       }
       throw error;
     }

@@ -470,7 +470,7 @@ export class TransferQueue {
       let opUnavailable = false;
       try {
         const st = await task.rpc.transferStatus({ transfer: transferId });
-        if (st.phase === "transferring" && st.acknowledgedOffset === task.file.size) {
+        if ((st.phase === "transferring" || st.phase === "pending") && st.acknowledgedOffset === task.file.size) {
           // Lost `upload.finish` request: all bytes were acknowledged by the host, so retry `upload.finish`!
           if (finishRetries < 3) {
             finishRetries += 1;
@@ -581,6 +581,13 @@ export class TransferQueue {
           task.item.bytesTransferred = task.file.size;
           this.emit();
           if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        }
+        if (beginRes.receipt?.status === "indeterminate") {
+          task.item.phase = "indeterminate";
+          task.item.errorCode = "indeterminateOutcome";
+          task.item.error = beginRes.receipt.message;
+          this.emit();
           return;
         }
         task.item.phase = "skipped";

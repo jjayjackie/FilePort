@@ -1958,3 +1958,90 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
     await fx.cleanup();
   }
 });
+
+test("direct side editor readEntryText / writeEntryText atomic save and deleteEntriesPermanent safety", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const opened = await fx.service.openSession("wks_editor_del");
+    const editPath = join(fx.wsDir, "editable.sh");
+    await writeFile(editPath, "#!/bin/sh\necho v1\n", "utf8");
+    if (process.platform !== "win32") {
+      await chmod(editPath, 0o750);
+    }
+    const delDir = join(fx.wsDir, "disposable-dir");
+    await mkdir(join(delDir, "nested"), { recursive: true });
+    await writeFile(join(delDir, "nested", "leaf.txt"), "bye\n", "utf8");
+
+    const listed = await fx.service.fs.listDirectory({
+      session: opened.session,
+      dir: opened.initialDir.dir,
+      limit: 100,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+    });
+    const editEntry = listed.items.find((i) => i.name === "editable.sh")!;
+    const dirEntry = listed.items.find((i) => i.name === "disposable-dir")!;
+    assert.ok(editEntry);
+    assert.ok(dirEntry);
+
+    // 1. Read text
+    const readRes = await fx.service.fs.readEntryText(opened.session, editEntry.id, 1024 * 1024);
+    assert.equal(readRes.mode, "text");
+    assert.equal(readRes.content, "#!/bin/sh\necho v1\n");
+    assert.equal(readRes.writable, true);
+
+    // 2. Atomic write preserving executable mode
+    const writeRes = await fx.service.fs.writeEntryText({
+      session: opened.session,
+      entry: editEntry.id,
+      content: "#!/bin/sh\necho v2\n",
+      expectedRev: readRes.revision,
+      op: randomUUID(),
+    });
+    assert.equal(writeRes.status, "committed");
+    assert.equal(await readFile(editPath, "utf8"), "#!/bin/sh\necho v2\n");
+    if (process.platform !== "win32") {
+      const stAfter = await stat(editPath);
+      assert.equal(stAfter.mode & 0o777, 0o750, "writeEntryText must preserve existing POSIX mode");
+    }
+
+    // 3. Stale expectedRev returns revision_mismatch without clobbering disk content
+    const staleWrite = await fx.service.fs.writeEntryText({
+      session: opened.session,
+      entry: editEntry.id,
+      content: "#!/bin/sh\necho clobber\n",
+      expectedRev: readRes.revision,
+      op: randomUUID(),
+    });
+    assert.equal(staleWrite.status, "conflict");
+    assert.equal(staleWrite.conflict?.code, "revision_mismatch");
+    assert.equal(await readFile(editPath, "utf8"), "#!/bin/sh\necho v2\n");
+
+    // 4. Permanent delete deletes regular file & nested folder cleanly
+    const delRes = await fx.service.fs.deleteEntriesPermanent({
+      session: opened.session,
+      entries: [
+        { entry: editEntry.id, expectedRev: writeRes.entry!.revision },
+        { entry: dirEntry.id, expectedRev: dirEntry.revision },
+      ],
+      op: randomUUID(),
+    });
+    assert.equal(delRes.deletedCount, 2);
+    assert.equal(delRes.conflicts.length, 0);
+    await assert.rejects(() => lstat(editPath), { code: "ENOENT" });
+    await assert.rejects(() => lstat(delDir), { code: "ENOENT" });
+
+    // 5. Permanent delete refuses protected workspace root
+    const wsStat = await lstat(fx.wsDir, { bigint: true });
+    const protectedRes = await fx.service.fs.deleteEntriesPermanent({
+      session: opened.session,
+      entries: [{ entry: opened.initialDir.dir, expectedRev: formatRevision(wsStat) }],
+      op: randomUUID(),
+    });
+    assert.equal(protectedRes.deletedCount, 0);
+    assert.equal(protectedRes.conflicts[0]?.code, "protected_path");
+  } finally {
+    await fx.cleanup();
+  }
+});

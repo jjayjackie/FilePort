@@ -179,18 +179,22 @@ try {
     },
   });
 
-  // Confirm critical handlers registered
+  // Confirm critical handlers registered (zero-pairing + direct editor & permanent delete)
   for (const name of [
     "wire.echo",
     "session.open",
     "dir.list",
     "dir.parent",
     "dir.resolve-path",
+    "entry.read-text",
+    "entry.write-text",
+    "entry.delete",
     "trash.preview-purge",
     "download.prepare",
-    "desktop.pair.begin",
+    "desktop.info",
     "desktop.resolve",
     "desktop.open",
+    "desktop.execute",
   ]) {
     assert.ok(registeredHandlers.has(name), `Expected RPC handler ${name} to be registered`);
   }
@@ -206,6 +210,18 @@ try {
             refresh: async () => ({ workspaceDirectory: tempWorkspace }),
           }),
         },
+        hosts: {
+          list: async () => ({
+            self: { serverId: "srv_eval", label: "Local" },
+            hosts: [
+              {
+                serverId: "srv_ssh",
+                label: "SSH Box",
+                targetDescription: "ssh://alice@build.example.com:2222 (daemon port 6767)",
+              },
+            ],
+          }),
+        },
       },
     });
     return entry.rpc.output.parse(rawOutput);
@@ -215,7 +231,12 @@ try {
   const echoed = await callRpc("wire.echo", new Uint8Array([0x5a]));
   assert.deepEqual(Array.from(echoed), [0x5a]);
 
-  // Round-trip session.open + dir.list
+  // Round-trip desktop.info
+  const dInfo = await callRpc("desktop.info", {});
+  assert.equal(dInfo.selfServerId, "srv_eval");
+  assert.equal(dInfo.connectedHosts.length, 1);
+
+  // Round-trip session.open + dir.list + entry.read-text + entry.write-text
   const opened = await callRpc("session.open", { workspaceId: "wks_eval", protocol: 1 });
   assert.ok(opened.session);
   assert.equal(opened.initialDir.workspaceRelativePath, ".");
@@ -228,7 +249,24 @@ try {
     sort: "name",
     direction: "asc",
   });
-  assert.ok(listed.items.some((item) => item.name === "hello.txt"), "Expected hello.txt in dir.list");
+  const helloEntry = listed.items.find((item) => item.name === "hello.txt");
+  assert.ok(helloEntry, "Expected hello.txt in dir.list");
+
+  const readRes = await callRpc("entry.read-text", {
+    session: opened.session,
+    entry: helloEntry.id,
+  });
+  assert.equal(readRes.mode, "text");
+  assert.equal(readRes.content, "bundle-eval-ok\n");
+
+  const writeRes = await callRpc("entry.write-text", {
+    session: opened.session,
+    entry: helloEntry.id,
+    content: "bundle-eval-updated\n",
+    expectedRev: readRes.revision,
+    op: "00000000-0000-4000-8000-000000000001",
+  });
+  assert.equal(writeRes.status, "committed");
 
   // Round-trip dir.resolve-path
   const resolved = await callRpc("dir.resolve-path", {
@@ -256,17 +294,9 @@ try {
 }
 
 // 2. Evaluate compiled CLIENT bundle, verify all UI/command registrations, AND test the REAL
-// registered same-window desktop handoff receiver (fail-closed, expiry rejection, prompt-only)!
+// registered zero-pairing Desktop RPC Bridge (`__filePortDesktopBridgeV2__`) with zero screen jumps!
 const noopComponent = () => null;
 const mockModal = Object.assign(noopComponent, { Content: noopComponent });
-let mockHandoffPref = {
-  status: "ready",
-  revision: "rev-1",
-  values: { enableSameWindowHandoff: false },
-  saving: false,
-  saveError: null,
-  save: async () => false,
-};
 const { exports: clientExports, sandbox: clientSandbox } = evaluateCjsBundle(
   clientCode,
   "index.client.cjs",
@@ -275,7 +305,7 @@ const { exports: clientExports, sandbox: clientSandbox } = evaluateCjsBundle(
     if (spec === "@getpaseo/plugin/client") {
       return {
         ...paseoClient,
-        useSettings: () => mockHandoffPref,
+        useSettings: () => ({ status: "loading" }),
         useHosts: () => [],
         useWorkspace: () => "",
         useTerminals: () => [],
@@ -334,10 +364,54 @@ const registeredSidebarItems = [];
 const registeredSettings = [];
 const registeredCommands = [];
 const openedScreens = [];
+const openedPanels = [];
+const clientRpcCalls = [];
 
 const clientDispose = clientContribute({
   openScreen: (input) => {
     openedScreens.push(input);
+  },
+  openPanel: (id, opts) => {
+    openedPanels.push({ id, opts });
+  },
+  rpc: async (rpcDef, input) => {
+    clientRpcCalls.push({ name: rpcDef.name, input });
+    if (rpcDef.name === "desktop.info") {
+      return {
+        capabilities: {
+          hostInstanceId: "a".repeat(64),
+          os: "darwin",
+          pathFlavor: "posix",
+          hostname: "macbook.local",
+          homePath: "/Users/alice",
+          allowWiderRootGrants: true,
+          supportsNativeDesktopOpen: true,
+          desktopOpenUnavailableReason: null,
+          availableTerminals: ["Terminal"],
+          fileManagerLabel: "finder",
+        },
+        selfServerId: "srv_local_eval",
+        connectedHosts: [
+          {
+            serverId: "srv_ssh",
+            label: "SSH Box",
+            targetDescription: "ssh://alice@build.example.com:2222 (daemon port 6767)",
+          },
+        ],
+      };
+    }
+    if (rpcDef.name === "desktop.execute") {
+      return {
+        status: "launched",
+        effectiveAction: input.action,
+        targetLabel: "Finder",
+        resolvedLocalPath: "/Volumes/build/app.ts",
+        detail: "/Volumes/build/app.ts",
+        reason: null,
+        candidates: [],
+      };
+    }
+    return {};
   },
   addWorkspacePanel(spec) {
     registeredPanels.push(spec);
@@ -361,70 +435,39 @@ const clientDispose = clientContribute({
   },
 });
 
-assert.equal(registeredPanels.length, 1);
+assert.equal(registeredPanels.length, 2);
 assert.equal(registeredPanels[0].id, "browser");
 assert.deepEqual(Array.from(registeredPanels[0].locations), ["explorer", "workspace"]);
-assert.equal(registeredScreens.length, 1);
-assert.equal(registeredScreens[0].id, "connections");
-assert.equal(registeredSidebarItems.length, 1);
-assert.equal(registeredSidebarItems[0].id, "file-port-connections");
+assert.equal(registeredPanels[1].id, "editor");
+assert.deepEqual(Array.from(registeredPanels[1].locations), ["workspace"]);
+assert.equal(registeredScreens.length, 0, "Zero standalone plugin screens (no pairing/Connections jump!)");
+assert.equal(registeredSidebarItems.length, 0, "Zero global sidebar items");
 assert.equal(registeredSettings.length, 1);
 assert.equal(registeredSettings[0].id, "settings");
-assert.equal(registeredCommands.length, 2);
+assert.equal(registeredCommands.length, 1);
+assert.equal(registeredCommands[0].id, "open-file-port-explorer");
 
-// Exercise the REAL registered same-window receiver from index.client.tsx!
-const SidebarComp = registeredSidebarItems[0].Component;
-SidebarComp({ host: { id: "srv_local_eval", label: "Local" }, currentScreen: null, openScreen: () => {} });
-const handoffBus = clientSandbox.__filePortDesktopHandoffBusV1__;
-assert.ok(handoffBus && typeof handoffBus.receivers?.get === "function", "Expected handoff bus to be initialized");
-const realReceiver = handoffBus.receivers.get("srv_local_eval");
-assert.equal(typeof realReceiver, "function", "Expected SidebarItem to register real desktop receiver");
-
-const pendingReq = {
-  requestId: "req-eval-01",
-  desktopHostId: "srv_local_eval",
-  remoteHostId: "srv_remote_eval",
-  remoteHostName: "build.example.com",
-  remotePath: "/srv/projects/app.ts",
-  remoteFlavor: "posix",
-  entryKind: "file",
+// Exercise the REAL registered zero-pairing Desktop RPC Bridge from index.client.tsx!
+const desktopRegistry = clientSandbox.__filePortDesktopBridgeV2__;
+assert.ok(desktopRegistry && desktopRegistry.bridges instanceof Map, "Expected __filePortDesktopBridgeV2__ registry");
+assert.equal(desktopRegistry.bridges.size, 1, "Expected 1 live desktop host bridge registered");
+const [liveBridge] = [...desktopRegistry.bridges.values()];
+const warmedInfo = await liveBridge.refreshInfo();
+assert.equal(warmedInfo?.selfServerId, "srv_local_eval");
+const execRes = await liveBridge.executeDesktop({
+  mode: "remote_mount",
+  remoteHostId: "srv_ssh",
+  remotePath: "/srv/app.ts",
   action: "reveal",
-  createdAtMs: Date.now(),
-  expiresAtMs: Date.now() + 60_000,
-};
-handoffBus.pendingRequests.set(pendingReq.requestId, pendingReq);
-
-// 1) Disabled preference -> receiver MUST fail closed and NOT open any screen!
-const rejectedDisabled = await realReceiver(pendingReq);
-assert.equal(rejectedDisabled.accepted, false);
-assert.equal(rejectedDisabled.status, "rejected");
-assert.equal(openedScreens.length, 0);
-
-// 2) Enable preference, test expired request -> MUST reject!
-mockHandoffPref = {
-  ...mockHandoffPref,
-  values: { enableSameWindowHandoff: true },
-};
-SidebarComp({ host: { id: "srv_local_eval", label: "Local" }, currentScreen: null, openScreen: () => {} });
-const expiredReq = { ...pendingReq, requestId: "req-eval-expired", expiresAtMs: Date.now() - 1000 };
-handoffBus.pendingRequests.set(expiredReq.requestId, expiredReq);
-const rejectedExpired = await realReceiver(expiredReq);
-assert.equal(rejectedExpired.accepted, false);
-assert.equal(rejectedExpired.status, "rejected");
-assert.equal(openedScreens.length, 0);
-
-// 3) Valid unexpired request with handoff enabled -> prompt-only Connections screen!
-const prompted = await realReceiver(pendingReq);
-assert.equal(prompted.accepted, true);
-assert.equal(prompted.status, "prompted");
-assert.equal(openedScreens.length, 1);
-assert.equal(openedScreens[0].screenId, "connections");
-assert.equal(openedScreens[0].params.req, pendingReq.requestId);
+});
+assert.equal(execRes.status, "launched");
+assert.equal(execRes.targetLabel, "Finder");
+assert.equal(openedScreens.length, 0, "Zero screen switches during direct desktop execution!");
 
 if (typeof clientDispose === "function") {
   await clientDispose();
 }
-assert.equal(handoffBus.receivers.has("srv_local_eval"), false, "Dispose must unregister desktop receiver");
+assert.equal(desktopRegistry.bridges.size, 0, "Dispose must unregister desktop bridge");
 
 console.log(
   `Paseo-compatible CJS bundles OK & evaluated (${targetDir}): client ${size(client)} bytes, server ${size(server)} bytes, ${registeredHandlers.size} RPCs verified.`,

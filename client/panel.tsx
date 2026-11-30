@@ -1,11 +1,10 @@
-import type { PluginOpenScreenInput, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc, useSettings, useTabState, useTranslation, useWorkspace } from "@getpaseo/plugin/client";
 import {
   copyText,
   FlatList,
   Icon,
   Loading,
-  Markdown,
   Modal,
   ScrollView,
   TextInput,
@@ -14,14 +13,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LayoutChangeEvent, Pressable, Text, View } from "react-native";
 import {
-  desktopOpen,
-  desktopPairStatus,
-  desktopResolve,
+  desktopExecute,
   dirList,
   dirParent,
   dirResolvePath,
   entryCopy,
   entryCreate,
+  entryDeletePermanent,
   entryMove,
   entryPreview,
   entryRename,
@@ -36,24 +34,18 @@ import {
   sessionOpen,
   trashPut,
 } from "../shared/contracts";
-import {
-  encodeRelativePathForMarkdown,
-  escapeMarkdownLinkLabel,
-  formatByteSize,
-  formatSshUri,
-  isSafeSshHost,
-} from "../shared/frames";
+import { formatByteSize } from "../shared/frames";
 import {
   DEFAULT_PANEL_TAB_STATE,
   deviceSettingsDefinition,
   PanelTabStateSchema,
   type DesktopActionKind,
+  type DesktopCandidate,
   type DirectoryContext,
   type EntryKind,
   type FileEntry,
   type HostCapabilities,
   type LinkTargetKind,
-  type MutationConflict,
   type RootGrant,
   type RootMode,
   type SearchHit,
@@ -68,40 +60,40 @@ import {
   useOpenPaseoTerminalAtDir,
   useTransferRpc,
 } from "./actions";
+import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
+import { openDiffInSideEditor, openFileInSideEditor } from "./editor";
 import { messages } from "./messages";
 import { useTransferQueue } from "./transfers";
 import {
-  ActionMenuModal,
   Badge,
   Banner,
   Button,
+  ConfirmDialog,
   Divider,
-  InputDialog,
+  FloatingContextMenu,
   useText,
   type ActionMenuItem,
 } from "./ui";
 import {
   acquireSaveTargetOnGesture,
+  attachContainerContextMenu,
   attachDropAndPasteTarget,
   attachRowWebHandlers,
   attachTreeKeyboardHandler,
-  createDesktopProof,
-  dispatchDesktopHandoff,
-  getOrCreateDeviceId,
-  hasLocalDesktopReceiver,
+  detectClientMacLike,
+  findBestDesktopBridge,
   isWebPlatform,
   pickLocalFiles,
-  readPairedCredential,
   readStoredJson,
-  storePendingHandoffRequest,
-  updatePairedEpoch,
+  toContainerRelativeCoords,
   writeStoredJson,
   type DroppedUploadItem,
+  type RegisteredDesktopHostBridge,
 } from "./web";
 
 interface PanelExtraProps {
-  openScreen(input: PluginOpenScreenInput): void;
+  openSideEditor(): void;
 }
 
 interface ClipboardState {
@@ -119,15 +111,72 @@ interface DropTargetDir {
   displayPath: string;
 }
 
-function entryIconName(entry: FileEntry): string {
-  if (entry.kind === "directory") return "Folder";
+interface ExpandedDirBranch {
+  dirCap: string;
+  displayPath: string;
+  loading: boolean;
+  items: FileEntry[];
+}
+
+interface InlineCreateState {
+  kind: "file" | "directory";
+  parentCap: string;
+  parentPath: string;
+  depth: number;
+}
+
+interface FloatingMenuState {
+  anchor: { x: number; y: number };
+  target: FileEntry | null;
+  parentPath: string;
+  parentCap: string;
+}
+
+interface PendingDesktopRequest {
+  target: FileEntry | null;
+  action: DesktopActionKind;
+  parentPath: string;
+  parentCap: string;
+}
+
+type VisibleTreeNode =
+  | {
+      kind: "entry";
+      key: string;
+      entry: FileEntry;
+      depth: number;
+      parentPath: string;
+      parentCap: string;
+      isFolderLike: boolean;
+      isExpanded: boolean;
+    }
+  | {
+      kind: "inline-create";
+      key: string;
+      createKind: "file" | "directory";
+      depth: number;
+      parentPath: string;
+      parentCap: string;
+    }
+  | {
+      kind: "loading";
+      key: string;
+      depth: number;
+    };
+
+function isFolderLikeEntry(entry: FileEntry): boolean {
+  return entry.kind === "directory" || (entry.kind === "link" && entry.linkTargetKind === "directory");
+}
+
+function entryIconName(entry: FileEntry, expanded = false): string {
+  if (entry.kind === "directory") return expanded ? "FolderOpen" : "Folder";
   if (entry.kind === "link") {
     return entry.linkTargetKind === "directory" ? "FolderSymlink" : "Link2";
   }
   const lower = entry.name.toLowerCase();
-  if (/\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|h|sh|zsh)$/.test(lower)) return "FileCode2";
+  if (/\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|cc|h|hpp|s|asm|sh|zsh)$/.test(lower)) return "FileCode2";
   if (/\.(json|yaml|yml|toml|ini|env|xml)$/.test(lower)) return "FileJson";
-  if (/\.(md|mdx|txt|rst)$/.test(lower)) return "FileText";
+  if (/\.(md|mdx|txt|rst|used|log)$/.test(lower)) return "FileText";
   if (/\.(png|jpg|jpeg|webp|gif|svg|ico)$/.test(lower)) return "FileImage";
   if (/\.(zip|tar|gz|tgz|bz2|xz|7z)$/.test(lower)) return "FileArchive";
   return "File";
@@ -148,8 +197,108 @@ function linkKindLabelKey(kind: LinkTargetKind): `linkKind.${LinkTargetKind}` {
   return `linkKind.${kind}`;
 }
 
+function InlineNameRow({
+  depth,
+  icon,
+  initialValue,
+  placeholder,
+  theme,
+  onCommit,
+  onCancel,
+}: {
+  depth: number;
+  icon: string;
+  initialValue: string;
+  placeholder: string;
+  theme: PluginWorkspacePanelProps["theme"];
+  onCommit(value: string): void;
+  onCancel(): void;
+}) {
+  const c = theme.colors;
+  const [draft, setDraft] = useState(initialValue);
+  const committedRef = useRef(false);
+
+  const submit = () => {
+    if (committedRef.current) return;
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      committedRef.current = true;
+      onCancel();
+      return;
+    }
+    committedRef.current = true;
+    onCommit(trimmed);
+  };
+
+  return (
+    <View
+      style={{
+        height: 28,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingLeft: 8 + depth * 14,
+        paddingRight: 8,
+        gap: 6,
+        backgroundColor: c.surface2,
+        borderLeftWidth: 2,
+        borderLeftColor: c.accent,
+      }}
+    >
+      <Icon name={icon} size={14} color={c.accent} />
+      <TextInput
+        value={draft}
+        onChangeText={setDraft}
+        placeholder={placeholder}
+        placeholderTextColor={c.foregroundMuted}
+        autoFocus
+        selectTextOnFocus
+        onSubmitEditing={submit}
+        onBlur={() => {
+          if (!committedRef.current) onCancel();
+        }}
+        style={{
+          flex: 1,
+          height: 22,
+          paddingHorizontal: 6,
+          paddingVertical: 1,
+          borderWidth: 1,
+          borderColor: c.accent,
+          borderRadius: 3,
+          color: c.foreground,
+          backgroundColor: c.surface0,
+          fontSize: 12,
+        }}
+      />
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Confirm"
+        onPress={submit}
+        hitSlop={4}
+        style={{ padding: 2 }}
+      >
+        <Icon name="Check" size={13} color={c.statusSuccess} />
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Cancel"
+        onPress={() => {
+          committedRef.current = true;
+          onCancel();
+        }}
+        hitSlop={4}
+        style={{ padding: 2 }}
+      >
+        <Icon name="X" size={13} color={c.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
 function TreeRow({
   entry,
+  depth,
+  isFolderLike,
+  isExpanded,
   selected,
   dropHovered,
   compact,
@@ -158,11 +307,15 @@ function TreeRow({
   menuButtonLabel,
   linkKindLabel,
   onSelect,
+  onToggleExpand,
   onActivate,
-  onOpenMenu,
+  onOpenMenuAt,
   onDragHoverChange,
 }: {
   entry: FileEntry;
+  depth: number;
+  isFolderLike: boolean;
+  isExpanded: boolean;
   selected: boolean;
   dropHovered: boolean;
   compact: boolean;
@@ -171,32 +324,45 @@ function TreeRow({
   menuButtonLabel: string;
   linkKindLabel?: string;
   onSelect(): void;
+  onToggleExpand?(): void;
   onActivate(): void;
-  onOpenMenu(): void;
+  onOpenMenuAt(coords?: { x: number; y: number }): void;
   onDragHoverChange?(hovered: boolean): void;
 }) {
   const c = theme.colors;
   const tx = useText(theme);
   const rowRef = useRef<unknown>(null);
   const lastTapRef = useRef<number>(0);
+  const [hovered, setHovered] = useState(false);
 
   useEffect(() => {
     return attachRowWebHandlers(rowRef.current, {
-      onContextMenu: () => {
+      onContextMenu: (coords) => {
         onSelect();
-        onOpenMenu();
+        onOpenMenuAt(coords);
       },
       onDragHoverChange,
+      onHoverChange: setHovered,
     });
-  }, [onDragHoverChange, onOpenMenu, onSelect]);
+  }, [onDragHoverChange, onOpenMenuAt, onSelect]);
 
   const handlePress = () => {
     const now = Date.now();
     const isDouble = now - lastTapRef.current < 320;
     lastTapRef.current = now;
     onSelect();
-    if (isDouble || entry.kind === "directory" || (entry.kind === "link" && entry.linkTargetKind === "directory")) {
-      if (isDouble || compact) onActivate();
+    if (isFolderLike) {
+      if (isDouble) {
+        onActivate();
+      } else if (onToggleExpand) {
+        onToggleExpand();
+      } else if (compact) {
+        onActivate();
+      }
+      return;
+    }
+    if (isDouble || compact) {
+      onActivate();
     }
   };
 
@@ -208,21 +374,37 @@ function TreeRow({
         onPress={handlePress}
         onLongPress={() => {
           onSelect();
-          onOpenMenu();
+          onOpenMenuAt();
         }}
         style={({ pressed }) => ({
-          height: compact ? 40 : 28,
+          height: compact ? 38 : 26,
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: 8,
-          gap: 7,
+          paddingLeft: 6 + depth * 14,
+          paddingRight: 8,
+          gap: 5,
           borderLeftWidth: 2,
           borderLeftColor: dropHovered || selected ? c.accent : "transparent",
-          backgroundColor: dropHovered ? c.surface2 : selected ? c.surface2 : pressed ? c.surface1 : "transparent",
+          backgroundColor: dropHovered
+            ? c.surface2
+            : selected
+              ? c.surface2
+              : hovered || pressed
+                ? c.surface1
+                : "transparent",
         })}
       >
+        <View style={{ width: 14, alignItems: "center", justifyContent: "center" }}>
+          {isFolderLike && onToggleExpand ? (
+            <Icon
+              name={isExpanded ? "ChevronDown" : "ChevronRight"}
+              size={12}
+              color={c.foregroundMuted}
+            />
+          ) : null}
+        </View>
         <Icon
-          name={entryIconName(entry)}
+          name={entryIconName(entry, isExpanded)}
           size={14}
           color={entry.kind === "directory" ? c.accent : entry.hidden ? c.foregroundMuted : c.foreground}
         />
@@ -246,27 +428,29 @@ function TreeRow({
         ) : null}
         {showColumns ? (
           <>
-            <Text style={[tx.monoMuted, { width: 72, textAlign: "right" }]}>
+            <Text style={[tx.monoMuted, { width: 70, textAlign: "right" }]}>
               {entry.kind === "file" ? formatByteSize(entry.size) : "—"}
             </Text>
-            <Text style={[tx.monoMuted, { width: 118, textAlign: "right" }]}>
+            <Text style={[tx.monoMuted, { width: 114, textAlign: "right" }]}>
               {formatShortDate(entry.modifiedAt)}
             </Text>
           </>
         ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={menuButtonLabel}
-          onPress={(e) => {
-            e.stopPropagation?.();
-            onSelect();
-            onOpenMenu();
-          }}
-          hitSlop={6}
-          style={{ padding: 2 }}
-        >
-          <Icon name="MoreHorizontal" size={13} color={c.foregroundMuted} />
-        </Pressable>
+        {hovered || selected || compact ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={menuButtonLabel}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              onSelect();
+              onOpenMenuAt();
+            }}
+            hitSlop={6}
+            style={{ padding: 2 }}
+          >
+            <Icon name="MoreHorizontal" size={13} color={c.foregroundMuted} />
+          </Pressable>
+        ) : null}
       </Pressable>
     </View>
   );
@@ -278,7 +462,7 @@ export function FilePortPanel({
   layout,
   workspaceId,
   tab,
-  openScreen,
+  openSideEditor,
 }: PluginWorkspacePanelProps & PanelExtraProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
@@ -290,8 +474,9 @@ export function FilePortPanel({
   const transferRpc = useTransferRpc();
   const { queue, items: transferItems } = useTransferQueue(host.id);
   const openPaseoTerminal = useOpenPaseoTerminalAtDir(host.id, workspaceId);
+  const isMac = useMemo(() => detectClientMacLike(), []);
 
-  // RPC bindings
+  // RPC bindings (100% zero pairing!)
   const callSessionOpen = useRpc(sessionOpen);
   const callDirList = useRpc(dirList);
   const callDirParent = useRpc(dirParent);
@@ -305,27 +490,26 @@ export function FilePortPanel({
   const callEntryRename = useRpc(entryRename);
   const callEntryCopy = useRpc(entryCopy);
   const callEntryMove = useRpc(entryMove);
+  const callEntryDeletePermanent = useRpc(entryDeletePermanent);
   const callTrashPut = useRpc(trashPut);
   const callSearchStart = useRpc(searchStart);
   const callJobStatus = useRpc(jobStatus);
   const callJobCancel = useRpc(jobCancel);
   const callOpStatus = useRpc(opStatus);
-  const callDesktopResolve = useRpc(desktopResolve);
-  const callDesktopOpen = useRpc(desktopOpen);
-  const callDesktopPairStatus = useRpc(desktopPairStatus);
+  const callDesktopExecute = useRpc(desktopExecute);
 
-  // Extract primitive device preferences so React effects NEVER depend on the fresh `useSettings()` object!
+  // Primitive device preferences (never depend on fresh useSettings object)
   const prefsReady = devicePrefs.status === "ready";
   const prefShowHidden = prefsReady ? devicePrefs.values.showHiddenFiles : false;
   const prefSortField: SortField = prefsReady ? devicePrefs.values.sortField : "name";
   const prefSortDirection: SortDirection = prefsReady ? devicePrefs.values.sortDirection : "asc";
-  const prefRememberRecents = prefsReady ? devicePrefs.values.rememberRecentPaths : false;
-  const prefSameWindowHandoff = prefsReady ? devicePrefs.values.enableSameWindowHandoff === true : false;
+  const prefRememberRecents = prefsReady ? devicePrefs.values.rememberRecentPaths : true;
   const prefShowPreviewWide = !prefsReady || devicePrefs.values.showPreviewPaneOnWide;
   const preferredDesktopHostId = prefsReady ? devicePrefs.values.preferredDesktopHostId.trim() : "";
 
-  // Layout measurement (panel width can be narrow 240pt even in wide desktop window)
+  // Panel layout bounds (used for responsive columns AND floating menu clamping)
   const [panelWidth, setPanelWidth] = useState(320);
+  const [panelHeight, setPanelHeight] = useState(640);
   const showColumns = !layout.compact && panelWidth >= 600;
   const showInspector = !layout.compact && panelWidth >= 840 && prefShowPreviewWide;
 
@@ -340,7 +524,10 @@ export function FilePortPanel({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Monotonic sequencing refs to reject out-of-order listings and track active mounted state.
+  // VS Code expandable tree state (keyed by folder displayPath)
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, ExpandedDirBranch>>({});
+
+  // Monotonic sequencing refs
   const mountedRef = useRef(true);
   const activeSessionRef = useRef<string | null>(null);
   const loadGenRef = useRef(0);
@@ -363,7 +550,7 @@ export function FilePortPanel({
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
 
-  // View preferences (synced cleanly once devicePrefs becomes ready, respecting explicit tab overrides)
+  // View preferences
   const [showHidden, setShowHidden] = useState(tabState.showHidden ?? false);
   const [sortField, setSortField] = useState<SortField>(tabState.sortField ?? "name");
   const [sortDirection, setSortDirection] = useState<SortDirection>(tabState.sortDirection ?? "asc");
@@ -381,13 +568,20 @@ export function FilePortPanel({
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
 
-  // Selection, actual parent directory & cap (supports recursive search hits!), & inspector preview
+  // Selection, inline editing, compare source & inspector
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(null);
   const [selectedParentPath, setSelectedParentPath] = useState<string | null>(null);
   const [selectedParentCap, setSelectedParentCap] = useState<string | null>(null);
+  const [compareSource, setCompareSource] = useState<FileEntry | null>(null);
+  const [renamingNode, setRenamingNode] = useState<{
+    entry: FileEntry;
+    parentPath: string;
+    parentCap: string;
+  } | null>(null);
+  const [inlineCreate, setInlineCreate] = useState<InlineCreateState | null>(null);
+
   const [selectedStat, setSelectedStat] = useState<{
     workspaceRelativePath: string | null;
-    canOpenInPaseo: boolean;
     canPreview: boolean;
     linkTargetDisplay: string | null;
     grantTargetDir: string | null;
@@ -401,26 +595,37 @@ export function FilePortPanel({
     reason?: string;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewModalOpen, setPreviewModalOpen] = useState(false);
 
-  // Modals, drag target & clipboard
-  const [menuTarget, setMenuTarget] = useState<FileEntry | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
+  // Floating context menu (VS Code style) + compact dialogs only where destructive/needed
+  const [floatingMenu, setFloatingMenu] = useState<FloatingMenuState | null>(null);
   const [toolbarMenuOpen, setToolbarMenuOpen] = useState(false);
   const [rootsMenuOpen, setRootsMenuOpen] = useState(false);
   const [grantPrompt, setGrantPrompt] = useState<ParentGrantPrompt | null>(null);
-  const [createDialog, setCreateDialog] = useState<{ kind: "file" | "directory"; parentCap: string } | null>(null);
-  const [renameDialog, setRenameDialog] = useState<FileEntry | null>(null);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<{
+    entry: FileEntry;
+    parentPath: string;
+  } | null>(null);
+  const [deletingPermanent, setDeletingPermanent] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [transfersOpen, setTransfersOpen] = useState(false);
-  const [manualLocatorModal, setManualLocatorModal] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [hoveredDropDir, setHoveredDropDir] = useState<DropTargetDir | null>(null);
   const hoveredDropDirRef = useRef<DropTargetDir | null>(null);
   const [recentPaths, setRecentPaths] = useState<string[]>([]);
 
-  // Recursive search state (with pagination guard and automatic cancellation on close/unmount)
+  // Inline quick-bind / disambiguation for unmounted or ambiguous SSH mounts (never switches screens!)
+  const [quickBindState, setQuickBindState] = useState<{
+    bridge: RegisteredDesktopHostBridge;
+    remotePrefix: string;
+    pending: PendingDesktopRequest;
+  } | null>(null);
+  const [ambiguousDesktop, setAmbiguousDesktop] = useState<{
+    candidates: DesktopCandidate[];
+    pending: PendingDesktopRequest;
+  } | null>(null);
+
+  // Recursive search state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchJobId, setSearchJobId] = useState<string | null>(null);
@@ -438,10 +643,10 @@ export function FilePortPanel({
   searchLoadedCountRef.current = searchHits.length;
 
   const containerRef = useRef<unknown>(null);
+  const treeBgRef = useRef<unknown>(null);
 
   const recordRecentPath = useCallback(
     (dirPath: string) => {
-      // Fail closed: ONLY record recent paths once device settings affirmatively allow it!
       if (!prefsReady || !prefRememberRecents) return;
       const key = `recents:${host.id}`;
       const existing = readStoredJson<string[]>(key) ?? [];
@@ -452,7 +657,6 @@ export function FilePortPanel({
     [host.id, prefRememberRecents, prefsReady],
   );
 
-  // Load recent paths when modal opens (depends ONLY on primitives — NEVER `devicePrefs` object!).
   useEffect(() => {
     if (!rootsMenuOpen) return;
     if (prefsReady && prefRememberRecents) {
@@ -483,7 +687,6 @@ export function FilePortPanel({
           filter: filterText.trim() || undefined,
           bypassCache: options.bypassCache,
         });
-        // Reject out-of-order or stale-session responses!
         if (!mountedRef.current || gen !== loadGenRef.current || sess !== activeSessionRef.current) {
           return;
         }
@@ -495,6 +698,11 @@ export function FilePortPanel({
         setNextCursor(res.nextCursor);
 
         if (!options.append) {
+          if (prevDirPath !== res.directory.displayPath) {
+            setExpandedDirs({});
+            setRenamingNode(null);
+            setInlineCreate(null);
+          }
           setSelectedEntry((prevSel) => {
             if (!prevSel || prevDirPath !== res.directory.displayPath) return null;
             return res.items.find((item) => item.displayPath === prevSel.displayPath) ?? null;
@@ -504,7 +712,6 @@ export function FilePortPanel({
         }
 
         recordRecentPath(res.directory.displayPath);
-        // Persist ONLY explicit user view overrides into tabState so global device preference updates still apply!
         setTabState(
           userToggledViewRef.current
             ? {
@@ -550,7 +757,105 @@ export function FilePortPanel({
     ],
   );
 
-  // Initialize FilePort session for the active workspace.
+  // Refresh a specific expanded child branch OR root directory after a mutation
+  const refreshBranchOrRoot = useCallback(
+    async (targetParentPath?: string | null) => {
+      if (!sessionId || !currentDir) return;
+      if (targetParentPath && targetParentPath !== currentDir.displayPath) {
+        const branch = expandedDirs[targetParentPath];
+        if (branch) {
+          try {
+            const res = await callDirList({
+              session: sessionId,
+              dir: branch.dirCap,
+              limit: 200,
+              hidden: showHidden,
+              sort: sortField,
+              direction: sortDirection,
+              bypassCache: true,
+            });
+            if (mountedRef.current) {
+              setExpandedDirs((prev) => {
+                if (!prev[targetParentPath]) return prev;
+                return {
+                  ...prev,
+                  [targetParentPath]: {
+                    dirCap: res.directory.dir,
+                    displayPath: res.directory.displayPath,
+                    loading: false,
+                    items: res.items,
+                  },
+                };
+              });
+            }
+            return;
+          } catch {
+            // Fall through to root refresh.
+          }
+        }
+      }
+      await loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
+    },
+    [callDirList, currentDir, expandedDirs, loadDirectory, sessionId, showHidden, sortDirection, sortField],
+  );
+
+  const toggleExpandDir = useCallback(
+    async (entry: FileEntry) => {
+      if (!sessionId || !isFolderLikeEntry(entry)) return;
+      const key = entry.displayPath;
+      if (expandedDirs[key]) {
+        setExpandedDirs((prev) => {
+          const next = { ...prev };
+          for (const k of Object.keys(next)) {
+            if (k === key || k.startsWith(`${key}/`) || k.startsWith(`${key}\\`)) {
+              delete next[k];
+            }
+          }
+          return next;
+        });
+        return;
+      }
+      setExpandedDirs((prev) => ({
+        ...prev,
+        [key]: { dirCap: entry.id, displayPath: key, loading: true, items: [] },
+      }));
+      try {
+        const res = await callDirList({
+          session: sessionId,
+          dir: entry.id,
+          limit: 200,
+          hidden: showHidden,
+          sort: sortField,
+          direction: sortDirection,
+        });
+        if (!mountedRef.current) return;
+        setExpandedDirs((prev) => {
+          if (!prev[key]) return prev;
+          return {
+            ...prev,
+            [key]: {
+              dirCap: res.directory.dir,
+              displayPath: res.directory.displayPath,
+              loading: false,
+              items: res.items,
+            },
+          };
+        });
+      } catch (error) {
+        if (mountedRef.current) {
+          setExpandedDirs((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          toast.error(error instanceof Error ? error.message : String(error));
+        }
+      }
+    },
+    [callDirList, expandedDirs, sessionId, showHidden, sortDirection, sortField, toast],
+  );
+
+  // Initialize FilePort session for active workspace.
   useEffect(() => {
     let active = true;
     loadGenRef.current += 1;
@@ -558,6 +863,7 @@ export function FilePortPanel({
     setErrorMsg(null);
     setSelectedEntry(null);
     setSelectedParentPath(null);
+    setExpandedDirs({});
     void (async () => {
       try {
         const opened = await callSessionOpen({ workspaceId, protocol: 1 });
@@ -595,17 +901,18 @@ export function FilePortPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [host.id, workspaceId, workspaceDir]);
 
-  // Reload current directory when view filters/sorting change.
+  // Reload current directory & collapse stale expansions when filters/sort change.
   const currentDirCap = currentDir?.dir ?? null;
   useEffect(() => {
     if (!sessionId || !currentDirCap) return;
+    setExpandedDirs({});
     void loadDirectory(sessionId, currentDirCap, { pushHistory: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showHidden, sortField, sortDirection, filterText]);
 
-  // Inspect & preview selected entry.
+  // Inspect & preview selected entry when wide inspector pane is visible.
   useEffect(() => {
-    if (!sessionId || !selectedEntry) {
+    if (!sessionId || !selectedEntry || !showInspector) {
       setSelectedStat(null);
       setPreviewData(null);
       return;
@@ -618,12 +925,11 @@ export function FilePortPanel({
         if (!active) return;
         setSelectedStat({
           workspaceRelativePath: st.workspaceRelativePath,
-          canOpenInPaseo: st.canOpenInPaseo,
           canPreview: st.canPreview,
           linkTargetDisplay: st.linkTargetDisplay,
           grantTargetDir: st.grantTargetDir,
         });
-        if (st.canPreview && (showInspector || previewModalOpen)) {
+        if (st.canPreview) {
           const prev = await callEntryPreview({ session: sessionId, entry: selectedEntry.id });
           if (active) setPreviewData(prev);
         } else {
@@ -641,10 +947,11 @@ export function FilePortPanel({
     return () => {
       active = false;
     };
-  }, [callEntryPreview, callEntryStat, previewModalOpen, selectedEntry, sessionId, showInspector]);
+  }, [callEntryPreview, callEntryStat, selectedEntry, sessionId, showInspector]);
 
   const refreshCurrent = useCallback(() => {
     if (!sessionId || !currentDir) return;
+    setExpandedDirs({});
     void loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
   }, [currentDir, loadDirectory, sessionId]);
 
@@ -734,7 +1041,6 @@ export function FilePortPanel({
         targetDisplayPath: destPath,
         dropped,
         onDirectoryMutated: () => {
-          // Compare stable `(originSession, originDirPath)` (NOT ephemeral dirCap!) and coalesce batch refreshes.
           if (
             !mountedRef.current ||
             activeSessionRef.current !== originSession ||
@@ -754,17 +1060,16 @@ export function FilePortPanel({
               activeSessionRef.current === originSession &&
               currentDirPathRef.current === originDirPath
             ) {
-              void loadDirectory(originSession, liveCap, { pushHistory: false, bypassCache: true });
+              void refreshBranchOrRoot(destPath);
             }
           }, 120);
         },
       });
     },
-    [currentDir, loadDirectory, queue, sessionId, transferRpc],
+    [currentDir, queue, refreshBranchOrRoot, sessionId, transferRpc],
   );
 
-  // Attach Desktop drag-and-drop & paste target to panel root.
-  // `getDropTarget` captures hovered folder SYNCHRONOUSLY inside onDrop BEFORE drag/hover state clears!
+  // Desktop drag-and-drop & clipboard file paste onto current directory or hovered folder row
   useEffect(() => {
     return attachDropAndPasteTarget<DropTargetDir>(containerRef.current, {
       getDropTarget: () => hoveredDropDirRef.current,
@@ -792,1173 +1097,1311 @@ export function FilePortPanel({
     });
   }, [currentDir?.dir, currentDir?.displayPath, handleUploadItems, t, toast]);
 
-  const isBrowsingPreferredDesktop = Boolean(preferredDesktopHostId && host.id === preferredDesktopHostId);
+  // Background right-click opens VS Code context menu for current directory
+  useEffect(() => {
+    return attachContainerContextMenu(treeBgRef.current, (coords) => {
+      if (!currentDir) return;
+      setToolbarMenuOpen(false);
+      setFloatingMenu({
+        anchor: toContainerRelativeCoords(containerRef.current, coords.x, coords.y),
+        target: null,
+        parentPath: currentDir.displayPath,
+        parentCap: currentDir.dir,
+      });
+    });
+  }, [currentDir]);
 
-  const refreshLocalPairingEpoch = useCallback(async (): Promise<boolean> => {
-    try {
-      const status = await callDesktopPairStatus({ deviceId: getOrCreateDeviceId() });
-      if (status.paired) {
-        updatePairedEpoch(host.id, status.hostInstanceId, status.epoch);
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }, [callDesktopPairStatus, host.id]);
+  // Direct 1-click file open in Paseo workspace side tab (ZERO popup modal, ZERO 2-click jump!)
+  const openFileDirectly = useCallback(
+    (entry: FileEntry, parentPath: string, initialView?: "text" | "hex") => {
+      if (!sessionId) return;
+      openFileInSideEditor(workspaceId, {
+        hostId: host.id,
+        sessionId,
+        entry,
+        parentPath,
+        initialView,
+      });
+      openSideEditor();
+    },
+    [host.id, openSideEditor, sessionId, workspaceId],
+  );
 
-  // Execute desktop action (Reveal in Finder/Explorer or Open Native/SSH Terminal)
+  // Zero-pairing 1-click Desktop Action ("Show in File Explorer/Finder", "Open With...", "Open External Terminal")
   const triggerDesktopAction = useCallback(
-    async (entry: FileEntry | null, action: DesktopActionKind) => {
-      const targetPath = entry?.displayPath ?? currentDir?.displayPath;
-      const targetCap = entry?.id ?? currentDir?.dir;
-      const entryKind = entry?.kind ?? "directory";
-      const parentDirPath =
-        entry?.kind === "directory"
-          ? entry.displayPath
-          : (selectedParentPath ?? currentDir?.displayPath ?? undefined);
-      if (!targetPath) return;
+    async (
+      req: PendingDesktopRequest,
+      override?: { preferredMappingId?: string; preferredLocalPath?: string; fallbackSshTried?: boolean },
+    ) => {
+      if (!sessionId || !currentDir) return;
+      const targetCap = req.target ? req.target.id : req.parentCap;
+      const targetPath = req.target ? req.target.displayPath : req.parentPath;
+      const dirPath = req.target && !isFolderLikeEntry(req.target) ? req.parentPath : targetPath;
+      const remoteFlavor = capabilities?.pathFlavor ?? "posix";
 
-      // Require explicit desktop selection — NEVER default to remote host R!
-      if (!prefsReady || !preferredDesktopHostId) {
-        toast.show(t("connections.selectDesktopFirst"), { variant: "warning" });
-        return;
-      }
-
-      // Case A: Browsing the explicitly configured & paired local desktop daemon directly.
-      // Authenticates via L's active `(localSession, localTargetCap)` — NEVER caller-supplied hostInstanceId!
-      if (host.id === preferredDesktopHostId) {
-        if (!sessionId || !targetCap) return;
-        if (!readPairedCredential(host.id)) {
-          toast.show(t("connections.pairMissing"), { variant: "warning" });
-          openScreen({ screenId: "connections" });
-          return;
-        }
-        const resolvePayload = {
-          mode: "local_workspace" as const,
-          localSession: sessionId,
-          localTargetCap: targetCap,
-          remoteFlavor: capabilities?.pathFlavor ?? "posix",
-          action,
-        };
-        const runResolve = async () => {
-          const proof = createDesktopProof(host.id, "desktop.resolve", resolvePayload);
-          if (!proof) throw new Error(t("connections.pairMissing"));
-          return callDesktopResolve({ proof, ...resolvePayload });
-        };
-        try {
-          let resolved;
-          try {
-            resolved = await runResolve();
-          } catch (firstErr) {
-            const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-            if (msg.includes("epoch is stale") && (await refreshLocalPairingEpoch())) {
-              resolved = await runResolve();
-            } else {
-              throw firstErr;
-            }
-          }
-          if (resolved.status === "matched" && resolved.actionToken) {
-            const token = resolved.actionToken;
-            const runOpen = async () => {
-              const openPayload = { actionToken: token };
-              const openProof = createDesktopProof(host.id, "desktop.open", openPayload);
-              if (!openProof) throw new Error(t("connections.pairMissing"));
-              return callDesktopOpen({ proof: openProof, actionToken: token });
-            };
-            let opened;
-            try {
-              opened = await runOpen();
-            } catch (openErr) {
-              const msg = openErr instanceof Error ? openErr.message : String(openErr);
-              if (msg.includes("epoch is stale") && (await refreshLocalPairingEpoch())) {
-                opened = await runOpen();
-              } else {
-                throw openErr;
-              }
-            }
-            toast.show(`${opened.targetLabel}: ${opened.detail ?? targetPath}`, { variant: "success" });
+      try {
+        const best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
+        let result;
+        if (!best) {
+          if (capabilities?.supportsNativeDesktopOpen) {
+            result = await callDesktopExecute({
+              mode: "local_workspace",
+              localSession: sessionId,
+              localTargetCap: targetCap,
+              remoteFlavor,
+              action: req.action,
+              preferredMappingId: override?.preferredMappingId,
+              preferredLocalPath: override?.preferredLocalPath,
+            });
+          } else {
+            toast.error(t("common.noGuiSession"));
             return;
           }
-          toast.error(resolved.reason ?? t("connections.handoffUnbound"));
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : String(error));
-        }
-        return;
-      }
-
-      // Case B: Remote SSH host -> create expiring single-use handoff request targeting L.
-      // Do NOT guess or send `"posix"` shell flavor from R; L's desktop-owner mapping controls shell flavor!
-      const remoteFlavor = capabilities?.pathFlavor ?? "posix";
-      const req = storePendingHandoffRequest({
-        desktopHostId: preferredDesktopHostId,
-        remoteHostId: host.id,
-        remoteHostName: capabilities?.hostname ?? host.label,
-        remotePath: targetPath,
-        remoteParentDir: parentDirPath,
-        remoteFlavor,
-        entryKind,
-        action,
-      });
-
-      if (prefSameWindowHandoff && hasLocalDesktopReceiver(preferredDesktopHostId)) {
-        const outcome = await dispatchDesktopHandoff(req);
-        if (outcome.accepted && outcome.status === "prompted") {
-          toast.show(t("connections.handoffQueued"), { variant: "info" });
-          return;
-        }
-      }
-
-      // Fallback when L has no active same-window receiver: copy locator JSON; if clipboard fails, show copyable modal!
-      const locator = JSON.stringify({
-        remoteHostId: req.remoteHostId,
-        remoteHostName: req.remoteHostName,
-        remotePath: req.remotePath,
-        remoteParentDir: req.remoteParentDir,
-        remoteFlavor: req.remoteFlavor,
-        entryKind: req.entryKind,
-        action: req.action,
-      });
-      try {
-        await copyText(locator);
-        toast.show(t("connections.handoffQueued"), { variant: "info" });
-      } catch {
-        setManualLocatorModal(locator);
-      }
-    },
-    [
-      callDesktopOpen,
-      callDesktopResolve,
-      capabilities?.hostname,
-      capabilities?.pathFlavor,
-      currentDir?.dir,
-      currentDir?.displayPath,
-      host.id,
-      host.label,
-      openScreen,
-      prefSameWindowHandoff,
-      preferredDesktopHostId,
-      prefsReady,
-      refreshLocalPairingEpoch,
-      selectedParentPath,
-      sessionId,
-      t,
-      toast,
-    ],
-  );
-
-  // Route "Bind local mount…" strictly to the explicitly selected local desktop host L (never open R's Connections!).
-  const triggerBindLocalMount = useCallback(
-    async (remoteTargetPath: string) => {
-      if (!prefsReady || !preferredDesktopHostId) {
-        toast.show(t("connections.selectDesktopFirst"), { variant: "warning" });
-        return;
-      }
-      const remoteFlavor = capabilities?.pathFlavor ?? "posix";
-      if (host.id === preferredDesktopHostId) {
-        openScreen({
-          screenId: "connections",
-          params: {
-            bindHostId: host.id,
-            bindHostLabel: host.label,
-            bindRemotePath: remoteTargetPath,
-            bindRemoteFlavor: remoteFlavor,
-          },
-        });
-        return;
-      }
-      const req = storePendingHandoffRequest({
-        desktopHostId: preferredDesktopHostId,
-        remoteHostId: host.id,
-        remoteHostName: capabilities?.hostname ?? host.label,
-        remotePath: remoteTargetPath,
-        remoteParentDir: remoteTargetPath,
-        remoteFlavor,
-        entryKind: "directory",
-        action: "reveal",
-        bindOnly: true,
-      });
-      if (prefSameWindowHandoff && hasLocalDesktopReceiver(preferredDesktopHostId)) {
-        const outcome = await dispatchDesktopHandoff(req);
-        if (outcome.accepted && outcome.status === "prompted") {
-          toast.show(t("connections.handoffQueued"), { variant: "info" });
-          return;
-        }
-      }
-      const locator = JSON.stringify({
-        remoteHostId: req.remoteHostId,
-        remoteHostName: req.remoteHostName,
-        remotePath: req.remotePath,
-        remoteParentDir: req.remoteParentDir,
-        remoteFlavor: req.remoteFlavor,
-        entryKind: "directory",
-        action: "reveal",
-        bindOnly: true,
-      });
-      try {
-        await copyText(locator);
-        toast.show(t("connections.handoffQueued"), { variant: "info" });
-      } catch {
-        setManualLocatorModal(locator);
-      }
-    },
-    [
-      capabilities?.hostname,
-      capabilities?.pathFlavor,
-      host.id,
-      host.label,
-      openScreen,
-      prefSameWindowHandoff,
-      preferredDesktopHostId,
-      prefsReady,
-      t,
-      toast,
-    ],
-  );
-
-  const handleActivateEntry = useCallback(
-    async (entry: FileEntry, parentDisplayPath?: string, parentCap?: string) => {
-      if (!sessionId) return;
-      if (entry.kind === "directory" || (entry.kind === "link" && entry.linkTargetKind === "directory")) {
-        setSearchOpen(false);
-        await loadDirectory(sessionId, entry.id);
-        return;
-      }
-      if (entry.kind === "link" && entry.linkTargetKind === "outside") {
-        const st = await callEntryStat({ session: sessionId, entry: entry.id }).catch(() => null);
-        // Use server-computed canonical `grantTargetDir` (never raw `readlink` text!).
-        if (st?.grantTargetDir) {
-          if (capabilities?.allowWiderRootGrants) {
-            setGrantPrompt({ path: st.grantTargetDir });
-          } else {
-            toast.error(t("nav.permissionDenied"));
-          }
-          return;
-        }
-      }
-      setSelectedEntry(entry);
-      setSelectedParentPath(parentDisplayPath ?? currentDir?.displayPath ?? null);
-      setSelectedParentCap(parentCap ?? currentDir?.dir ?? null);
-      if (!showInspector) {
-        setPreviewModalOpen(true);
-      }
-    },
-    [
-      callEntryStat,
-      capabilities?.allowWiderRootGrants,
-      currentDir?.dir,
-      currentDir?.displayPath,
-      loadDirectory,
-      sessionId,
-      showInspector,
-      t,
-      toast,
-    ],
-  );
-
-  // Generic job monitor without an artificial 60-poll cap.
-  const monitorJobToCompletion = useCallback(
-    async (sess: string, jobId: string) => {
-      while (mountedRef.current && activeSessionRef.current === sess) {
-        const st = await callJobStatus({ session: sess, jobId, limit: 100 });
-        if (st.status !== "running") {
-          return st;
-        }
-        await new Promise<void>((r) => {
-          setTimeout(() => r(), 200);
-        });
-      }
-      return null;
-    },
-    [callJobStatus],
-  );
-
-  const formatConflictText = useCallback(
-    (conflict: MutationConflict | undefined, fallback: string): string =>
-      formatConflictForDisplay(
-        conflict,
-        (key, params) => t(key as Parameters<typeof t>[0], params as never),
-        fallback,
-      ),
-    [t],
-  );
-
-  const handleCreateSubmit = async (name: string) => {
-    if (!sessionId || !createDialog) return;
-    try {
-      const receipt = await callEntryCreate({
-        session: sessionId,
-        parent: createDialog.parentCap,
-        kind: createDialog.kind,
-        name,
-        op: randomUuidClient(),
-      });
-      if (receipt.status === "committed") {
-        setCreateDialog(null);
-        refreshCurrent();
-      } else {
-        toast.error(formatConflictText(receipt.conflict, t("common.createFailed")));
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const handleRenameSubmit = async (newName: string) => {
-    if (!sessionId || !renameDialog) return;
-    try {
-      const opId = randomUuidClient();
-      let receipt = await callEntryRename({
-        session: sessionId,
-        entry: renameDialog.id,
-        expectedRev: renameDialog.revision,
-        name: newName,
-        op: opId,
-      });
-      if (receipt.status === "pending") {
-        receipt = await pollPendingOperationReceipt(callOpStatus, sessionId, opId);
-      }
-      if (receipt.status === "committed") {
-        setRenameDialog(null);
-        if (receipt.warnings && receipt.warnings.length > 0) {
-          toast.show(formatConflictText(receipt.warnings[0], t("conflict.partial_cleanup")), {
-            variant: "warning",
+        } else if (best.isLocalSelf) {
+          result = await callDesktopExecute({
+            mode: "local_workspace",
+            localSession: sessionId,
+            localTargetCap: targetCap,
+            remoteFlavor,
+            action: req.action,
+            preferredMappingId: override?.preferredMappingId,
+            preferredLocalPath: override?.preferredLocalPath,
+          });
+        } else {
+          result = await best.bridge.executeDesktop({
+            mode: "remote_mount",
+            remoteHostId: host.id,
+            remoteHostName: capabilities?.hostname ?? host.label,
+            remoteHomePath: capabilities?.homePath ?? null,
+            sshTargetHint: best.sshTargetHint,
+            remotePath: targetPath,
+            remoteParentDir: dirPath,
+            remoteFlavor,
+            action: req.action,
+            preferredMappingId: override?.preferredMappingId,
+            preferredLocalPath: override?.preferredLocalPath,
           });
         }
-        refreshCurrent();
-      } else {
-        toast.error(formatConflictText(receipt.conflict, receipt.message ?? t("common.renameFailed")));
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
 
-  const handleTrashEntries = useCallback(
-    async (targets: FileEntry[]) => {
-      if (!sessionId || targets.length === 0) return;
+        if (result.status === "launched") {
+          toast.show(result.detail ?? result.targetLabel ?? t("menu.desktopLaunched"), { variant: "success" });
+          return;
+        }
+
+        // For "Open in External Terminal" on an unmounted SSH host, seamlessly fall back to native SSH terminal!
+        if (
+          result.status === "unbound" &&
+          req.action === "open-native-terminal" &&
+          !override?.fallbackSshTried &&
+          best &&
+          !best.isLocalSelf
+        ) {
+          await triggerDesktopAction(
+            { ...req, action: "open-ssh-terminal" },
+            { ...override, fallbackSshTried: true },
+          );
+          return;
+        }
+
+        if (result.status === "ambiguous" && result.candidates.length > 0) {
+          setAmbiguousDesktop({ candidates: result.candidates, pending: req });
+          return;
+        }
+
+        if ((result.status === "unbound" || result.status === "mount_offline") && best && !best.isLocalSelf) {
+          if (result.status === "mount_offline") {
+            toast.error(t("connections.handoffOffline"));
+          }
+          setQuickBindState({
+            bridge: best.bridge,
+            remotePrefix: workspaceRoot?.displayPath ?? dirPath,
+            pending: req,
+          });
+          return;
+        }
+
+        toast.error(result.reason ?? t("common.noGuiSession"));
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [
+      callDesktopExecute,
+      capabilities?.homePath,
+      capabilities?.hostname,
+      capabilities?.pathFlavor,
+      capabilities?.supportsNativeDesktopOpen,
+      currentDir,
+      host.id,
+      host.label,
+      preferredDesktopHostId,
+      sessionId,
+      t,
+      toast,
+      workspaceRoot?.displayPath,
+    ],
+  );
+
+  // Mutations
+  const handleCreateEntry = useCallback(
+    async (kind: "file" | "directory", parentCap: string, parentPath: string, name: string) => {
+      if (!sessionId) return;
+      try {
+        const res = await callEntryCreate({
+          session: sessionId,
+          parent: parentCap,
+          kind,
+          name,
+          op: randomUuidClient(),
+        });
+        if (res.status === "committed") {
+          setInlineCreate(null);
+          await refreshBranchOrRoot(parentPath);
+        } else {
+          toast.error(
+            formatConflictForDisplay(
+              res.conflict,
+              (key, params) => t(key as Parameters<typeof t>[0], params as never),
+              res.message ?? t("common.createFailed"),
+            ),
+          );
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [callEntryCreate, refreshBranchOrRoot, sessionId, t, toast],
+  );
+
+  const handleRenameEntry = useCallback(
+    async (entry: FileEntry, parentPath: string, newName: string) => {
+      if (!sessionId || newName === entry.name) {
+        setRenamingNode(null);
+        return;
+      }
+      try {
+        const res = await callEntryRename({
+          session: sessionId,
+          entry: entry.id,
+          expectedRev: entry.revision,
+          name: newName,
+          op: randomUuidClient(),
+        });
+        if (res.status === "committed") {
+          setRenamingNode(null);
+          await refreshBranchOrRoot(parentPath);
+        } else {
+          toast.error(
+            formatConflictForDisplay(
+              res.conflict,
+              (key, params) => t(key as Parameters<typeof t>[0], params as never),
+              res.message ?? t("common.renameFailed"),
+            ),
+          );
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [callEntryRename, refreshBranchOrRoot, sessionId, t, toast],
+  );
+
+  const handleMoveToTrash = useCallback(
+    async (entry: FileEntry, parentPath: string) => {
+      if (!sessionId) return;
       try {
         const opId = randomUuidClient();
         const res = await callTrashPut({
           session: sessionId,
-          entries: targets.map((e) => ({ entry: e.id, expectedRev: e.revision })),
+          entries: [{ entry: entry.id, expectedRev: entry.revision }],
           op: opId,
         });
         if (res.pending) {
           const settled = await pollPendingOperationReceipt(callOpStatus, sessionId, opId);
           if (settled.status === "committed") {
-            if (selectedEntry && targets.some((tItem) => tItem.id === selectedEntry.id)) {
-              setSelectedEntry(null);
+            if (settled.warnings && settled.warnings.length > 0) {
+              toast.show(
+                formatConflictForDisplay(
+                  settled.warnings[0],
+                  (key, params) => t(key as Parameters<typeof t>[0], params as never),
+                  t("conflict.partial_cleanup"),
+                ),
+                { variant: "warning" },
+              );
+            } else {
+              toast.show(t("menu.moveToTrash"), { variant: "success" });
             }
-            refreshCurrent();
           } else {
-            toast.show(settled.message ?? t("conflict.partial_cleanup"), { variant: "warning" });
-            refreshCurrent();
+            toast.error(
+              formatConflictForDisplay(
+                settled.conflict,
+                (key, params) => t(key as Parameters<typeof t>[0], params as never),
+                settled.message ?? t("common.jobFailed", { reason: settled.status }),
+              ),
+            );
           }
+          await refreshBranchOrRoot(parentPath);
           return;
         }
         if (res.conflicts.length > 0) {
-          toast.error(formatConflictText(res.conflicts[0], t("common.jobFailed", { reason: t("toolbar.trash") })));
+          toast.error(
+            formatConflictForDisplay(
+              res.conflicts[0],
+              (key, params) => t(key as Parameters<typeof t>[0], params as never),
+              t("conflict.boundary_denied"),
+            ),
+          );
+        } else {
+          toast.show(t("menu.moveToTrash"), { variant: "success" });
         }
-        if (res.trashed.length > 0) {
-          if (selectedEntry && targets.some((tItem) => tItem.id === selectedEntry.id)) {
-            setSelectedEntry(null);
-          }
-          refreshCurrent();
-        }
+        await refreshBranchOrRoot(parentPath);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callOpStatus, callTrashPut, formatConflictText, refreshCurrent, selectedEntry, sessionId, t, toast],
+    [callOpStatus, callTrashPut, refreshBranchOrRoot, sessionId, t, toast],
   );
 
+  const handleConfirmPermanentDelete = useCallback(async () => {
+    if (!sessionId || !permanentDeleteTarget) return;
+    setDeletingPermanent(true);
+    try {
+      const res = await callEntryDeletePermanent({
+        session: sessionId,
+        entries: [{ entry: permanentDeleteTarget.entry.id, expectedRev: permanentDeleteTarget.entry.revision }],
+        op: randomUuidClient(),
+      });
+      if (res.conflicts.length > 0) {
+        toast.error(
+          formatConflictForDisplay(
+            res.conflicts[0],
+            (key, params) => t(key as Parameters<typeof t>[0], params as never),
+            t("conflict.boundary_denied"),
+          ),
+        );
+      } else {
+        toast.show(t("trash.purged", { count: res.deletedCount }), { variant: "success" });
+      }
+      const parent = permanentDeleteTarget.parentPath;
+      setPermanentDeleteTarget(null);
+      await refreshBranchOrRoot(parent);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeletingPermanent(false);
+    }
+  }, [callEntryDeletePermanent, permanentDeleteTarget, refreshBranchOrRoot, sessionId, t, toast]);
+
   const handlePasteClipboard = useCallback(
-    async (destDirCap: string) => {
-      if (!sessionId || !clipboard || clipboard.entries.length === 0) return;
+    async (destCap?: string, destPath?: string) => {
+      if (!sessionId || !currentDir || !clipboard) return;
       if (clipboard.hostId !== host.id) {
         toast.error(t("common.crossHostPasteUnsupported"));
         return;
       }
+      const targetCap = destCap ?? currentDir.dir;
+      const targetPath = destPath ?? currentDir.displayPath;
       try {
         const rpc = clipboard.mode === "cut" ? callEntryMove : callEntryCopy;
         const { jobId } = await rpc({
           session: sessionId,
           entries: clipboard.entries.map((e) => e.id),
-          destination: destDirCap,
+          destination: targetCap,
           policy: "keepBoth",
           op: randomUuidClient(),
         });
-        const finalSt = await monitorJobToCompletion(sessionId, jobId);
-        if (!finalSt) return;
-        const hadConflicts = Boolean(finalSt.conflicts && finalSt.conflicts.length > 0);
-        if (hadConflicts) {
-          toast.error(formatConflictText(finalSt.conflicts![0], t("common.jobFailed", { reason: t("menu.copy") })));
+        toast.show(t("common.jobRunning"), { variant: "info" });
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          await new Promise<void>((r) => {
+            setTimeout(() => r(), 160);
+          });
+          const status = await callJobStatus({ session: sessionId, jobId, limit: 100 });
+          if (status.status !== "running") {
+            if (status.status === "failed") {
+              toast.error(t("common.jobFailed", { reason: status.error ?? "failed" }));
+            } else if (status.conflicts && status.conflicts.length > 0) {
+              toast.show(
+                formatConflictForDisplay(
+                  status.conflicts[0],
+                  (key, params) => t(key as Parameters<typeof t>[0], params as never),
+                  t("conflict.skipped_entry"),
+                ),
+                { variant: "warning" },
+              );
+            }
+            break;
+          }
         }
-        if (finalSt.status === "failed") {
-          toast.error(t("common.jobFailed", { reason: finalSt.error ?? t("transfer.phase.failed") }));
-        } else if (finalSt.status === "cancelled") {
-          toast.show(t("transfer.cancelled"), { variant: "warning" });
-        } else if (clipboard.mode === "cut" && !hadConflicts) {
-          // Only clear cut clipboard when the move actually succeeded without conflicts!
-          setClipboard(null);
-        }
-        refreshCurrent();
+        if (clipboard.mode === "cut") setClipboard(null);
+        await refreshBranchOrRoot(targetPath);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [
-      callEntryCopy,
-      callEntryMove,
-      clipboard,
-      formatConflictText,
-      host.id,
-      monitorJobToCompletion,
-      refreshCurrent,
-      sessionId,
-      t,
-      toast,
-    ],
-  );
-
-  const handleDuplicateEntry = useCallback(
-    async (target: FileEntry, destinationCap?: string) => {
-      const destCap = destinationCap ?? currentDir?.dir;
-      if (!sessionId || !destCap) return;
-      try {
-        const { jobId } = await callEntryCopy({
-          session: sessionId,
-          entries: [target.id],
-          destination: destCap,
-          policy: "keepBoth",
-          op: randomUuidClient(),
-        });
-        const finalSt = await monitorJobToCompletion(sessionId, jobId);
-        if (!finalSt) return;
-        if (finalSt.conflicts && finalSt.conflicts.length > 0) {
-          toast.error(formatConflictText(finalSt.conflicts[0], t("common.duplicateFailed")));
-        } else if (finalSt.status === "failed") {
-          toast.error(finalSt.error ? t("common.jobFailed", { reason: finalSt.error }) : t("common.duplicateFailed"));
-        }
-        refreshCurrent();
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
-      }
-    },
-    [callEntryCopy, currentDir?.dir, formatConflictText, monitorJobToCompletion, refreshCurrent, sessionId, t, toast],
+    [callEntryCopy, callEntryMove, callJobStatus, clipboard, currentDir, host.id, refreshBranchOrRoot, sessionId, t, toast],
   );
 
   const handleDownload = useCallback(
     async (entry: FileEntry, format: "file" | "tar") => {
       if (!sessionId) return;
+      if (!isWebPlatform()) {
+        toast.show(t("transfer.nativeTransferUnsupported"), { variant: "info" });
+        return;
+      }
       const suggestedName = format === "tar" ? `${entry.name}.tar` : entry.name;
-      // Acquire browser save picker synchronously on the user click gesture BEFORE any RPC!
       const saveTarget = await acquireSaveTargetOnGesture(suggestedName);
-      if (saveTarget.status === "cancelled") {
-        return;
-      }
+      if (saveTarget.status === "cancelled") return;
       if (saveTarget.status === "unsupported") {
-        toast.error(t("transfer.nativeTransferUnsupported"));
+        toast.show(t("transfer.nativeTransferUnsupported"), { variant: "info" });
         return;
       }
-      const res = await queue.downloadEntry({
+      void queue.enqueueDownload({
         rpc: transferRpc,
         session: sessionId,
         entry,
         format,
         saveTarget,
       });
-      if (res.ok) {
-        toast.show(t("transfer.downloaded", { name: res.fileName }), { variant: "success" });
-      } else if (res.reason === "cancelled") {
-        toast.show(t("transfer.cancelled"), { variant: "info" });
-      } else if (res.reason === "blob_limit_exceeded") {
-        toast.error(t("transfer.downloadLimitWarning"));
-      } else if (res.reason === "unsupported") {
-        toast.error(t("transfer.nativeTransferUnsupported"));
-      } else if (res.reason === "checksum_mismatch") {
-        toast.error(t("transfer.error.checksumMismatch"));
-      } else if (res.reason === "download_prep_failed") {
-        toast.error(t("transfer.error.downloadPrepFailed"));
-      } else {
-        toast.error(t("transfer.failed", { reason: res.reason }));
-      }
+      toast.show(t("transfer.downloadPreparing"), { variant: "info" });
     },
     [queue, sessionId, t, toast, transferRpc],
   );
 
-  // Cancel any running recursive search AND invalidate any in-flight `search.start` RPC!
+  const handlePickUpload = useCallback(
+    async (directory: boolean, targetCap?: string, targetPath?: string) => {
+      if (!isWebPlatform()) {
+        toast.show(t("transfer.nativeTransferUnsupported"), { variant: "info" });
+        return;
+      }
+      const picked = await pickLocalFiles({ directory });
+      if (picked.length > 0) {
+        handleUploadItems(picked, targetCap, targetPath);
+      }
+    },
+    [handleUploadItems, t, toast],
+  );
+
+  // Recursive search with automatic cancellation on close/unmount
   const cancelActiveSearch = useCallback(() => {
     searchGenRef.current += 1;
-    const running = activeSearchJobRef.current;
-    if (running) {
-      activeSearchJobRef.current = null;
-      void callJobCancel({ session: running.session, jobId: running.jobId }).catch(() => {});
+    const active = activeSearchJobRef.current;
+    activeSearchJobRef.current = null;
+    if (active) {
+      void callJobCancel({ session: active.session, jobId: active.jobId }).catch(() => {});
     }
+    setSearchJobId(null);
+    setSearchMeta((m) => ({ ...m, running: false }));
   }, [callJobCancel]);
 
-  // Cancel active search on unmount or session change.
   useEffect(() => {
     return () => {
-      cancelActiveSearch();
+      const active = activeSearchJobRef.current;
+      activeSearchJobRef.current = null;
+      if (active) {
+        void callJobCancel({ session: active.session, jobId: active.jobId }).catch(() => {});
+      }
     };
-  }, [cancelActiveSearch, sessionId]);
+  }, [callJobCancel]);
 
-  const handleStartSearch = async () => {
+  const handleStartSearch = useCallback(async () => {
     if (!sessionId || !currentDir || !searchQuery.trim()) return;
     cancelActiveSearch();
-    const gen = ++searchGenRef.current;
-    const originSession = sessionId;
+    const myGen = ++searchGenRef.current;
     searchPaginatedRef.current = false;
+    setSearchHits([]);
+    setSearchNextCursor(null);
+    setSearchMeta({ running: true, scanned: 0, truncated: false });
     try {
       const { jobId } = await callSearchStart({
-        session: originSession,
+        session: sessionId,
         dir: currentDir.dir,
         query: searchQuery.trim(),
         hidden: showHidden,
         op: randomUuidClient(),
       });
-      // Reject and immediately cancel superseded search jobs if a newer search started or session changed!
-      if (!mountedRef.current || gen !== searchGenRef.current || activeSessionRef.current !== originSession) {
-        void callJobCancel({ session: originSession, jobId }).catch(() => {});
+      if (!mountedRef.current || myGen !== searchGenRef.current) {
+        void callJobCancel({ session: sessionId, jobId }).catch(() => {});
         return;
       }
-      activeSearchJobRef.current = { session: originSession, jobId };
+      activeSearchJobRef.current = { session: sessionId, jobId };
       setSearchJobId(jobId);
-      setSearchHits([]);
-      setSearchNextCursor(null);
-      setSearchMeta({ running: true, scanned: 0, truncated: false });
+
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        await new Promise<void>((r) => {
+          setTimeout(() => r(), 180);
+        });
+        if (!mountedRef.current || myGen !== searchGenRef.current) return;
+        const st = await callJobStatus({ session: sessionId, jobId, limit: 100 });
+        if (!mountedRef.current || myGen !== searchGenRef.current) return;
+        if (!searchPaginatedRef.current && st.searchHits && st.searchHits.length >= searchLoadedCountRef.current) {
+          setSearchHits(st.searchHits);
+          setSearchNextCursor(st.nextCursor ?? null);
+        }
+        setSearchMeta({ running: st.status === "running", scanned: st.scannedCount, truncated: st.truncated });
+        if (st.status !== "running") {
+          if (activeSearchJobRef.current?.jobId === jobId) activeSearchJobRef.current = null;
+          break;
+        }
+      }
     } catch (error) {
-      if (mountedRef.current && gen === searchGenRef.current) {
+      if (mountedRef.current && myGen === searchGenRef.current) {
         toast.error(error instanceof Error ? error.message : String(error));
+        setSearchMeta((m) => ({ ...m, running: false }));
       }
     }
-  };
+  }, [callJobCancel, callJobStatus, callSearchStart, cancelActiveSearch, currentDir, searchQuery, sessionId, showHidden, toast]);
 
-  const handleLoadMoreSearchHits = async () => {
+  const handleLoadMoreSearchHits = useCallback(async () => {
     if (!sessionId || !searchJobId || !searchNextCursor) return;
-    const gen = searchGenRef.current;
-    const activeJob = searchJobId;
-    searchPaginatedRef.current = true;
     try {
+      searchPaginatedRef.current = true;
       const st = await callJobStatus({
         session: sessionId,
-        jobId: activeJob,
+        jobId: searchJobId,
         cursor: searchNextCursor,
-        limit: 200,
+        limit: 100,
       });
-      if (gen !== searchGenRef.current || activeJob !== searchJobId) return;
-      setSearchHits((prev) => {
-        const seen = new Set(prev.map((h) => h.entry.id));
-        const extra = (st.searchHits ?? []).filter((h) => !seen.has(h.entry.id));
-        return [...prev, ...extra];
-      });
+      if (st.searchHits) {
+        setSearchHits((prev) => [...prev, ...st.searchHits!]);
+      }
       setSearchNextCursor(st.nextCursor ?? null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
-  };
+  }, [callJobStatus, searchJobId, searchNextCursor, sessionId, toast]);
 
-  useEffect(() => {
-    if (!sessionId || !searchJobId) return;
-    let active = true;
-    const gen = searchGenRef.current;
-    const poll = async () => {
-      while (active) {
-        try {
-          const st = await callJobStatus({ session: sessionId, jobId: searchJobId, limit: 200 });
-          if (!active || gen !== searchGenRef.current) return;
-          if (!searchPaginatedRef.current) {
-            setSearchHits(st.searchHits ?? []);
-            setSearchNextCursor(st.nextCursor ?? null);
-          } else if (st.processedCount > searchLoadedCountRef.current) {
-            // Keep pagination reachable when a running search discovers additional matches beyond the loaded slice!
-            setSearchNextCursor((prev) => prev ?? String(searchLoadedCountRef.current));
-          }
-          setSearchMeta({
-            running: st.status === "running",
-            scanned: st.scannedCount,
-            truncated: st.truncated,
-          });
-          if (st.status !== "running") {
-            if (activeSearchJobRef.current?.jobId === searchJobId) {
-              activeSearchJobRef.current = null;
-            }
-            if (st.status === "failed" && st.error) {
-              toast.error(t("common.jobFailed", { reason: st.error }));
-            }
-            return;
-          }
-        } catch (error) {
-          if (active) {
-            setSearchMeta((prev) => ({ ...prev, running: false }));
-            toast.error(error instanceof Error ? error.message : String(error));
-          }
-          return;
-        }
-        await new Promise<void>((r) => {
-          setTimeout(() => r(), 250);
+  // Flatten root + expanded child branches into VS Code-style visible tree rows
+  const visibleNodes = useMemo<VisibleTreeNode[]>(() => {
+    if (!currentDir) return [];
+    const out: VisibleTreeNode[] = [];
+
+    const appendCreateRowIfHere = (dirPath: string, depth: number) => {
+      if (inlineCreate && inlineCreate.parentPath === dirPath) {
+        out.push({
+          kind: "inline-create",
+          key: `create:${dirPath}:${inlineCreate.kind}`,
+          createKind: inlineCreate.kind,
+          depth,
+          parentPath: dirPath,
+          parentCap: inlineCreate.parentCap,
         });
       }
     };
-    void poll();
-    return () => {
-      active = false;
-    };
-  }, [callJobStatus, searchJobId, sessionId, t, toast]);
 
-  // Tree keyboard navigation (operates on visible search hits while search is active, or current directory entries!)
+    const walk = (list: FileEntry[], parentPath: string, parentCap: string, depth: number) => {
+      appendCreateRowIfHere(parentPath, depth);
+      for (const entry of list) {
+        const folderLike = isFolderLikeEntry(entry);
+        const branch = folderLike ? expandedDirs[entry.displayPath] : undefined;
+        out.push({
+          kind: "entry",
+          key: entry.displayPath,
+          entry,
+          depth,
+          parentPath,
+          parentCap,
+          isFolderLike: folderLike,
+          isExpanded: Boolean(branch),
+        });
+        if (branch) {
+          if (branch.loading) {
+            out.push({
+              kind: "loading",
+              key: `loading:${entry.displayPath}`,
+              depth: depth + 1,
+            });
+          } else {
+            walk(branch.items, branch.displayPath, branch.dirCap, depth + 1);
+          }
+        }
+      }
+    };
+
+    walk(entries, currentDir.displayPath, currentDir.dir, 0);
+    return out;
+  }, [currentDir, entries, expandedDirs, inlineCreate]);
+
+  const flatSelectableNodes = useMemo(
+    () => visibleNodes.filter((n): n is Extract<VisibleTreeNode, { kind: "entry" }> => n.kind === "entry"),
+    [visibleNodes],
+  );
+
+  // Scoped VS Code keyboard shortcuts inside the Explorer tree
   useEffect(() => {
-    const showingSearch = Boolean(searchOpen && searchJobId);
     return attachTreeKeyboardHandler(containerRef.current, {
       onMove: (delta) => {
-        if (showingSearch) {
-          if (searchHits.length === 0) return;
-          const idx = selectedEntry ? searchHits.findIndex((h) => h.entry.id === selectedEntry.id) : -1;
-          const nextIdx = Math.max(0, Math.min(searchHits.length - 1, idx + delta));
-          const hit = searchHits[nextIdx];
-          if (hit) {
-            setSelectedEntry(hit.entry);
-            setSelectedParentPath(hit.parentDisplayPath);
-            setSelectedParentCap(hit.parentCap);
-          }
-          return;
+        if (flatSelectableNodes.length === 0) return;
+        const idx = selectedEntry
+          ? flatSelectableNodes.findIndex((n) => n.entry.id === selectedEntry.id)
+          : -1;
+        const nextIdx = Math.max(0, Math.min(flatSelectableNodes.length - 1, idx + delta));
+        const node = flatSelectableNodes[nextIdx];
+        if (node) {
+          setSelectedEntry(node.entry);
+          setSelectedParentPath(node.parentPath);
+          setSelectedParentCap(node.parentCap);
         }
-        if (entries.length === 0) return;
-        const idx = selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : -1;
-        const nextIdx = Math.max(0, Math.min(entries.length - 1, idx + delta));
-        setSelectedEntry(entries[nextIdx] ?? null);
-        setSelectedParentPath(currentDir?.displayPath ?? null);
-        setSelectedParentCap(currentDir?.dir ?? null);
       },
       onEnter: () => {
-        if (!selectedEntry) return;
-        if (showingSearch) {
-          const hit = searchHits.find((h) => h.entry.id === selectedEntry.id);
-          void handleActivateEntry(selectedEntry, hit?.parentDisplayPath, hit?.parentCap);
+        if (!selectedEntry || !sessionId) return;
+        if (isFolderLikeEntry(selectedEntry)) {
+          void loadDirectory(sessionId, selectedEntry.id);
         } else {
-          void handleActivateEntry(selectedEntry);
+          openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "");
         }
+      },
+      onOpenToSide: () => {
+        if (!selectedEntry || !sessionId || isFolderLikeEntry(selectedEntry)) return;
+        openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "");
+      },
+      onRevealInExplorer: () => {
+        if (!currentDir) return;
+        void triggerDesktopAction({
+          target: selectedEntry,
+          action: "reveal",
+          parentPath: selectedParentPath ?? currentDir.displayPath,
+          parentCap: selectedParentCap ?? currentDir.dir,
+        });
       },
       onParent: () => void handleGoUp(),
       onRename: () => {
-        if (selectedEntry) setRenameDialog(selectedEntry);
+        if (selectedEntry && currentDir) {
+          setRenamingNode({
+            entry: selectedEntry,
+            parentPath: selectedParentPath ?? currentDir.displayPath,
+            parentCap: selectedParentCap ?? currentDir.dir,
+          });
+        }
       },
       onDelete: () => {
-        if (selectedEntry) void handleTrashEntries([selectedEntry]);
+        if (selectedEntry && currentDir) {
+          void handleMoveToTrash(selectedEntry, selectedParentPath ?? currentDir.displayPath);
+        }
+      },
+      onPermanentDelete: () => {
+        if (selectedEntry && currentDir) {
+          setPermanentDeleteTarget({
+            entry: selectedEntry,
+            parentPath: selectedParentPath ?? currentDir.displayPath,
+          });
+        }
       },
       onOpenMenu: () => {
-        if (selectedEntry) {
-          setMenuTarget(selectedEntry);
-          setMenuOpen(true);
-        }
+        if (!currentDir) return;
+        setFloatingMenu({
+          anchor: { x: Math.min(120, Math.round(panelWidth * 0.35)), y: 96 },
+          target: selectedEntry,
+          parentPath: selectedParentPath ?? currentDir.displayPath,
+          parentCap: selectedParentCap ?? currentDir.dir,
+        });
       },
       onFocusFilter: () => setFilterOpen(true),
       onCopy: () => {
-        if (selectedEntry) {
-          setClipboard({ mode: "copy", hostId: host.id, entries: [selectedEntry] });
-          toast.show(t("menu.copy"), { variant: "info" });
-        }
+        if (!selectedEntry) return;
+        setClipboard({ mode: "copy", hostId: host.id, entries: [selectedEntry] });
+        toast.show(t("common.copied"), { variant: "info" });
       },
       onCut: () => {
-        if (selectedEntry) {
-          setClipboard({ mode: "cut", hostId: host.id, entries: [selectedEntry] });
-          toast.show(t("menu.cut"), { variant: "info" });
-        }
+        if (!selectedEntry) return;
+        setClipboard({ mode: "cut", hostId: host.id, entries: [selectedEntry] });
       },
-      hasInternalClipboard: () => Boolean(clipboard && clipboard.entries.length > 0),
+      hasInternalClipboard: () => Boolean(clipboard && clipboard.hostId === host.id && clipboard.entries.length > 0),
       onPaste: () => {
-        const destCap = showingSearch ? selectedParentCap ?? currentDir?.dir : currentDir?.dir;
-        if (destCap) void handlePasteClipboard(destCap);
+        const dest = selectedEntry && isFolderLikeEntry(selectedEntry) ? selectedEntry : null;
+        void handlePasteClipboard(dest?.id ?? currentDir?.dir, dest?.displayPath ?? currentDir?.displayPath);
       },
       onCopyPath: () => {
         const pathToCopy = selectedEntry?.displayPath ?? currentDir?.displayPath;
         if (pathToCopy) {
-          void copyText(pathToCopy).then(() => toast.show(t("common.copied"), { variant: "success" }));
+          void copyText(pathToCopy);
+          toast.show(t("common.copied"), { variant: "info" });
+        }
+      },
+      onCopyRelativePath: () => {
+        const rel = selectedEntry?.workspaceRelativePath ?? currentDir?.workspaceRelativePath;
+        if (rel) {
+          void copyText(rel);
+          toast.show(t("common.copied"), { variant: "info" });
         }
       },
       onEscape: () => {
-        setMenuOpen(false);
+        setFloatingMenu(null);
         setToolbarMenuOpen(false);
+        setRenamingNode(null);
+        setInlineCreate(null);
         setFilterOpen(false);
-        setFilterText("");
       },
     });
   }, [
     clipboard,
     currentDir,
-    entries,
-    handleActivateEntry,
+    flatSelectableNodes,
     handleGoUp,
+    handleMoveToTrash,
     handlePasteClipboard,
-    handleTrashEntries,
     host.id,
-    searchHits,
-    searchJobId,
-    searchOpen,
+    loadDirectory,
+    openFileDirectly,
+    panelWidth,
     selectedEntry,
     selectedParentCap,
+    selectedParentPath,
+    sessionId,
     t,
     toast,
+    triggerDesktopAction,
   ]);
 
-  // Only show OS-specific Finder/Explorer/Files when browsing the paired local desktop L directly;
-  // use neutral desktop wording when browsing a remote host R whose paired desktop OS may differ!
-  const revealMenuLabel = useMemo(() => {
-    if (!isBrowsingPreferredDesktop) {
-      return t("menu.showOnDesktopGeneric");
-    }
-    const label = capabilities?.fileManagerLabel ?? "finder";
-    if (label === "finder") return t("menu.showInFinder");
-    if (label === "explorer") return t("menu.showInExplorer");
-    if (label === "files") return t("menu.showInFiles");
-    return t("menu.openContainingFolder");
-  }, [capabilities?.fileManagerLabel, isBrowsingPreferredDesktop, t]);
+  const revealLabel = isMac ? t("menu.showInFinder") : t("menu.showInExplorer");
 
-  // Build context menu items for selected row (or current directory)
-  const buildEntryMenuItems = useCallback(
-    (target: FileEntry | null): ActionMenuItem[] => {
-      const dirForOps =
-        target && target.kind === "directory"
-          ? target.id
-          : (selectedParentCap ?? currentDir?.dir ?? "");
-      const dirPathForOps =
-        target && target.kind === "directory"
-          ? target.displayPath
-          : (selectedParentPath ?? currentDir?.displayPath ?? "");
-      const items: ActionMenuItem[] = [];
+  // Build VS Code-style floating context menu items matching the user's screenshot!
+  const floatingMenuItems = useMemo<ActionMenuItem[]>(() => {
+    if (!floatingMenu || !currentDir || !sessionId) return [];
+    const target = floatingMenu.target;
+    const parentPath = floatingMenu.parentPath;
+    const parentCap = floatingMenu.parentCap;
+    const isDir = !target || isFolderLikeEntry(target);
+    const dirPathForTarget = target ? (isDir ? target.displayPath : parentPath) : currentDir.displayPath;
+    const dirCapForTarget = target ? (isDir ? target.id : parentCap) : currentDir.dir;
+    const canWriteTarget = currentDir.mode === "write" && (!target || target.writable);
+    const items: ActionMenuItem[] = [];
 
-      if (target) {
-        items.push({
-          id: "preview",
-          group: "open",
-          label: target.kind === "directory" ? t("menu.openInPaseo") : t("menu.preview"),
-          icon: target.kind === "directory" ? "FolderOpen" : "Eye",
-          onPress: () => void handleActivateEntry(target),
-        });
-      }
-
-      // Desktop & terminal group
+    // Group 1: Open / Reveal / Terminal (identical ordering to VS Code screenshot!)
+    if (target && !isDir) {
       items.push({
-        id: "reveal-desktop",
-        group: "desktop",
-        label: revealMenuLabel,
-        icon: "FolderSearch",
-        onPress: () => void triggerDesktopAction(target, "reveal"),
+        id: "open-to-side",
+        group: "open",
+        label: t("menu.openToSide"),
+        shortcut: isMac ? "⌘Enter" : "Ctrl+Enter",
+        onPress: () => openFileDirectly(target, parentPath),
       });
       items.push({
-        id: "paseo-terminal",
-        group: "desktop",
-        label: t("menu.openPaseoTerminal", { host: host.label }),
-        icon: "Terminal",
+        id: "open-with",
+        group: "open",
+        label: t("menu.openWith"),
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "open-default",
+            parentPath,
+            parentCap,
+          }),
+      });
+    } else if (target && isDir) {
+      items.push({
+        id: "enter-folder",
+        group: "open",
+        label: t("menu.openFolderRoot"),
+        shortcut: "Enter",
+        onPress: () => void loadDirectory(sessionId, target.id),
+      });
+    }
+
+    items.push({
+      id: "reveal-in-explorer",
+      group: "open",
+      label: revealLabel,
+      shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
+      onPress: () =>
+        void triggerDesktopAction({
+          target,
+          action: "reveal",
+          parentPath,
+          parentCap,
+        }),
+    });
+    items.push({
+      id: "open-integrated-terminal",
+      group: "open",
+      label: t("menu.openIntegratedTerminal"),
+      onPress: () => void openPaseoTerminal(dirPathForTarget),
+    });
+    items.push({
+      id: "open-external-terminal",
+      group: "open",
+      label: t("menu.openExternalTerminal"),
+      onPress: () =>
+        void triggerDesktopAction({
+          target,
+          action: "open-native-terminal",
+          parentPath,
+          parentCap,
+        }),
+    });
+
+    // Group 2: Compare (for files)
+    if (target && !isDir) {
+      items.push({
+        id: "select-for-compare",
+        group: "compare",
+        label: t("menu.selectForCompare"),
         onPress: () => {
-          if (!dirPathForOps) return;
-          void openPaseoTerminal(dirPathForOps).catch((err) =>
-            toast.error(err instanceof Error ? err.message : String(err)),
-          );
+          setCompareSource(target);
+          toast.show(t("menu.selectedForCompareToast", { name: target.name }), { variant: "info" });
+        },
+      });
+      if (compareSource && compareSource.id !== target.id) {
+        items.push({
+          id: "compare-with-selected",
+          group: "compare",
+          label: t("menu.compareWithSelected", { name: compareSource.name }),
+          onPress: () => {
+            openDiffInSideEditor(workspaceId, {
+              hostId: host.id,
+              sessionId,
+              left: compareSource,
+              right: target,
+            });
+            openSideEditor();
+          },
+        });
+      }
+    }
+
+    // Group 3: Cut / Copy / Paste
+    if (target) {
+      items.push({
+        id: "cut",
+        group: "clipboard",
+        label: t("menu.cut"),
+        shortcut: isMac ? "⌘X" : "Ctrl+X",
+        disabled: !canWriteTarget,
+        onPress: () => setClipboard({ mode: "cut", hostId: host.id, entries: [target] }),
+      });
+      items.push({
+        id: "copy",
+        group: "clipboard",
+        label: t("menu.copy"),
+        shortcut: isMac ? "⌘C" : "Ctrl+C",
+        onPress: () => {
+          setClipboard({ mode: "copy", hostId: host.id, entries: [target] });
+          toast.show(t("common.copied"), { variant: "info" });
+        },
+      });
+    }
+    if (clipboard && clipboard.hostId === host.id) {
+      items.push({
+        id: "paste",
+        group: "clipboard",
+        label: t("menu.paste"),
+        shortcut: isMac ? "⌘V" : "Ctrl+V",
+        disabled: currentDir.mode !== "write",
+        onPress: () => void handlePasteClipboard(dirCapForTarget, dirPathForTarget),
+      });
+    }
+
+    // Group 4: Transfer & Create
+    if (target && target.kind === "file") {
+      items.push({
+        id: "download",
+        group: "transfer",
+        label: t("menu.download"),
+        onPress: () => void handleDownload(target, "file"),
+      });
+    } else if (target && target.kind === "directory") {
+      items.push({
+        id: "download-tar",
+        group: "transfer",
+        label: t("menu.downloadTar"),
+        onPress: () => void handleDownload(target, "tar"),
+      });
+    }
+    if (isDir) {
+      const createDepth = target ? (visibleNodes.find((n) => n.kind === "entry" && n.entry.id === target.id)?.depth ?? 0) + 1 : 0;
+      items.push({
+        id: "new-file",
+        group: "transfer",
+        label: t("menu.newFileHere"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => {
+          if (target && !expandedDirs[target.displayPath]) {
+            void toggleExpandDir(target);
+          }
+          setInlineCreate({
+            kind: "file",
+            parentCap: dirCapForTarget,
+            parentPath: dirPathForTarget,
+            depth: createDepth,
+          });
         },
       });
       items.push({
-        id: "native-terminal",
-        group: "desktop",
-        label: t("menu.openNativeTerminal"),
-        icon: "SquareTerminal",
-        onPress: () => void triggerDesktopAction(target, "open-native-terminal"),
+        id: "new-folder",
+        group: "transfer",
+        label: t("menu.newFolderHere"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => {
+          if (target && !expandedDirs[target.displayPath]) {
+            void toggleExpandDir(target);
+          }
+          setInlineCreate({
+            kind: "directory",
+            parentCap: dirCapForTarget,
+            parentPath: dirPathForTarget,
+            depth: createDepth,
+          });
+        },
       });
       items.push({
-        id: "ssh-terminal",
-        group: "desktop",
-        label: t("menu.openSshTerminal"),
-        icon: "Globe",
-        onPress: () => void triggerDesktopAction(target, "open-ssh-terminal"),
+        id: "upload-files",
+        group: "transfer",
+        label: t("menu.uploadHere"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => void handlePickUpload(false, dirCapForTarget, dirPathForTarget),
       });
-
-      // Transfer & create group
-      if (isWebPlatform()) {
-        items.push({
-          id: "upload-files",
-          group: "transfer",
-          label: t("menu.uploadHere"),
-          icon: "Upload",
-          onPress: () => {
-            void pickLocalFiles({ directory: false }).then((picked) =>
-              handleUploadItems(picked, dirForOps, dirPathForOps),
-            );
-          },
-        });
-        items.push({
-          id: "upload-folder",
-          group: "transfer",
-          label: t("menu.uploadFolderHere"),
-          icon: "FolderUp",
-          onPress: () => {
-            void pickLocalFiles({ directory: true }).then((picked) =>
-              handleUploadItems(picked, dirForOps, dirPathForOps),
-            );
-          },
-        });
-      }
-      if (target && (target.kind === "file" || target.kind === "directory")) {
-        items.push({
-          id: "download",
-          group: "transfer",
-          label: target.kind === "directory" ? t("menu.downloadTar") : t("menu.download"),
-          icon: "Download",
-          onPress: () => void handleDownload(target, target.kind === "directory" ? "tar" : "file"),
-        });
-      }
-      if (dirForOps) {
-        items.push({
-          id: "new-file",
-          group: "transfer",
-          label: t("menu.newFileHere"),
-          icon: "FilePlus",
-          onPress: () => setCreateDialog({ kind: "file", parentCap: dirForOps }),
-        });
-        items.push({
-          id: "new-folder",
-          group: "transfer",
-          label: t("menu.newFolderHere"),
-          icon: "FolderPlus",
-          onPress: () => setCreateDialog({ kind: "directory", parentCap: dirForOps }),
-        });
-      }
-
-      // Organize group
-      if (target) {
-        items.push({
-          id: "rename",
-          group: "organize",
-          label: t("menu.rename"),
-          icon: "Pencil",
-          onPress: () => setRenameDialog(target),
-        });
-        items.push({
-          id: "duplicate",
-          group: "organize",
-          label: t("menu.duplicate"),
-          icon: "CopyPlus",
-          onPress: () => void handleDuplicateEntry(target, selectedParentCap ?? currentDir?.dir),
-        });
-        items.push({
-          id: "cut",
-          group: "organize",
-          label: t("menu.cut"),
-          icon: "Scissors",
-          onPress: () => setClipboard({ mode: "cut", hostId: host.id, entries: [target] }),
-        });
-        items.push({
-          id: "copy",
-          group: "organize",
-          label: t("menu.copy"),
-          icon: "Copy",
-          onPress: () => setClipboard({ mode: "copy", hostId: host.id, entries: [target] }),
-        });
-      }
-      if (clipboard && clipboard.entries.length > 0 && dirForOps) {
-        items.push({
-          id: "paste",
-          group: "organize",
-          label: t("menu.pasteHere", { count: clipboard.entries.length }),
-          icon: "ClipboardPaste",
-          onPress: () => void handlePasteClipboard(dirForOps),
-        });
-      }
-      if (target) {
-        items.push({
-          id: "trash",
-          group: "organize",
-          label: t("menu.moveToTrash"),
-          icon: "Trash2",
-          tone: "danger",
-          onPress: () => void handleTrashEntries([target]),
-        });
-      }
-
-      // Paths group (uses entry's own workspaceRelativePath — never stale selectedStat — and copies structured locator instead of guessed SSH hostname!)
-      const absPath = target?.displayPath ?? currentDir?.displayPath;
-      if (absPath) {
-        items.push({
-          id: "copy-abs",
-          group: "paths",
-          label: t("menu.copyAbsPath"),
-          icon: "ClipboardCopy",
-          onPress: () => void copyText(absPath).then(() => toast.show(t("common.copied"), { variant: "success" })),
-        });
-      }
-      const wsRel = target ? target.workspaceRelativePath : currentDir?.workspaceRelativePath;
-      if (wsRel) {
-        items.push({
-          id: "copy-rel",
-          group: "paths",
-          label: t("menu.copyRelPath"),
-          icon: "FileDiff",
-          onPress: () => void copyText(wsRel).then(() => toast.show(t("common.copied"), { variant: "success" })),
-        });
-      }
-      if (absPath && capabilities?.pathFlavor === "posix" && capabilities.hostname && isSafeSshHost(capabilities.hostname)) {
-        const sshUri = formatSshUri({
-          scheme: "sftp",
-          host: capabilities.hostname,
-          remotePath: absPath,
-        });
-        items.push({
-          id: "copy-ssh-uri",
-          group: "paths",
-          label: t("menu.copySshUri"),
-          icon: "Globe",
-          onPress: () => void copyText(sshUri).then(() => toast.show(t("common.copied"), { variant: "success" })),
-        });
-      }
-      if (absPath) {
-        items.push({
-          id: "copy-remote-locator",
-          group: "paths",
-          label: t("menu.copyRemoteLocator"),
-          icon: "Link",
-          onPress: () => {
-            const locator = JSON.stringify({
-              remoteHostId: host.id,
-              remoteHostName: capabilities?.hostname ?? host.label,
-              remotePath: absPath,
-              remoteParentDir: dirPathForOps || undefined,
-              remoteFlavor: capabilities?.pathFlavor ?? "posix",
-              entryKind: target?.kind ?? "directory",
-              action: "reveal",
-            });
-            void copyText(locator)
-              .then(() => toast.show(t("common.copied"), { variant: "success" }))
-              .catch(() => setManualLocatorModal(locator));
-          },
-        });
-      }
       items.push({
-        id: "bind-mount",
+        id: "upload-folder",
+        group: "transfer",
+        label: t("menu.uploadFolderHere"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => void handlePickUpload(true, dirCapForTarget, dirPathForTarget),
+      });
+    }
+
+    // Group 5: Copy Path / Copy Relative Path (identical to VS Code screenshot!)
+    const absPath = target?.displayPath ?? currentDir.displayPath;
+    const relPath = target?.workspaceRelativePath ?? currentDir.workspaceRelativePath;
+    items.push({
+      id: "copy-path",
+      group: "paths",
+      label: t("menu.copyPath"),
+      shortcut: isMac ? "⌥⌘C" : "Shift+Alt+C",
+      onPress: () => {
+        void copyText(absPath);
+        toast.show(t("common.copied"), { variant: "info" });
+      },
+    });
+    if (relPath) {
+      items.push({
+        id: "copy-rel-path",
         group: "paths",
-        label: t("menu.bindLocalMount"),
-        icon: "HardDrive",
-        onPress: () => void triggerBindLocalMount(dirPathForOps || absPath || "/"),
+        label: t("menu.copyRelPath"),
+        shortcut: isMac ? "⇧⌥⌘C" : "Ctrl+K Ctrl+Shift+C",
+        onPress: () => {
+          void copyText(relPath);
+          toast.show(t("common.copied"), { variant: "info" });
+        },
       });
+    }
 
-      return items;
-    },
-    [
-      capabilities?.hostname,
-      capabilities?.pathFlavor,
-      clipboard,
-      currentDir,
-      handleActivateEntry,
-      handleDownload,
-      handleDuplicateEntry,
-      handlePasteClipboard,
-      handleTrashEntries,
-      handleUploadItems,
-      host.id,
-      host.label,
-      openPaseoTerminal,
-      revealMenuLabel,
-      selectedParentCap,
-      selectedParentPath,
-      t,
-      toast,
-      triggerBindLocalMount,
-      triggerDesktopAction,
-    ],
-  );
+    // Group 6: Rename / Move to Trash / Permanent Delete (identical to VS Code screenshot!)
+    if (target) {
+      items.push({
+        id: "rename",
+        group: "edit",
+        label: t("menu.rename"),
+        shortcut: "F2",
+        disabled: !canWriteTarget,
+        onPress: () => setRenamingNode({ entry: target, parentPath, parentCap }),
+      });
+      items.push({
+        id: "trash",
+        group: "edit",
+        label: t("menu.moveToTrash"),
+        shortcut: isMac ? "⌘⌫" : "Del",
+        disabled: !canWriteTarget,
+        onPress: () => void handleMoveToTrash(target, parentPath),
+      });
+      items.push({
+        id: "permanent-delete",
+        group: "edit",
+        label: t("menu.deletePermanently"),
+        shortcut: isMac ? "⇧⌘⌫" : "Shift+Del",
+        tone: "danger",
+        disabled: !canWriteTarget,
+        onPress: () => setPermanentDeleteTarget({ entry: target, parentPath }),
+      });
+    }
 
-  // Active transfer summary bar (tracks skipped separately from committed!)
-  const activeTransfers = transferItems.filter(
-    (item) =>
-      item.phase === "pending" ||
-      item.phase === "transferring" ||
-      item.phase === "committing" ||
-      item.phase === "conflict",
-  );
-  const completedTransfers = transferItems.filter((item) => item.phase === "committed").length;
-  const skippedTransfers = transferItems.filter((item) => item.phase === "skipped").length;
-  const failedTransfers = transferItems.filter((item) => item.phase === "failed").length;
-  const totalTransferBytes = transferItems.reduce((sum, i) => sum + i.totalBytes, 0);
-  const doneTransferBytes = transferItems.reduce((sum, i) => sum + i.bytesTransferred, 0);
-  const transferPercent =
-    totalTransferBytes > 0 ? Math.min(100, Math.round((doneTransferBytes / totalTransferBytes) * 100)) : 0;
-  const conflictItem = transferItems.find((item) => item.conflict);
+    return items;
+  }, [
+    clipboard,
+    compareSource,
+    currentDir,
+    expandedDirs,
+    floatingMenu,
+    handleDownload,
+    handleMoveToTrash,
+    handlePasteClipboard,
+    handlePickUpload,
+    host.id,
+    isMac,
+    loadDirectory,
+    openFileDirectly,
+    openPaseoTerminal,
+    openSideEditor,
+    revealLabel,
+    sessionId,
+    t,
+    toast,
+    toggleExpandDir,
+    triggerDesktopAction,
+    visibleNodes,
+    workspaceId,
+  ]);
 
-  const visibleBreadcrumbs = useMemo(() => {
-    const segs = currentDir?.breadcrumbs ?? [];
-    if (segs.length <= 3 || panelWidth >= 560) return segs;
-    return [segs[0], ...segs.slice(-2)];
-  }, [currentDir?.breadcrumbs, panelWidth]);
+  // Toolbar overflow floating menu (NO modal!)
+  const toolbarMenuItems = useMemo<ActionMenuItem[]>(() => {
+    if (!currentDir) return [];
+    const applySort = (nextField: SortField, nextDir: SortDirection) => {
+      userToggledViewRef.current = true;
+      setSortField(nextField);
+      setSortDirection(nextDir);
+    };
+    return [
+      {
+        id: "tb-hidden",
+        group: "view",
+        label: showHidden ? t("toolbar.hideHidden") : t("toolbar.showHidden"),
+        onPress: () => {
+          userToggledViewRef.current = true;
+          setShowHidden((v) => !v);
+        },
+      },
+      {
+        id: "tb-sort-name",
+        group: "view",
+        label: t("toolbar.sortBy", { field: t("toolbar.sortName") }),
+        onPress: () => applySort("name", sortField === "name" && sortDirection === "asc" ? "desc" : "asc"),
+      },
+      {
+        id: "tb-sort-modified",
+        group: "view",
+        label: t("toolbar.sortBy", { field: t("toolbar.sortModified") }),
+        onPress: () => applySort("modified", sortField === "modified" && sortDirection === "desc" ? "asc" : "desc"),
+      },
+      {
+        id: "tb-sort-size",
+        group: "view",
+        label: t("toolbar.sortBy", { field: t("toolbar.sortSize") }),
+        onPress: () => applySort("size", sortField === "size" && sortDirection === "desc" ? "asc" : "desc"),
+      },
+      {
+        id: "tb-upload-files",
+        group: "actions",
+        label: t("toolbar.uploadFiles"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => void handlePickUpload(false),
+      },
+      {
+        id: "tb-upload-folder",
+        group: "actions",
+        label: t("toolbar.uploadFolder"),
+        disabled: currentDir.mode !== "write",
+        onPress: () => void handlePickUpload(true),
+      },
+      {
+        id: "tb-reveal",
+        group: "desktop",
+        label: revealLabel,
+        shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
+        onPress: () =>
+          void triggerDesktopAction({
+            target: null,
+            action: "reveal",
+            parentPath: currentDir.displayPath,
+            parentCap: currentDir.dir,
+          }),
+      },
+      {
+        id: "tb-terminal",
+        group: "desktop",
+        label: t("menu.openIntegratedTerminal"),
+        onPress: () => void openPaseoTerminal(currentDir.displayPath),
+      },
+      {
+        id: "tb-roots",
+        group: "other",
+        label: t("nav.roots"),
+        onPress: () => setRootsMenuOpen(true),
+      },
+      {
+        id: "tb-trash",
+        group: "other",
+        label: t("toolbar.trash"),
+        onPress: () => setTrashOpen(true),
+      },
+    ];
+  }, [
+    currentDir,
+    handlePickUpload,
+    isMac,
+    openPaseoTerminal,
+    revealLabel,
+    showHidden,
+    sortDirection,
+    sortField,
+    t,
+    triggerDesktopAction,
+  ]);
 
-  const handleLayout = (event: LayoutChangeEvent) => {
-    const w = event.nativeEvent.layout.width;
-    if (w > 0 && Math.abs(w - panelWidth) > 8) setPanelWidth(w);
+  // Transfer summary strip
+  const transferSummary = useMemo(() => {
+    if (transferItems.length === 0) return null;
+    let active = 0;
+    let done = 0;
+    let skipped = 0;
+    let failed = 0;
+    let totalBytes = 0;
+    let transferred = 0;
+    for (const item of transferItems) {
+      totalBytes += item.totalBytes;
+      transferred += item.bytesTransferred;
+      if (item.phase === "pending" || item.phase === "transferring" || item.phase === "committing" || item.phase === "conflict") {
+        active += 1;
+      } else if (item.phase === "committed") {
+        done += 1;
+      } else if (item.phase === "skipped") {
+        skipped += 1;
+      } else if (item.phase === "failed" || item.phase === "expired" || item.phase === "indeterminate") {
+        failed += 1;
+      }
+    }
+    const percent = totalBytes > 0 ? Math.min(100, Math.round((transferred / totalBytes) * 100)) : done > 0 ? 100 : 0;
+    return { active, done, skipped, failed, total: transferItems.length, percent };
+  }, [transferItems]);
+
+  const onPanelLayout = (event: LayoutChangeEvent) => {
+    const w = Math.round(event.nativeEvent.layout.width);
+    const h = Math.round(event.nativeEvent.layout.height);
+    if (w > 0 && Math.abs(w - panelWidth) > 4) setPanelWidth(w);
+    if (h > 0 && Math.abs(h - panelHeight) > 4) setPanelHeight(h);
   };
-
-  const openInPaseoMarkdown =
-    selectedStat?.canOpenInPaseo && selectedStat.workspaceRelativePath && selectedEntry
-      ? `[${escapeMarkdownLinkLabel(selectedEntry.name)}](${encodeRelativePathForMarkdown(
-          selectedStat.workspaceRelativePath,
-        )})`
-      : null;
 
   return (
     <View
       ref={containerRef as never}
-      onLayout={handleLayout}
+      onLayout={onPanelLayout}
       style={{ flex: 1, backgroundColor: c.surface0, position: "relative" }}
     >
-      {/* Top 36pt industrial toolbar */}
+      {/* Compact VS Code-style Explorer Toolbar */}
       <View
         style={{
-          height: 36,
           flexDirection: "row",
           alignItems: "center",
+          justifyContent: "space-between",
           paddingHorizontal: 6,
-          gap: 4,
+          paddingVertical: 5,
           borderBottomWidth: 1,
           borderBottomColor: c.border,
           backgroundColor: c.surface1,
+          gap: 3,
         }}
       >
-        <Button
-          theme={theme}
-          label={t("nav.up")}
-          icon="ArrowUp"
-          iconOnly
-          compact
-          variant="ghost"
-          disabled={!currentDir || currentDir.upBoundaryReason === "fs_root"}
-          onPress={() => void handleGoUp()}
-        />
-        <Button
-          theme={theme}
-          label={t("nav.back")}
-          icon="ChevronLeft"
-          iconOnly
-          compact
-          variant="ghost"
-          disabled={historyIndex <= 0}
-          onPress={() => handleHistoryMove(-1)}
-        />
-        <Button
-          theme={theme}
-          label={t("nav.forward")}
-          icon="ChevronRight"
-          iconOnly
-          compact
-          variant="ghost"
-          disabled={historyIndex < 0 || historyIndex >= history.length - 1}
-          onPress={() => handleHistoryMove(1)}
-        />
-
-        {/* Individual clickable breadcrumb segments */}
-        <View
-          style={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 2,
-            paddingHorizontal: 6,
-            paddingVertical: 3,
-            borderRadius: 4,
-            borderWidth: 1,
-            borderColor: c.border,
-            backgroundColor: c.surface0,
-            overflow: "hidden",
-          }}
-        >
-          {visibleBreadcrumbs.map((seg, idx) => (
-            <View key={seg.displayPath} style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-              {idx > 0 && visibleBreadcrumbs[idx - 1]?.label !== "/" ? <Text style={tx.muted}>/</Text> : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={seg.displayPath}
-                onPress={() => {
-                  if (!sessionId) return;
-                  if (seg.authorized && seg.dirCap) {
-                    void loadDirectory(sessionId, seg.dirCap);
-                  } else if (capabilities?.allowWiderRootGrants) {
-                    setGrantPrompt({ path: seg.displayPath });
-                  } else {
-                    toast.error(t("nav.permissionDenied"));
-                  }
-                }}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 3,
-                  paddingVertical: 1,
-                  borderRadius: 3,
-                  backgroundColor: pressed ? c.surface2 : "transparent",
-                })}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    tx.mono,
-                    {
-                      fontSize: 11,
-                      maxWidth: 105,
-                      color: seg.authorized ? c.foreground : c.foregroundMuted,
-                    },
-                  ]}
-                >
-                  {seg.label}
-                </Text>
-              </Pressable>
-            </View>
-          ))}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+          <Button
+            theme={theme}
+            label={t("nav.back")}
+            icon="ArrowLeft"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={historyIndex <= 0}
+            onPress={() => handleHistoryMove(-1)}
+          />
+          <Button
+            theme={theme}
+            label={t("nav.forward")}
+            icon="ArrowRight"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={historyIndex < 0 || historyIndex >= history.length - 1}
+            onPress={() => handleHistoryMove(1)}
+          />
+          <Button
+            theme={theme}
+            label={t("nav.up")}
+            icon="ArrowUp"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={!currentDir?.canGoUp}
+            onPress={() => void handleGoUp()}
+          />
+          <Button
+            theme={theme}
+            label={t("nav.refresh")}
+            icon="RefreshCw"
+            iconOnly
+            compact
+            variant="ghost"
+            onPress={refreshCurrent}
+          />
         </View>
 
-        <Button
-          theme={theme}
-          label={t("nav.roots")}
-          icon="FolderTree"
-          iconOnly
-          compact
-          variant="ghost"
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+          <Button
+            theme={theme}
+            label={t("toolbar.newFile")}
+            icon="FilePlus"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={!currentDir || currentDir.mode !== "write"}
+            onPress={() => {
+              if (!currentDir) return;
+              setInlineCreate({
+                kind: "file",
+                parentCap: currentDir.dir,
+                parentPath: currentDir.displayPath,
+                depth: 0,
+              });
+            }}
+          />
+          <Button
+            theme={theme}
+            label={t("toolbar.newFolder")}
+            icon="FolderPlus"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={!currentDir || currentDir.mode !== "write"}
+            onPress={() => {
+              if (!currentDir) return;
+              setInlineCreate({
+                kind: "directory",
+                parentCap: currentDir.dir,
+                parentPath: currentDir.displayPath,
+                depth: 0,
+              });
+            }}
+          />
+          <Button
+            theme={theme}
+            label={t("toolbar.uploadFiles")}
+            icon="Upload"
+            iconOnly
+            compact
+            variant="ghost"
+            disabled={!currentDir || currentDir.mode !== "write"}
+            onPress={() => void handlePickUpload(false)}
+          />
+          <Button
+            theme={theme}
+            label={t("toolbar.searchRecursive")}
+            icon="Search"
+            iconOnly
+            compact
+            variant={searchOpen ? "primary" : "ghost"}
+            onPress={() => {
+              if (searchOpen) cancelActiveSearch();
+              setSearchOpen((v) => !v);
+            }}
+          />
+          <Button
+            theme={theme}
+            label={t("toolbar.more")}
+            icon="MoreHorizontal"
+            iconOnly
+            compact
+            variant={toolbarMenuOpen ? "primary" : "ghost"}
+            onPress={() => {
+              setFloatingMenu(null);
+              setToolbarMenuOpen((v) => !v);
+            }}
+          />
+        </View>
+      </View>
+
+      {/* Breadcrumb bar (click any parent segment to step up!) */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderBottomWidth: 1,
+          borderBottomColor: c.border,
+          backgroundColor: c.surface0,
+          gap: 6,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("nav.roots")}
           onPress={() => setRootsMenuOpen(true)}
-        />
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 5,
+            paddingVertical: 2,
+            borderRadius: 4,
+            backgroundColor: c.surface1,
+            borderWidth: 1,
+            borderColor: c.border,
+          }}
+        >
+          <Icon name="HardDrive" size={11} color={c.accent} />
+          <Text numberOfLines={1} style={[tx.muted, { color: c.foreground, fontWeight: "600", maxWidth: 88 }]}>
+            {host.label}
+          </Text>
+        </Pressable>
+
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            {(currentDir?.breadcrumbs ?? []).map((seg, idx) => (
+              <View key={`${seg.displayPath}-${idx}`} style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                {idx > 0 ? <Icon name="ChevronRight" size={11} color={c.foregroundMuted} /> : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={seg.label}
+                  onPress={() => {
+                    if (seg.authorized && seg.dirCap && sessionId) {
+                      void loadDirectory(sessionId, seg.dirCap);
+                    } else if (capabilities?.allowWiderRootGrants) {
+                      setGrantPrompt({ path: seg.displayPath });
+                    } else {
+                      toast.error(t("nav.permissionDenied"));
+                    }
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 3,
+                    paddingHorizontal: 4,
+                    paddingVertical: 2,
+                    borderRadius: 4,
+                  }}
+                >
+                  {!seg.authorized ? <Icon name="Lock" size={10} color={c.foregroundMuted} /> : null}
+                  <Text
+                    style={{
+                      color: idx === (currentDir?.breadcrumbs.length ?? 0) - 1 ? c.foreground : c.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: idx === (currentDir?.breadcrumbs.length ?? 0) - 1 ? "600" : "400",
+                    }}
+                  >
+                    {seg.label}
+                  </Text>
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        </ScrollView>
 
         {currentDir ? (
           <Badge
             theme={theme}
             label={currentDir.mode === "write" ? t("nav.readWriteBadge") : t("nav.readOnlyBadge")}
-            tone={currentDir.mode === "write" ? "accent" : "warning"}
+            tone={currentDir.mode === "write" ? "neutral" : "warning"}
           />
         ) : null}
-
-        <Button
-          theme={theme}
-          label={t("nav.refresh")}
-          icon="RefreshCw"
-          iconOnly
-          compact
-          variant="ghost"
-          onPress={refreshCurrent}
-        />
-        <Button
-          theme={theme}
-          label={t("toolbar.more")}
-          icon="MoreVertical"
-          iconOnly
-          compact
-          variant="ghost"
-          onPress={() => setToolbarMenuOpen(true)}
-        />
       </View>
 
-      {/* Optional inline filter bar */}
+      {/* Filter bar */}
       {filterOpen ? (
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
             paddingHorizontal: 8,
             paddingVertical: 5,
             borderBottomWidth: 1,
             borderBottomColor: c.border,
             backgroundColor: c.surface1,
+            gap: 6,
           }}
         >
           <Icon name="Filter" size={13} color={c.foregroundMuted} />
@@ -1972,238 +2415,201 @@ export function FilePortPanel({
           />
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t("dialogs.close")}
+            accessibilityLabel={t("common.clearSearch")}
             onPress={() => {
               setFilterText("");
               setFilterOpen(false);
             }}
-            hitSlop={6}
           >
-            <Icon name="X" size={13} color={c.foregroundMuted} />
+            <Icon name="X" size={14} color={c.foregroundMuted} />
           </Pressable>
         </View>
       ) : null}
 
-      {/* Optional recursive search bar */}
+      {/* Recursive search bar */}
       {searchOpen ? (
         <View
           style={{
-            gap: 6,
             paddingHorizontal: 8,
             paddingVertical: 6,
             borderBottomWidth: 1,
             borderBottomColor: c.border,
             backgroundColor: c.surface1,
+            gap: 6,
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="Search" size={13} color={c.accent} />
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
               placeholder={t("toolbar.searchPlaceholder")}
               placeholderTextColor={c.foregroundMuted}
               onSubmitEditing={() => void handleStartSearch()}
-              style={{ flex: 1, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
+              style={{
+                flex: 1,
+                borderWidth: 1,
+                borderColor: c.border,
+                borderRadius: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                color: c.foreground,
+                backgroundColor: c.surface0,
+                fontSize: 12,
+              }}
             />
-            {searchMeta.running && searchJobId && sessionId ? (
-              <Button
-                theme={theme}
-                label={t("common.stopSearch")}
-                compact
-                variant="danger"
-                onPress={cancelActiveSearch}
-              />
+            {searchMeta.running ? (
+              <Button theme={theme} label={t("common.stopSearch")} compact variant="danger" onPress={cancelActiveSearch} />
             ) : (
               <Button
                 theme={theme}
-                label={t("dialogs.confirm")}
+                label={t("toolbar.searchRecursive")}
+                icon="Search"
+                iconOnly
                 compact
                 variant="primary"
+                disabled={!searchQuery.trim()}
                 onPress={() => void handleStartSearch()}
               />
             )}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("dialogs.close")}
-              onPress={() => {
-                cancelActiveSearch();
-                setSearchOpen(false);
-                setSearchJobId(null);
-                setSearchHits([]);
-                setSearchNextCursor(null);
-              }}
-              hitSlop={6}
-            >
-              <Icon name="X" size={13} color={c.foregroundMuted} />
-            </Pressable>
           </View>
-          {searchJobId ? (
-            <Text style={tx.muted}>
-              {searchMeta.running
-                ? t("common.searchScanning", { scanned: searchMeta.scanned, found: searchHits.length })
-                : t("common.searchDone", { scanned: searchMeta.scanned, found: searchHits.length })}
-              {searchMeta.truncated ? ` · ${t("common.searchTruncated")}` : ""}
-            </Text>
+          {searchMeta.running || searchHits.length > 0 || searchMeta.scanned > 0 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={tx.muted}>
+                {searchMeta.running
+                  ? t("common.searchScanning", { scanned: searchMeta.scanned, found: searchHits.length })
+                  : t("common.searchDone", { scanned: searchMeta.scanned, found: searchHits.length })}
+                {searchMeta.truncated ? ` · ${t("common.searchTruncated")}` : ""}
+              </Text>
+              <Pressable onPress={() => { cancelActiveSearch(); setSearchHits([]); setSearchNextCursor(null); setSearchMeta({ running: false, scanned: 0, truncated: false }); }}>
+                <Text style={[tx.muted, { color: c.accent }]}>{t("common.clearSearch")}</Text>
+              </Pressable>
+            </View>
           ) : null}
         </View>
       ) : null}
 
-      {errorMsg ? (
-        <View style={{ padding: 8 }}>
-          <Banner theme={theme} tone="danger" icon="AlertCircle" message={errorMsg} />
-        </View>
-      ) : null}
-
-      {/* Main content area: tree + optional wide inspector */}
+      {/* Main tree + optional wide inspector */}
       <View style={{ flex: 1, flexDirection: "row" }}>
-        <View style={{ flex: 1 }}>
-          {loading && entries.length === 0 ? (
-            <Loading />
-          ) : searchOpen && searchJobId ? (
+        <View ref={treeBgRef as never} style={{ flex: 1 }}>
+          {errorMsg ? (
+            <View style={{ padding: 10 }}>
+              <Banner
+                theme={theme}
+                tone="danger"
+                icon="AlertCircle"
+                message={errorMsg}
+                action={<Button theme={theme} label={t("nav.refresh")} compact onPress={refreshCurrent} />}
+              />
+            </View>
+          ) : null}
+
+          {searchOpen && (searchHits.length > 0 || searchMeta.running) ? (
             <FlatList
               data={searchHits}
-              keyExtractor={(hit) => hit.entry.id}
-              renderItem={({ item: hit }) => (
-                <Pressable
-                  onPress={() => void handleActivateEntry(hit.entry, hit.parentDisplayPath, hit.parentCap)}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderBottomWidth: 1,
-                    borderBottomColor: c.border,
-                    backgroundColor: selectedEntry?.id === hit.entry.id ? c.surface2 : "transparent",
-                    gap: 2,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Icon name={entryIconName(hit.entry)} size={13} color={c.accent} />
-                    <Text numberOfLines={1} style={[tx.body, { flex: 1, fontWeight: "600" }]}>
-                      {hit.entry.name}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`${t("menu.title")}: ${hit.entry.name}`}
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        setSelectedEntry(hit.entry);
-                        setSelectedParentPath(hit.parentDisplayPath);
-                        setSelectedParentCap(hit.parentCap);
-                        setMenuTarget(hit.entry);
-                        setMenuOpen(true);
-                      }}
-                      hitSlop={6}
-                      style={{ padding: 2 }}
-                    >
-                      <Icon name="MoreHorizontal" size={13} color={c.foregroundMuted} />
-                    </Pressable>
-                  </View>
-                  <Text numberOfLines={1} style={tx.monoMuted}>
-                    {hit.relativePath}
-                  </Text>
-                </Pressable>
-              )}
-              ListEmptyComponent={
-                <View style={{ padding: 16 }}>
-                  <Text style={tx.muted}>{t("common.noMatches")}</Text>
-                </View>
-              }
+              keyExtractor={(hit) => `${hit.entry.id}-${hit.relativePath}`}
               ListFooterComponent={
                 searchNextCursor ? (
-                  <View style={{ padding: 8, alignItems: "center" }}>
-                    <Button
-                      theme={theme}
-                      label={t("common.loadMore")}
-                      compact
-                      onPress={() => void handleLoadMoreSearchHits()}
-                    />
+                  <View style={{ padding: 10, alignItems: "center" }}>
+                    <Button theme={theme} label={t("common.loadMore")} compact onPress={() => void handleLoadMoreSearchHits()} />
                   </View>
                 ) : null
               }
+              renderItem={({ item: hit }) => (
+                <TreeRow
+                  entry={hit.entry}
+                  depth={0}
+                  isFolderLike={isFolderLikeEntry(hit.entry)}
+                  isExpanded={false}
+                  selected={selectedEntry?.id === hit.entry.id}
+                  dropHovered={hoveredDropDir?.id === hit.entry.id}
+                  compact={layout.compact}
+                  showColumns={showColumns}
+                  theme={theme}
+                  menuButtonLabel={t("menu.title")}
+                  linkKindLabel={hit.entry.linkTargetKind ? t(linkKindLabelKey(hit.entry.linkTargetKind)) : undefined}
+                  onSelect={() => {
+                    setSelectedEntry(hit.entry);
+                    setSelectedParentPath(hit.parentDisplayPath);
+                    setSelectedParentCap(hit.parentCap);
+                  }}
+                  onActivate={() => {
+                    if (isFolderLikeEntry(hit.entry) && sessionId) {
+                      void loadDirectory(sessionId, hit.entry.id);
+                    } else {
+                      openFileDirectly(hit.entry, hit.parentDisplayPath);
+                    }
+                  }}
+                  onOpenMenuAt={(coords) => {
+                    setToolbarMenuOpen(false);
+                    const anchor = coords
+                      ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
+                      : { x: Math.min(120, Math.round(panelWidth * 0.35)), y: 120 };
+                    setFloatingMenu({
+                      anchor,
+                      target: hit.entry,
+                      parentPath: hit.parentDisplayPath,
+                      parentCap: hit.parentCap,
+                    });
+                  }}
+                  onDragHoverChange={
+                    isFolderLikeEntry(hit.entry)
+                      ? (hovered) => {
+                          const next = hovered ? { id: hit.entry.id, displayPath: hit.entry.displayPath } : null;
+                          hoveredDropDirRef.current = next;
+                          setHoveredDropDir(next);
+                        }
+                      : undefined
+                  }
+                />
+              )}
             />
+          ) : loading && entries.length === 0 ? (
+            <Loading />
           ) : (
             <FlatList
-              data={entries}
-              keyExtractor={(item) => item.id}
+              data={visibleNodes}
+              keyExtractor={(node) => node.key}
               ListHeaderComponent={
-                currentDir && currentDir.upBoundaryReason !== "fs_root" ? (
+                currentDir?.canGoUp ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={t("nav.upRow")}
                     onPress={() => void handleGoUp()}
                     style={({ pressed }) => ({
-                      height: layout.compact ? 38 : 28,
+                      height: layout.compact ? 38 : 26,
                       flexDirection: "row",
                       alignItems: "center",
                       paddingHorizontal: 10,
                       gap: 7,
+                      backgroundColor: pressed ? c.surface1 : "transparent",
                       borderBottomWidth: 1,
                       borderBottomColor: c.border,
-                      backgroundColor: pressed ? c.surface2 : c.surface0,
                     })}
                   >
                     <Icon name="CornerLeftUp" size={13} color={c.accent} />
-                    <Text numberOfLines={1} style={[tx.monoMuted, { flex: 1 }]}>
+                    <Text style={[tx.body, { color: c.foregroundMuted, fontWeight: "600" }]}>
                       {t("nav.upRow")}
                     </Text>
                     {currentDir.upBoundaryReason === "grant_boundary" ? (
-                      <Badge theme={theme} label={t("nav.lockedBadge")} tone="warning" />
+                      <Badge theme={theme} label={t("nav.lockedBadge")} icon="Lock" tone="warning" />
                     ) : null}
                   </Pressable>
                 ) : null
               }
-              renderItem={({ item }) => {
-                const isDirRow =
-                  item.kind === "directory" || (item.kind === "link" && item.linkTargetKind === "directory");
-                return (
-                  <TreeRow
-                    entry={item}
-                    selected={selectedEntry?.id === item.id}
-                    dropHovered={hoveredDropDir?.id === item.id}
-                    compact={layout.compact}
-                    showColumns={showColumns}
-                    theme={theme}
-                    menuButtonLabel={`${t("menu.title")}: ${item.name}`}
-                    linkKindLabel={item.linkTargetKind ? t(linkKindLabelKey(item.linkTargetKind)) : undefined}
-                    onSelect={() => {
-                      setSelectedEntry(item);
-                      setSelectedParentPath(currentDir?.displayPath ?? null);
-                      setSelectedParentCap(currentDir?.dir ?? null);
-                    }}
-                    onActivate={() => void handleActivateEntry(item)}
-                    onOpenMenu={() => {
-                      setMenuTarget(item);
-                      setMenuOpen(true);
-                    }}
-                    onDragHoverChange={
-                      isDirRow
-                        ? (hovered) => {
-                            if (hovered) {
-                              const next = { id: item.id, displayPath: item.displayPath };
-                              hoveredDropDirRef.current = next;
-                              setHoveredDropDir(next);
-                            } else if (hoveredDropDirRef.current?.id === item.id) {
-                              hoveredDropDirRef.current = null;
-                              setHoveredDropDir(null);
-                            }
-                          }
-                        : undefined
-                    }
-                  />
-                );
-              }}
               ListEmptyComponent={
-                <View style={{ padding: 16 }}>
+                <View style={{ padding: 24, alignItems: "center", gap: 6 }}>
+                  <Icon name="FolderOpen" size={24} color={c.foregroundMuted} />
                   <Text style={tx.muted}>{filterText.trim() ? t("common.noMatches") : t("common.emptyDir")}</Text>
                 </View>
               }
               ListFooterComponent={
                 nextCursor && sessionId && currentDir ? (
-                  <View style={{ padding: 8, alignItems: "center" }}>
+                  <View style={{ padding: 10, alignItems: "center" }}>
                     <Button
                       theme={theme}
                       label={t("common.loadMore")}
                       compact
+                      busy={loading}
                       onPress={() =>
                         void loadDirectory(sessionId, currentDir.dir, {
                           cursor: nextCursor,
@@ -2215,11 +2621,104 @@ export function FilePortPanel({
                   </View>
                 ) : null
               }
+              renderItem={({ item: node }) => {
+                if (node.kind === "loading") {
+                  return (
+                    <View
+                      style={{
+                        height: 24,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingLeft: 18 + node.depth * 14,
+                      }}
+                    >
+                      <Text style={tx.muted}>{t("common.loading")}</Text>
+                    </View>
+                  );
+                }
+                if (node.kind === "inline-create") {
+                  return (
+                    <InlineNameRow
+                      depth={node.depth}
+                      icon={node.createKind === "directory" ? "FolderPlus" : "FilePlus"}
+                      initialValue=""
+                      placeholder={t("dialogs.namePlaceholder")}
+                      theme={theme}
+                      onCommit={(name) =>
+                        void handleCreateEntry(node.createKind, node.parentCap, node.parentPath, name)
+                      }
+                      onCancel={() => setInlineCreate(null)}
+                    />
+                  );
+                }
+                if (renamingNode && renamingNode.entry.id === node.entry.id) {
+                  return (
+                    <InlineNameRow
+                      depth={node.depth}
+                      icon={entryIconName(node.entry, node.isExpanded)}
+                      initialValue={node.entry.name}
+                      placeholder={t("dialogs.namePlaceholder")}
+                      theme={theme}
+                      onCommit={(newName) => void handleRenameEntry(node.entry, node.parentPath, newName)}
+                      onCancel={() => setRenamingNode(null)}
+                    />
+                  );
+                }
+                return (
+                  <TreeRow
+                    entry={node.entry}
+                    depth={node.depth}
+                    isFolderLike={node.isFolderLike}
+                    isExpanded={node.isExpanded}
+                    selected={selectedEntry?.id === node.entry.id}
+                    dropHovered={hoveredDropDir?.id === node.entry.id}
+                    compact={layout.compact}
+                    showColumns={showColumns}
+                    theme={theme}
+                    menuButtonLabel={t("menu.title")}
+                    linkKindLabel={node.entry.linkTargetKind ? t(linkKindLabelKey(node.entry.linkTargetKind)) : undefined}
+                    onSelect={() => {
+                      setSelectedEntry(node.entry);
+                      setSelectedParentPath(node.parentPath);
+                      setSelectedParentCap(node.parentCap);
+                    }}
+                    onToggleExpand={node.isFolderLike ? () => void toggleExpandDir(node.entry) : undefined}
+                    onActivate={() => {
+                      if (node.isFolderLike && sessionId) {
+                        void loadDirectory(sessionId, node.entry.id);
+                      } else {
+                        openFileDirectly(node.entry, node.parentPath);
+                      }
+                    }}
+                    onOpenMenuAt={(coords) => {
+                      setToolbarMenuOpen(false);
+                      const anchor = coords
+                        ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
+                        : { x: Math.min(120, Math.round(panelWidth * 0.35)), y: 120 };
+                      setFloatingMenu({
+                        anchor,
+                        target: node.entry,
+                        parentPath: node.parentPath,
+                        parentCap: node.parentCap,
+                      });
+                    }}
+                    onDragHoverChange={
+                      node.isFolderLike
+                        ? (hovered) => {
+                            const next = hovered ? { id: node.entry.id, displayPath: node.entry.displayPath } : null;
+                            hoveredDropDirRef.current = next;
+                            setHoveredDropDir(next);
+                          }
+                        : undefined
+                    }
+                  />
+                );
+              }}
             />
           )}
         </View>
 
-        {/* Wide workspace right-hand Inspector & Preview pane */}
+        {/* Optional wide inspector pane */}
         {showInspector ? (
           <View
             style={{
@@ -2241,63 +2740,58 @@ export function FilePortPanel({
                       {selectedEntry.name}
                     </Text>
                   </View>
-                  <Text style={tx.monoMuted}>{selectedEntry.displayPath}</Text>
-                  <Divider theme={theme} />
-                  <View style={{ gap: 4 }}>
-                    <Text style={tx.muted}>
-                      {t("preview.kind")}: {t(entryKindLabelKey(selectedEntry.kind))}
-                      {selectedEntry.linkTargetKind ? ` → ${t(linkKindLabelKey(selectedEntry.linkTargetKind))}` : ""}
-                    </Text>
-                    <Text style={tx.monoMuted}>
-                      {t("preview.size")}: {formatByteSize(selectedEntry.size)}
-                    </Text>
-                    <Text style={tx.monoMuted}>
-                      {t("preview.modified")}: {formatShortDate(selectedEntry.modifiedAt)}
-                    </Text>
-                    <Text style={tx.monoMuted}>
-                      {t("preview.permissions")}: {selectedEntry.permissions}
-                    </Text>
-                  </View>
-
-                  {openInPaseoMarkdown ? (
-                    <View
-                      style={{
-                        borderWidth: 1,
-                        borderColor: c.border,
-                        borderRadius: 5,
-                        padding: 8,
-                        backgroundColor: c.surface0,
-                        gap: 4,
-                      }}
-                    >
-                      <Text style={tx.muted}>{t("preview.openLinkHint")}</Text>
-                      <Markdown>{openInPaseoMarkdown}</Markdown>
-                    </View>
-                  ) : null}
-
+                  <Text selectable style={tx.monoMuted}>
+                    {selectedEntry.displayPath}
+                  </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Badge theme={theme} label={t(entryKindLabelKey(selectedEntry.kind))} />
+                    <Badge theme={theme} label={selectedEntry.permissions} />
+                    {selectedEntry.kind === "file" ? (
+                      <Badge theme={theme} label={formatByteSize(selectedEntry.size)} />
+                    ) : null}
+                  </View>
+                  {selectedStat?.linkTargetDisplay ? (
+                    <Text style={tx.monoMuted}>
+                      {t("preview.symlinkTarget")}: {selectedStat.linkTargetDisplay}
+                    </Text>
+                  ) : null}
+                  {selectedStat?.grantTargetDir && capabilities?.allowWiderRootGrants ? (
                     <Button
                       theme={theme}
-                      label={revealMenuLabel}
+                      label={t("nav.grantRequiredTitle")}
+                      icon="LockOpen"
+                      compact
+                      onPress={() => setGrantPrompt({ path: selectedStat.grantTargetDir! })}
+                    />
+                  ) : null}
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {!isFolderLikeEntry(selectedEntry) ? (
+                      <Button
+                        theme={theme}
+                        label={t("menu.openToSide")}
+                        icon="FileCode2"
+                        variant="primary"
+                        compact
+                        onPress={() =>
+                          openFileDirectly(selectedEntry, selectedParentPath ?? currentDir?.displayPath ?? "")
+                        }
+                      />
+                    ) : null}
+                    <Button
+                      theme={theme}
+                      label={revealLabel}
                       icon="FolderSearch"
                       compact
-                      onPress={() => void triggerDesktopAction(selectedEntry, "reveal")}
-                    />
-                    <Button
-                      theme={theme}
-                      label={t("menu.openPaseoTerminal", { host: host.label })}
-                      icon="Terminal"
-                      compact
                       onPress={() =>
-                        void openPaseoTerminal(
-                          selectedEntry.kind === "directory"
-                            ? selectedEntry.displayPath
-                            : (selectedParentPath ?? currentDir?.displayPath ?? selectedEntry.displayPath),
-                        )
+                        void triggerDesktopAction({
+                          target: selectedEntry,
+                          action: "reveal",
+                          parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                          parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                        })
                       }
                     />
                   </View>
-
                   <Divider theme={theme} />
                   {previewLoading ? (
                     <Text style={tx.muted}>{t("preview.loading")}</Text>
@@ -2313,10 +2807,10 @@ export function FilePortPanel({
                       ) : null}
                       <View
                         style={{
+                          padding: 8,
+                          borderRadius: 5,
                           borderWidth: 1,
                           borderColor: c.border,
-                          borderRadius: 5,
-                          padding: 8,
                           backgroundColor: c.surface0,
                         }}
                       >
@@ -2326,7 +2820,7 @@ export function FilePortPanel({
                       </View>
                     </View>
                   ) : (
-                    <Text style={tx.muted}>{previewData?.reason ?? t("preview.unsupported")}</Text>
+                    <Text style={tx.muted}>{t("preview.unsupported")}</Text>
                   )}
                 </View>
               </ScrollView>
@@ -2337,69 +2831,75 @@ export function FilePortPanel({
         ) : null}
       </View>
 
-      {/* Single-row transfer status strip when work is present */}
-      {transferItems.length > 0 ? (
+      {/* Compact Transfer Strip */}
+      {transferSummary ? (
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("transfer.queueTitle")}
           onPress={() => setTransfersOpen(true)}
           style={{
-            height: 30,
             flexDirection: "row",
             alignItems: "center",
-            paddingHorizontal: 8,
-            gap: 8,
+            justifyContent: "space-between",
+            paddingHorizontal: 10,
+            paddingVertical: 6,
             borderTopWidth: 1,
             borderTopColor: c.border,
             backgroundColor: c.surface1,
+            gap: 8,
           }}
         >
-          <Icon
-            name={activeTransfers.length > 0 ? "ArrowUpDown" : "CheckCircle2"}
-            size={13}
-            color={conflictItem ? c.statusWarning : activeTransfers.length > 0 ? c.accent : c.statusSuccess}
-          />
-          <Text numberOfLines={1} style={[tx.mono, { flex: 1 }]}>
-            {activeTransfers.length > 0
-              ? t("transfer.activeSummary", {
-                  active: activeTransfers.length,
-                  done: completedTransfers,
-                  total: transferItems.length,
-                  percent: transferPercent,
-                })
-              : t("transfer.idleSummary", {
-                  done: completedTransfers,
-                  skipped: skippedTransfers,
-                  failed: failedTransfers,
-                })}
-          </Text>
-          {conflictItem ? <Badge theme={theme} label={t("transfer.conflictTitle")} tone="warning" /> : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            <Icon
+              name={transferSummary.active > 0 ? "ArrowUpDown" : "CheckCircle2"}
+              size={13}
+              color={transferSummary.failed > 0 ? c.statusDanger : c.accent}
+            />
+            <Text numberOfLines={1} style={tx.muted}>
+              {transferSummary.active > 0
+                ? t("transfer.activeSummary", {
+                    active: transferSummary.active,
+                    done: transferSummary.done,
+                    total: transferSummary.total,
+                    percent: transferSummary.percent,
+                  })
+                : t("transfer.idleSummary", {
+                    done: transferSummary.done,
+                    skipped: transferSummary.skipped,
+                    failed: transferSummary.failed,
+                  })}
+            </Text>
+          </View>
+          <Badge theme={theme} label={t("transfer.queueTitle")} />
         </Pressable>
       ) : null}
 
-      {/* Drag-and-drop overlay showing the actual hovered folder or current directory */}
+      {/* Drag-and-drop overlay */}
       {dragActive ? (
         <View
           pointerEvents="none"
           style={{
             position: "absolute",
-            top: 4,
-            left: 4,
-            right: 4,
-            bottom: 4,
+            top: 8,
+            left: 8,
+            right: 8,
+            bottom: 8,
+            borderRadius: 8,
             borderWidth: 2,
             borderStyle: "dashed",
             borderColor: c.accent,
-            borderRadius: 6,
             backgroundColor: c.surface1,
             opacity: 0.94,
             alignItems: "center",
             justifyContent: "center",
+            gap: 8,
             padding: 16,
-            gap: 6,
+            zIndex: 80,
           }}
         >
           <Icon name="UploadCloud" size={28} color={c.accent} />
           <Text style={tx.title}>{t("transfer.dropOverlayTitle")}</Text>
-          <Text numberOfLines={2} style={tx.monoMuted}>
+          <Text numberOfLines={2} style={[tx.monoMuted, { textAlign: "center" }]}>
             {t("transfer.dropOverlayTarget", {
               host: host.label,
               path: hoveredDropDir?.displayPath ?? currentDir?.displayPath ?? "",
@@ -2408,286 +2908,127 @@ export function FilePortPanel({
         </View>
       ) : null}
 
-      {/* Entry right-click / overflow context menu */}
-      <ActionMenuModal
+      {/* VS Code-Style Floating Right-Click Context Menu (ZERO modal dialog!) */}
+      <FloatingContextMenu
         theme={theme}
-        open={menuOpen}
-        title={menuTarget?.name ?? t("menu.title")}
-        subtitle={menuTarget?.displayPath ?? currentDir?.displayPath}
-        items={buildEntryMenuItems(menuTarget)}
-        onClose={() => setMenuOpen(false)}
+        open={Boolean(floatingMenu)}
+        anchor={floatingMenu?.anchor ?? null}
+        containerWidth={panelWidth}
+        containerHeight={panelHeight}
+        items={floatingMenuItems}
+        onClose={() => setFloatingMenu(null)}
       />
 
-      {/* Toolbar overflow menu */}
-      <ActionMenuModal
+      {/* Toolbar Overflow Floating Menu */}
+      <FloatingContextMenu
         theme={theme}
         open={toolbarMenuOpen}
-        title={t("toolbar.more")}
-        subtitle={`${host.label} · ${currentDir?.displayPath ?? ""}`}
-        items={[
-          ...(isWebPlatform()
-            ? [
-                {
-                  id: "tb-upload-files",
-                  group: "transfer",
-                  label: t("toolbar.uploadFiles"),
-                  icon: "Upload",
-                  onPress: () =>
-                    void pickLocalFiles({ directory: false }).then((picked) => handleUploadItems(picked)),
-                },
-                {
-                  id: "tb-upload-folder",
-                  group: "transfer",
-                  label: t("toolbar.uploadFolder"),
-                  icon: "FolderUp",
-                  onPress: () =>
-                    void pickLocalFiles({ directory: true }).then((picked) => handleUploadItems(picked)),
-                },
-              ]
-            : []),
-          {
-            id: "tb-new-file",
-            group: "create",
-            label: t("toolbar.newFile"),
-            icon: "FilePlus",
-            onPress: () => currentDir && setCreateDialog({ kind: "file", parentCap: currentDir.dir }),
-          },
-          {
-            id: "tb-new-folder",
-            group: "create",
-            label: t("toolbar.newFolder"),
-            icon: "FolderPlus",
-            onPress: () => currentDir && setCreateDialog({ kind: "directory", parentCap: currentDir.dir }),
-          },
-          {
-            id: "tb-filter",
-            group: "find",
-            label: t("toolbar.filterPlaceholder"),
-            icon: "Filter",
-            onPress: () => setFilterOpen((v) => !v),
-          },
-          {
-            id: "tb-search",
-            group: "find",
-            label: t("toolbar.searchRecursive"),
-            icon: "Search",
-            onPress: () => {
-              setSearchOpen((v) => {
-                if (v) cancelActiveSearch();
-                return !v;
-              });
-            },
-          },
-          {
-            id: "tb-hidden",
-            group: "view",
-            label: showHidden ? t("toolbar.hideHidden") : t("toolbar.showHidden"),
-            icon: showHidden ? "EyeOff" : "Eye",
-            onPress: () => {
-              userToggledViewRef.current = true;
-              setShowHidden((v) => !v);
-            },
-          },
-          {
-            id: "tb-sort",
-            group: "view",
-            label: t("toolbar.sortBy", {
-              field:
-                sortField === "name"
-                  ? t("toolbar.sortName")
-                  : sortField === "modified"
-                    ? t("toolbar.sortModified")
-                    : t("toolbar.sortSize"),
-            }),
-            icon: "ArrowUpDown",
-            onPress: () => {
-              userToggledViewRef.current = true;
-              const order: SortField[] = ["name", "modified", "size"];
-              const next = order[(order.indexOf(sortField) + 1) % order.length];
-              setSortField(next);
-              setSortDirection(next === "name" ? "asc" : "desc");
-            },
-          },
-          {
-            id: "tb-paseo-term",
-            group: "tools",
-            label: t("menu.openPaseoTerminal", { host: host.label }),
-            icon: "Terminal",
-            onPress: () => currentDir && void openPaseoTerminal(currentDir.displayPath),
-          },
-          {
-            id: "tb-reveal",
-            group: "tools",
-            label: revealMenuLabel,
-            icon: "FolderSearch",
-            onPress: () => void triggerDesktopAction(null, "reveal"),
-          },
-          {
-            id: "tb-trash",
-            group: "tools",
-            label: t("toolbar.trash"),
-            icon: "Trash2",
-            onPress: () => setTrashOpen(true),
-          },
-          {
-            id: "tb-connections",
-            group: "tools",
-            label: t("nav.mounts"),
-            icon: "HardDrive",
-            onPress: () => openScreen({ screenId: "connections" }),
-          },
-        ]}
+        anchor={{ x: Math.max(8, panelWidth - 256), y: 38 }}
+        containerWidth={panelWidth}
+        containerHeight={panelHeight}
+        items={toolbarMenuItems}
         onClose={() => setToolbarMenuOpen(false)}
       />
 
-      {/* Roots, recent paths, and quick jumps modal */}
+      {/* Roots & Recent Directories Modal */}
       <Modal title={t("nav.roots")} open={rootsMenuOpen} onOpenChange={setRootsMenuOpen}>
         <Modal.Content>
-          <ScrollView style={{ maxHeight: 420 }}>
-            <View style={{ gap: 10 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {workspaceRoot && sessionId ? (
-                  <Button
-                    theme={theme}
-                    label={t("nav.workspaceRoot")}
-                    icon="FolderGit2"
-                    compact
-                    onPress={() => {
-                      setRootsMenuOpen(false);
-                      void callRootsOpen({ session: sessionId, rootId: workspaceRoot.rootId }).then((dir) =>
-                        loadDirectory(sessionId, dir.dir),
-                      );
-                    }}
-                  />
-                ) : null}
-                {capabilities?.homePath ? (
-                  <Button
-                    theme={theme}
-                    label={t("nav.home")}
-                    icon="Home"
-                    compact
-                    onPress={() => {
-                      setRootsMenuOpen(false);
-                      void handleNavigateToPath(capabilities.homePath!);
-                    }}
-                  />
-                ) : null}
-                <Button
-                  theme={theme}
-                  label={t("nav.mounts")}
-                  icon="HardDrive"
-                  compact
-                  onPress={() => {
-                    setRootsMenuOpen(false);
-                    openScreen({ screenId: "connections" });
-                  }}
-                />
-              </View>
-
-              <Divider theme={theme} />
-              <Text style={tx.microLabel}>{t("nav.roots")}</Text>
+          <View style={{ gap: 10 }}>
+            <View style={{ gap: 6 }}>
               {roots.map((r) => (
                 <View
                   key={r.rootId}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
-                    gap: 6,
-                    paddingVertical: 4,
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: 8,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    borderRadius: 5,
+                    backgroundColor: c.surface1,
                   }}
                 >
                   <Pressable
+                    style={{ flex: 1, gap: 2 }}
                     onPress={() => {
+                      if (!sessionId) return;
                       setRootsMenuOpen(false);
-                      if (sessionId) {
-                        void callRootsOpen({ session: sessionId, rootId: r.rootId }).then((dir) =>
-                          loadDirectory(sessionId, dir.dir),
-                        );
-                      }
+                      void callRootsOpen({ session: sessionId, rootId: r.rootId })
+                        .then((dir) => loadDirectory(sessionId, dir.dir))
+                        .catch((err) => toast.error(err instanceof Error ? err.message : String(err)));
                     }}
-                    style={{ flex: 1 }}
                   >
-                    <Text numberOfLines={1} style={[tx.body, { fontWeight: "600" }]}>
-                      {r.label}
-                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text style={[tx.body, { fontWeight: "600" }]}>{r.label}</Text>
+                      <Badge
+                        theme={theme}
+                        label={r.mode === "write" ? t("nav.readWriteBadge") : t("nav.readOnlyBadge")}
+                      />
+                    </View>
                     <Text numberOfLines={1} style={tx.monoMuted}>
                       {r.displayPath}
                     </Text>
                   </Pressable>
-                  <Badge
-                    theme={theme}
-                    label={r.mode === "write" ? t("nav.readWriteBadge") : t("nav.readOnlyBadge")}
-                    tone={r.mode === "write" ? "accent" : "warning"}
-                  />
-                  {r.removable && sessionId ? (
+                  {r.removable ? (
                     <Button
                       theme={theme}
                       label={t("nav.revoke")}
-                      icon="X"
-                      iconOnly
-                      compact
                       variant="danger"
+                      compact
                       onPress={() => {
-                        void callRootsRevoke({ session: sessionId, rootId: r.rootId }).then((res) =>
-                          setRoots(res.roots),
-                        );
+                        if (!sessionId) return;
+                        void callRootsRevoke({ session: sessionId, rootId: r.rootId })
+                          .then((res) => setRoots(res.roots))
+                          .catch((err) => toast.error(err instanceof Error ? err.message : String(err)));
                       }}
                     />
                   ) : null}
                 </View>
               ))}
-
-              {/* Consent-aware Recent Directories */}
-              {prefsReady && prefRememberRecents ? (
-                <>
-                  <Divider theme={theme} />
-                  <Text style={tx.microLabel}>{t("nav.recent")}</Text>
-                  {recentPaths.length === 0 ? (
-                    <Text style={tx.muted}>{t("nav.noRecents")}</Text>
-                  ) : (
-                    recentPaths.map((recentPath) => (
-                      <Pressable
-                        key={recentPath}
-                        onPress={() => {
-                          setRootsMenuOpen(false);
-                          void handleNavigateToPath(recentPath);
-                        }}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 6,
-                          paddingVertical: 5,
-                          borderRadius: 4,
-                          backgroundColor: pressed ? c.surface2 : "transparent",
-                        })}
-                      >
-                        <Text numberOfLines={1} style={tx.monoMuted}>
-                          {recentPath}
-                        </Text>
-                      </Pressable>
-                    ))
-                  )}
-                </>
-              ) : null}
             </View>
-          </ScrollView>
+            <Divider theme={theme} />
+            <Text style={tx.microLabel}>{t("nav.recent")}</Text>
+            {recentPaths.length === 0 ? (
+              <Text style={tx.muted}>{t("nav.noRecents")}</Text>
+            ) : (
+              <View style={{ gap: 4 }}>
+                {recentPaths.map((p) => (
+                  <Pressable
+                    key={p}
+                    onPress={() => {
+                      setRootsMenuOpen(false);
+                      void handleNavigateToPath(p);
+                    }}
+                    style={{ paddingVertical: 5, paddingHorizontal: 6, borderRadius: 4, backgroundColor: c.surface1 }}
+                  >
+                    <Text numberOfLines={1} style={tx.mono}>
+                      {p}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+          </View>
         </Modal.Content>
       </Modal>
 
-      {/* Parent / wider root grant confirmation modal */}
+      {/* Parent-directory authorization modal */}
       <Modal
         title={t("nav.grantRequiredTitle")}
         open={Boolean(grantPrompt)}
-        onOpenChange={(open) => !open && setGrantPrompt(null)}
+        onOpenChange={(next) => !next && setGrantPrompt(null)}
       >
         <Modal.Content>
           <View style={{ gap: 12 }}>
-            <Text style={tx.body}>
-              {t("nav.grantRequiredBody", { path: grantPrompt?.path ?? "" })}
-            </Text>
+            <Text style={tx.body}>{t("nav.grantRequiredBody", { path: grantPrompt?.path ?? "" })}</Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
               <Button theme={theme} label={t("dialogs.cancel")} variant="ghost" onPress={() => setGrantPrompt(null)} />
               <Button
                 theme={theme}
                 label={t("nav.grantRead")}
+                variant="secondary"
                 onPress={() => grantPrompt && void handleGrantAndNavigate(grantPrompt.path, "read")}
               />
               <Button
@@ -2701,64 +3042,69 @@ export function FilePortPanel({
         </Modal.Content>
       </Modal>
 
-      {/* Preview modal on narrow Explorer docks */}
+      {/* Permanent delete confirmation dialog */}
+      <ConfirmDialog
+        theme={theme}
+        open={Boolean(permanentDeleteTarget)}
+        title={t("dialogs.confirmPermanentDeleteTitle")}
+        body={t("dialogs.confirmPermanentDeleteBody", { name: permanentDeleteTarget?.entry.name ?? "" })}
+        confirmLabel={t("menu.deletePermanently")}
+        cancelLabel={t("dialogs.cancel")}
+        tone="danger"
+        busy={deletingPermanent}
+        onConfirm={() => void handleConfirmPermanentDelete()}
+        onClose={() => setPermanentDeleteTarget(null)}
+      />
+
+      {/* Inline quick-bind modal ONLY when an SSH host has no auto-matched local mount */}
+      <QuickMountBindModal
+        theme={theme}
+        open={Boolean(quickBindState)}
+        desktopBridge={quickBindState?.bridge ?? null}
+        remoteHostId={host.id}
+        remoteHostLabel={host.label}
+        remotePrefix={quickBindState?.remotePrefix ?? "/"}
+        remoteFlavor={capabilities?.pathFlavor ?? "posix"}
+        onBound={() => {
+          const pending = quickBindState?.pending;
+          setQuickBindState(null);
+          if (pending) {
+            void triggerDesktopAction(pending);
+          }
+        }}
+        onClose={() => setQuickBindState(null)}
+      />
+
+      {/* Inline disambiguation picker when multiple local mounts match the same SSH path */}
       <Modal
-        title={selectedEntry?.name ?? t("preview.title")}
-        open={previewModalOpen && !showInspector}
-        onOpenChange={setPreviewModalOpen}
+        title={t("connections.handoffAmbiguous")}
+        open={Boolean(ambiguousDesktop)}
+        onOpenChange={(next) => !next && setAmbiguousDesktop(null)}
       >
         <Modal.Content>
-          <View style={{ gap: 10 }}>
-            {openInPaseoMarkdown ? (
-              <View style={{ gap: 4 }}>
-                <Text style={tx.muted}>{t("preview.openLinkHint")}</Text>
-                <Markdown>{openInPaseoMarkdown}</Markdown>
-              </View>
-            ) : null}
-            {previewLoading ? (
-              <Text style={tx.muted}>{t("preview.loading")}</Text>
-            ) : previewData && previewData.mode !== "unsupported" ? (
-              <ScrollView style={{ maxHeight: 380 }}>
-                <Text selectable style={[tx.mono, { fontSize: 11 }]}>
-                  {previewData.content}
-                </Text>
-              </ScrollView>
-            ) : (
-              <Text style={tx.muted}>{previewData?.reason ?? t("preview.unsupported")}</Text>
-            )}
+          <View style={{ gap: 8 }}>
+            {(ambiguousDesktop?.candidates ?? []).map((cand, idx) => (
+              <Button
+                key={`${cand.localPath}-${idx}`}
+                theme={theme}
+                label={`${cand.label} (${cand.localPath})`}
+                onPress={() => {
+                  const pending = ambiguousDesktop?.pending;
+                  setAmbiguousDesktop(null);
+                  if (pending) {
+                    void triggerDesktopAction(pending, {
+                      preferredMappingId: cand.mappingId ?? undefined,
+                      preferredLocalPath: cand.localPath,
+                    });
+                  }
+                }}
+              />
+            ))}
           </View>
         </Modal.Content>
       </Modal>
 
-      {/* Create file/folder dialog */}
-      {createDialog ? (
-        <InputDialog
-          theme={theme}
-          open
-          title={createDialog.kind === "directory" ? t("dialogs.newFolderTitle") : t("dialogs.newFileTitle")}
-          placeholder={t("dialogs.namePlaceholder")}
-          confirmLabel={t("dialogs.create")}
-          cancelLabel={t("dialogs.cancel")}
-          onConfirm={(name) => void handleCreateSubmit(name)}
-          onClose={() => setCreateDialog(null)}
-        />
-      ) : null}
-
-      {/* Rename dialog */}
-      {renameDialog ? (
-        <InputDialog
-          theme={theme}
-          open
-          title={t("dialogs.renameTitle", { name: renameDialog.name })}
-          placeholder={t("dialogs.namePlaceholder")}
-          initialValue={renameDialog.name}
-          confirmLabel={t("dialogs.rename")}
-          cancelLabel={t("dialogs.cancel")}
-          onConfirm={(name) => void handleRenameSubmit(name)}
-          onClose={() => setRenameDialog(null)}
-        />
-      ) : null}
-
+      {/* Host Trash Modal */}
       <TrashModal
         theme={theme}
         open={trashOpen}
@@ -2768,48 +3114,15 @@ export function FilePortPanel({
         onMutated={refreshCurrent}
       />
 
+      {/* Transfer Queue Modal */}
       <TransferQueueModal
         theme={theme}
         open={transfersOpen}
         items={transferItems}
         onCancel={(id) => queue.cancel(id)}
-        onClearDone={() => queue.clearCompleted()}
+        onClearDone={() => queue.clearDone()}
         onClose={() => setTransfersOpen(false)}
       />
-
-      {/* Manual locator copy fallback when browser clipboard is unavailable */}
-      <Modal
-        title={t("connections.manualCopyLocatorTitle")}
-        open={Boolean(manualLocatorModal)}
-        onOpenChange={(open) => !open && setManualLocatorModal(null)}
-      >
-        <Modal.Content>
-          <View style={{ gap: 10 }}>
-            <Text style={tx.muted}>{t("connections.manualCopyLocatorHint")}</Text>
-            <View
-              style={{
-                borderWidth: 1,
-                borderColor: c.border,
-                borderRadius: 5,
-                padding: 8,
-                backgroundColor: c.surface0,
-              }}
-            >
-              <Text selectable style={[tx.mono, { fontSize: 11 }]}>
-                {manualLocatorModal ?? ""}
-              </Text>
-            </View>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-              <Button
-                theme={theme}
-                label={t("dialogs.close")}
-                variant="primary"
-                onPress={() => setManualLocatorModal(null)}
-              />
-            </View>
-          </View>
-        </Modal.Content>
-      </Modal>
     </View>
   );
 }

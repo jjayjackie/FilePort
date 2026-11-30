@@ -1,10 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  desktopExecute,
+  desktopInfo,
   desktopOpen,
-  desktopPairBegin,
-  desktopPairFinish,
-  desktopPairRevoke,
-  desktopPairStatus,
   desktopResolve,
   dirList,
   dirParent,
@@ -17,10 +15,13 @@ import {
   downloadRead64,
   entryCopy,
   entryCreate,
+  entryDeletePermanent,
   entryMove,
   entryPreview,
+  entryReadText,
   entryRename,
   entryStat,
+  entryWriteText,
   jobCancel,
   jobStatus,
   mappingList,
@@ -156,6 +157,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(entryPreview, async ({ session, entry }) => {
     await ensureReady();
     return service.fs.previewEntry(session, entry);
+  });
+  server.handle(entryReadText, async ({ session, entry, maxBytes }) => {
+    await ensureReady();
+    return service.fs.readEntryText(session, entry, maxBytes);
+  });
+  server.handle(entryWriteText, async (input) => {
+    await ensureReady();
+    return service.fs.writeEntryText(input);
+  });
+  server.handle(entryDeletePermanent, async (input) => {
+    await ensureReady();
+    return service.fs.deleteEntriesPermanent(input);
   });
 
   server.handle(searchStart, async (input) => {
@@ -293,59 +306,56 @@ export default function contribute(server: PluginServerContext) {
     return service.transfers.closeDownload(transfer);
   });
 
-  // Desktop pairing, mount discovery, mappings, and authenticated OS launchers
-  server.handle(desktopPairStatus, async ({ deviceId }) => {
+  // Zero-pairing desktop host info, mount discovery, optional mappings, and direct 1-click OS launchers
+  server.handle(desktopInfo, async (_input, { paseo }) => {
     await ensureReady();
-    const status = await service.pairing.getStatus(deviceId);
     const capabilities = await service.getHostCapabilities();
-    return { ...status, capabilities };
-  });
-  server.handle(desktopPairBegin, async ({ deviceId, deviceLabel, purpose }) => {
-    await ensureReady();
-    return service.pairing.begin(deviceId, deviceLabel, purpose);
-  });
-  server.handle(desktopPairFinish, async (input) => {
-    await ensureReady();
-    return service.pairing.finish(input);
-  });
-  server.handle(desktopPairRevoke, async (input) => {
-    await ensureReady();
-    return service.pairing.revoke(input);
+    const dir = await paseo.hosts?.list?.().catch(() => null);
+    const selfServerId = dir?.self?.serverId ?? null;
+    const connectedHosts = (dir?.hosts ?? [])
+      .filter((h): h is typeof h & { serverId: string } => typeof h.serverId === "string" && h.serverId.length > 0)
+      .map((h) => ({
+        serverId: h.serverId,
+        label: h.label ?? null,
+        targetDescription: h.targetDescription,
+      }));
+    return { capabilities, selfServerId, connectedHosts };
   });
 
-  server.handle(mountsDiscover, async ({ proof, forceRefresh }) => {
+  server.handle(mountsDiscover, async ({ forceRefresh }) => {
     await ensureReady();
-    await service.pairing.verifyProof(proof, "mounts.discover", { forceRefresh });
     const result = await service.mountDiscovery.discover(forceRefresh);
     const capabilities = await service.getHostCapabilities();
     return { ...result, capabilities };
   });
-  server.handle(mappingList, async ({ proof }) => {
+  server.handle(mappingList, async () => {
     await ensureReady();
-    await service.pairing.verifyProof(proof, "mapping.list", {});
     return service.mappings.list();
   });
-  server.handle(mappingSave, async ({ proof, expectedRevision, mapping }) => {
+  server.handle(mappingSave, async ({ expectedRevision, mapping }) => {
     await ensureReady();
-    await service.pairing.verifyProof(proof, "mapping.save", { expectedRevision, mapping });
     return service.mappings.save(expectedRevision, mapping);
   });
-  server.handle(mappingRemove, async ({ proof, expectedRevision, mappingId }) => {
+  server.handle(mappingRemove, async ({ expectedRevision, mappingId }) => {
     await ensureReady();
-    await service.pairing.verifyProof(proof, "mapping.remove", { expectedRevision, mappingId });
     return service.mappings.remove(expectedRevision, mappingId);
   });
-  server.handle(desktopResolve, async (input) => {
+  server.handle(desktopResolve, async (input, { paseo }) => {
     await ensureReady();
-    const { proof, ...payload } = input;
-    await service.pairing.verifyProof(proof, "desktop.resolve", payload);
+    let sshTargetHint = input.sshTargetHint;
+    if (!sshTargetHint && input.remoteHostId) {
+      const dir = await paseo.hosts?.list?.().catch(() => null);
+      const matched = dir?.hosts?.find((h) => h.serverId === input.remoteHostId);
+      if (matched?.targetDescription) sshTargetHint = matched.targetDescription;
+    }
     return service.desktopResolver.resolveAction({
-      deviceId: proof.deviceId,
       mode: input.mode,
       localSession: input.localSession,
       localTargetCap: input.localTargetCap,
       remoteHostId: input.remoteHostId,
       remoteHostName: input.remoteHostName,
+      remoteHomePath: input.remoteHomePath,
+      sshTargetHint,
       remotePath: input.remotePath,
       remoteParentDir: input.remoteParentDir,
       remoteFlavor: input.remoteFlavor,
@@ -355,13 +365,37 @@ export default function contribute(server: PluginServerContext) {
       preferredLocalPath: input.preferredLocalPath,
     });
   });
-  server.handle(desktopOpen, async ({ proof, actionToken, terminalId }) => {
+  server.handle(desktopOpen, async ({ actionToken, terminalId }) => {
     await ensureReady();
-    await service.pairing.verifyProof(proof, "desktop.open", { actionToken, terminalId });
     return service.desktopResolver.openAction({
-      deviceId: proof.deviceId,
       actionToken,
       terminalId,
+    });
+  });
+  server.handle(desktopExecute, async (input, { paseo }) => {
+    await ensureReady();
+    let sshTargetHint = input.sshTargetHint;
+    if (!sshTargetHint && input.remoteHostId) {
+      const dir = await paseo.hosts?.list?.().catch(() => null);
+      const matched = dir?.hosts?.find((h) => h.serverId === input.remoteHostId);
+      if (matched?.targetDescription) sshTargetHint = matched.targetDescription;
+    }
+    return service.desktopResolver.executeAction({
+      mode: input.mode,
+      localSession: input.localSession,
+      localTargetCap: input.localTargetCap,
+      remoteHostId: input.remoteHostId,
+      remoteHostName: input.remoteHostName,
+      remoteHomePath: input.remoteHomePath,
+      sshTargetHint,
+      remotePath: input.remotePath,
+      remoteParentDir: input.remoteParentDir,
+      remoteFlavor: input.remoteFlavor,
+      remoteShellFlavor: input.remoteShellFlavor,
+      action: input.action,
+      preferredMappingId: input.preferredMappingId,
+      preferredLocalPath: input.preferredLocalPath,
+      terminalId: input.terminalId,
     });
   });
 

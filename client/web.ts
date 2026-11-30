@@ -2,17 +2,13 @@ import { Platform } from "react-native";
 import { DOWNLOAD_BLOB_LIMIT_BYTES, isValidSegmentName } from "../shared/frames";
 import type {
   DesktopActionKind,
-  DesktopProof,
-  EntryKind,
+  DesktopExecuteResult,
+  DiscoveredMount,
+  HostCapabilities,
+  MountMapping,
   PlatformFlavor,
   RemoteShellFlavor,
 } from "../shared/schemas";
-import {
-  canonicalRequestHashClient,
-  hmacSha256HexClient,
-  randomHexClient,
-  randomUuidClient,
-} from "./crypto";
 
 /**
  * Guarded browser/DOM adapter for Desktop (Electron) and Web Paseo clients.
@@ -46,34 +42,70 @@ export interface DropCollectionResult {
   skippedCount: number;
 }
 
-export interface DesktopHandoffRequest {
-  requestId: string;
-  desktopHostId: string;
-  remoteHostId: string;
-  remoteHostName: string;
-  remotePath: string;
+export interface DesktopInfoSnapshot {
+  capabilities: HostCapabilities;
+  selfServerId: string | null;
+  connectedHosts: Array<{
+    serverId: string;
+    label: string | null;
+    targetDescription: string;
+  }>;
+}
+
+export interface DesktopExecuteRequest {
+  mode?: "local_workspace" | "remote_mount";
+  localSession?: string;
+  localTargetCap?: string;
+  remoteHostId?: string;
+  remoteHostName?: string;
+  remoteHomePath?: string | null;
+  sshTargetHint?: string;
+  remotePath?: string;
   remoteParentDir?: string;
-  remoteFlavor: PlatformFlavor;
+  remoteFlavor?: PlatformFlavor;
   remoteShellFlavor?: RemoteShellFlavor;
-  entryKind: EntryKind;
   action: DesktopActionKind;
-  bindOnly?: boolean;
-  createdAtMs: number;
-  expiresAtMs: number;
+  preferredMappingId?: string;
+  preferredLocalPath?: string;
+  terminalId?: string;
 }
 
-export interface DesktopHandoffOutcome {
-  accepted: boolean;
-  /** Handoff receiver NEVER auto-launches; it prompts on L or rejects/unavailable. */
-  status: "prompted" | "unavailable" | "rejected";
-  message?: string;
+export interface RegisteredDesktopHostBridge {
+  key: string;
+  hostId?: string;
+  label?: string;
+  cachedInfo: DesktopInfoSnapshot | null;
+  refreshInfo(): Promise<DesktopInfoSnapshot | null>;
+  executeDesktop(input: DesktopExecuteRequest): Promise<DesktopExecuteResult>;
+  discoverMounts(forceRefresh?: boolean): Promise<{
+    mounts: DiscoveredMount[];
+    scannedAt: string;
+    capabilities: HostCapabilities;
+  }>;
+  listMappings(): Promise<{ revision: string; mappings: MountMapping[] }>;
+  saveMapping(
+    expectedRevision: string,
+    mapping: MountMapping,
+  ): Promise<{
+    status: "saved" | "conflict";
+    revision: string;
+    mappings: MountMapping[];
+    error?: string;
+  }>;
 }
 
-export type LocalDesktopReceiver = (request: DesktopHandoffRequest) => Promise<DesktopHandoffOutcome>;
+interface RectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 interface EventTargetLike {
   addEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
   removeEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }): void;
+  getBoundingClientRect?(): RectLike;
+  querySelector?(selector: string): { click?(): void } | null;
   tagName?: string;
   isContentEditable?: boolean;
 }
@@ -171,15 +203,12 @@ interface DocumentLike {
   };
 }
 
-export interface PairedDesktopCredential {
-  secret: string;
-  hostInstanceId: string;
-  epoch: number;
+interface NavigatorLike {
+  platform?: string;
+  userAgent?: string;
 }
 
 const STORAGE_PREFIX = "file-port:v1:";
-const DEVICE_ID_KEY = `${STORAGE_PREFIX}device-id`;
-const HANDOFF_TTL_MS = 60_000;
 
 function getLocalStorage(): WebStorageLike | null {
   try {
@@ -190,17 +219,18 @@ function getLocalStorage(): WebStorageLike | null {
   }
 }
 
-function getSessionStorage(): WebStorageLike | null {
-  try {
-    const store = (globalThis as { sessionStorage?: WebStorageLike }).sessionStorage;
-    return store && typeof store.getItem === "function" && typeof store.setItem === "function" ? store : null;
-  } catch {
-    return null;
-  }
-}
-
 export function isWebPlatform(): boolean {
   return Platform.OS === "web";
+}
+
+export function detectClientMacLike(): boolean {
+  try {
+    const nav = (globalThis as { navigator?: NavigatorLike }).navigator;
+    const raw = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`.toLowerCase();
+    return raw.includes("mac");
+  } catch {
+    return false;
+  }
 }
 
 export function readStoredJson<T>(key: string): T | null {
@@ -234,106 +264,111 @@ export function removeStoredKey(key: string): void {
   }
 }
 
-let inMemoryDeviceId: string | null = null;
-const inMemoryCredentials = new Map<string, PairedDesktopCredential>();
-
-export function getOrCreateDeviceId(): string {
-  if (inMemoryDeviceId) return inMemoryDeviceId;
-  const store = getLocalStorage();
-  if (store) {
-    try {
-      const existing = store.getItem(DEVICE_ID_KEY);
-      if (existing && existing.length >= 8) {
-        inMemoryDeviceId = existing;
-        return existing;
-      }
-      const created = `dev-${randomUuidClient()}`;
-      store.setItem(DEVICE_ID_KEY, created);
-      inMemoryDeviceId = created;
-      return created;
-    } catch {
-      // Fall through to in-memory device ID.
-    }
-  }
-  inMemoryDeviceId = `dev-${randomUuidClient()}`;
-  return inMemoryDeviceId;
-}
-
-function scrubLegacyBrowserPairingSecrets(desktopHostId: string): void {
-  const sStore = getSessionStorage();
-  if (sStore) {
-    try {
-      sStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
-      sStore.removeItem(`${STORAGE_PREFIX}pair-secret:${desktopHostId}`);
-    } catch {
-      // Ignore cleanup errors.
-    }
-  }
-  const lStore = getLocalStorage();
-  if (lStore) {
-    try {
-      lStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
-      lStore.removeItem(`${STORAGE_PREFIX}pair-secret:${desktopHostId}`);
-    } catch {
-      // Ignore cleanup errors.
-    }
-  }
-}
-
 /**
- * Stores pairing credentials STRICTLY in memory (never written to browser localStorage or
- * sessionStorage where XSS or cross-tab scripts could harvest the HMAC secret).
- * Also scrubs any legacy v1 persisted pairing keys from browser storage.
+ * Pure floating context menu coordinate clamper: guarantees the menu stays completely inside the
+ * panel bounds when right-clicking near the right or bottom edges (flips/clamps cleanly like VS Code).
  */
-export function readPairedCredential(desktopHostId: string): PairedDesktopCredential | null {
-  scrubLegacyBrowserPairingSecrets(desktopHostId);
-  return inMemoryCredentials.get(desktopHostId) ?? null;
-}
+export function clampFloatingMenuPosition(input: {
+  anchorX: number;
+  anchorY: number;
+  menuWidth: number;
+  menuHeight: number;
+  containerWidth: number;
+  containerHeight: number;
+  margin?: number;
+}): { left: number; top: number; maxHeight: number } {
+  const margin = input.margin ?? 6;
+  const maxWidth = Math.max(160, input.containerWidth - margin * 2);
+  const effectiveWidth = Math.min(input.menuWidth, maxWidth);
+  const maxHeight = Math.max(160, input.containerHeight - margin * 2);
+  const effectiveHeight = Math.min(input.menuHeight, maxHeight);
 
-export function savePairedCredential(desktopHostId: string, cred: PairedDesktopCredential): void {
-  scrubLegacyBrowserPairingSecrets(desktopHostId);
-  inMemoryCredentials.set(desktopHostId, cred);
-}
-
-export function updatePairedEpoch(desktopHostId: string, hostInstanceId: string, epoch: number): void {
-  const existing = readPairedCredential(desktopHostId);
-  if (!existing || existing.hostInstanceId !== hostInstanceId) return;
-  if (existing.epoch !== epoch) {
-    savePairedCredential(desktopHostId, { ...existing, epoch });
+  let left = input.anchorX;
+  if (left + effectiveWidth + margin > input.containerWidth) {
+    left = Math.max(margin, input.anchorX - effectiveWidth);
   }
+  if (left + effectiveWidth + margin > input.containerWidth) {
+    left = Math.max(margin, input.containerWidth - effectiveWidth - margin);
+  }
+  left = Math.max(margin, left);
+
+  let top = input.anchorY;
+  if (top + effectiveHeight + margin > input.containerHeight) {
+    top = Math.max(margin, input.anchorY - effectiveHeight);
+  }
+  if (top + effectiveHeight + margin > input.containerHeight) {
+    top = Math.max(margin, input.containerHeight - effectiveHeight - margin);
+  }
+  top = Math.max(margin, top);
+
+  return { left: Math.round(left), top: Math.round(top), maxHeight: Math.round(maxHeight) };
 }
 
-export function clearPairedCredential(desktopHostId: string): void {
-  inMemoryCredentials.delete(desktopHostId);
-  scrubLegacyBrowserPairingSecrets(desktopHostId);
+/** Converts viewport pointer `(clientX, clientY)` into coordinates relative to `containerNode`. */
+export function toContainerRelativeCoords(
+  containerNode: unknown,
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } {
+  const el = containerNode as EventTargetLike | null;
+  if (el && typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    return {
+      x: Math.max(0, clientX - rect.left),
+      y: Math.max(0, clientY - rect.top),
+    };
+  }
+  return { x: Math.max(0, clientX), y: Math.max(0, clientY) };
 }
 
-/**
- * Signs a canonical request-bound HMAC-SHA256 desktop proof bound to
- * `(hostInstanceId, epoch, scope, canonicalRequestHash, deviceId, timestamp, nonce)`.
- */
-export function createDesktopProof(
-  desktopHostId: string,
-  scope: string,
-  requestPayload: unknown,
-): DesktopProof | null {
-  const cred = readPairedCredential(desktopHostId);
-  if (!cred) return null;
-  const deviceId = getOrCreateDeviceId();
-  const timestamp = Date.now();
-  const nonce = randomHexClient(16);
-  const requestHash = canonicalRequestHashClient(scope, requestPayload);
-  const signingInput = `${cred.hostInstanceId}:${cred.epoch}:${scope}:${requestHash}:${deviceId}:${timestamp}:${nonce}`;
-  const signature = hmacSha256HexClient(cred.secret, signingInput);
-  return {
-    deviceId,
-    hostInstanceId: cred.hostInstanceId,
-    epoch: cred.epoch,
-    timestamp,
-    nonce,
-    requestHash,
-    signature,
+/** Triggers Paseo's native workspace file opener link inside a hidden `<Markdown>` container on Web/Electron. */
+export function clickRenderedLinkInContainer(node: unknown): boolean {
+  if (Platform.OS !== "web" || !node) return false;
+  const el = node as EventTargetLike;
+  if (typeof el.querySelector !== "function") return false;
+  const target = el.querySelector('a, [role="link"]');
+  if (target && typeof target.click === "function") {
+    target.click();
+    return true;
+  }
+  return false;
+}
+
+/** Attaches mouse hover enter/leave listeners to a React Native Web view node. */
+export function attachHoverListener(
+  node: unknown,
+  onHoverChange: (hovered: boolean) => void,
+): () => void {
+  if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
+    return () => {};
+  }
+  const el = node as EventTargetLike;
+  const onEnter = () => onHoverChange(true);
+  const onLeave = () => onHoverChange(false);
+  el.addEventListener("pointerenter", onEnter);
+  el.addEventListener("pointerleave", onLeave);
+  return () => {
+    el.removeEventListener("pointerenter", onEnter);
+    el.removeEventListener("pointerleave", onLeave);
   };
+}
+
+/** Attaches background contextmenu handler for right-clicking empty space in the explorer tree. */
+export function attachContainerContextMenu(
+  node: unknown,
+  onContextMenu: (coords: { x: number; y: number }) => void,
+): () => void {
+  if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
+    return () => {};
+  }
+  const el = node as EventTargetLike;
+  const onCtx = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    ev.preventDefault();
+    onContextMenu({ x: ev.clientX, y: ev.clientY });
+  };
+  el.addEventListener("contextmenu", onCtx);
+  return () => el.removeEventListener("contextmenu", onCtx);
 }
 
 function isEditableElement(target: EventTargetLike | null | undefined): boolean {
@@ -535,12 +570,10 @@ export function attachDropAndPasteTarget<T = unknown>(
     ev.preventDefault();
     ev.stopPropagation();
 
-    // Capture the hovered folder target SYNCHRONOUSLY BEFORE clearing drag/hover state!
     const capturedTarget = callbacks.getDropTarget ? callbacks.getDropTarget() : null;
     dragDepth = 0;
     callbacks.onDragActiveChange(false);
 
-    // Synchronously capture ALL fallback representations per item before the browser clears dataTransfer.
     const captured: CapturedDropItem[] = [];
     const dtItems = ev.dataTransfer?.items;
     if (dtItems && dtItems.length > 0) {
@@ -616,15 +649,15 @@ export function attachDropAndPasteTarget<T = unknown>(
 }
 
 /**
- * Attaches contextmenu (right-click) and drag-hover interception to a React Native Web row node.
- * Intentionally does NOT clear drag-hover on bubbling `drop` so the ancestor panel's `onDrop`
- * can synchronously capture the hovered folder target before clearing drag state!
+ * Attaches contextmenu (right-click) with pointer coordinates, hover state, and drag-hover interception
+ * to a React Native Web row node.
  */
 export function attachRowWebHandlers(
   node: unknown,
   handlers: {
     onContextMenu(coords: { x: number; y: number }): void;
     onDragHoverChange?(hovered: boolean): void;
+    onHoverChange?(hovered: boolean): void;
   },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
@@ -645,10 +678,17 @@ export function attachRowWebHandlers(
   const onDragLeave = () => {
     handlers.onDragHoverChange?.(false);
   };
+  const onEnter = () => handlers.onHoverChange?.(true);
+  const onLeave = () => handlers.onHoverChange?.(false);
+
   el.addEventListener("contextmenu", onCtx);
   if (handlers.onDragHoverChange) {
     el.addEventListener("dragover", onDragOver);
     el.addEventListener("dragleave", onDragLeave);
+  }
+  if (handlers.onHoverChange) {
+    el.addEventListener("pointerenter", onEnter);
+    el.addEventListener("pointerleave", onLeave);
   }
   return () => {
     el.removeEventListener("contextmenu", onCtx);
@@ -656,15 +696,22 @@ export function attachRowWebHandlers(
       el.removeEventListener("dragover", onDragOver);
       el.removeEventListener("dragleave", onDragLeave);
     }
+    if (handlers.onHoverChange) {
+      el.removeEventListener("pointerenter", onEnter);
+      el.removeEventListener("pointerleave", onLeave);
+    }
   };
 }
 
 export interface TreeKeyboardCallbacks {
   onMove(delta: -1 | 1): void;
   onEnter(): void;
+  onOpenToSide?(): void;
+  onRevealInExplorer?(): void;
   onParent(): void;
   onRename(): void;
   onDelete(): void;
+  onPermanentDelete?(): void;
   onOpenMenu(): void;
   onFocusFilter(): void;
   onCopy(): void;
@@ -672,11 +719,12 @@ export interface TreeKeyboardCallbacks {
   hasInternalClipboard(): boolean;
   onPaste(): void;
   onCopyPath(): void;
+  onCopyRelativePath?(): void;
   onEscape(): void;
 }
 
 /**
- * Attaches keyboard navigation scoped strictly to the FilePort tree container.
+ * Attaches VS Code-style keyboard shortcuts scoped strictly to the FilePort tree container.
  * Only consumes `Cmd/Ctrl+V` when FilePort actually holds an internal clipboard so browser
  * file-paste events continue working naturally!
  */
@@ -689,8 +737,9 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
     const ev = raw as KeyboardEventLike;
     if (isEditableElement(ev.target)) return;
     const mod = ev.metaKey || ev.ctrlKey;
+    const lower = ev.key.toLowerCase();
 
-    if (mod && (ev.key.toLowerCase() === "e" || ev.key.toLowerCase() === "k")) return;
+    if (mod && (lower === "e" || lower === "k")) return;
 
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
@@ -701,12 +750,18 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
     } else if (ev.key === "ArrowUp") {
       ev.preventDefault();
       cb.onMove(-1);
+    } else if (ev.key === "Enter" && mod) {
+      ev.preventDefault();
+      (cb.onOpenToSide ?? cb.onEnter)();
     } else if (ev.key === "Enter") {
       ev.preventDefault();
       cb.onEnter();
     } else if (ev.key === "F2") {
       ev.preventDefault();
       cb.onRename();
+    } else if (ev.key === "Delete" && ev.shiftKey) {
+      ev.preventDefault();
+      (cb.onPermanentDelete ?? cb.onDelete)();
     } else if (ev.key === "Delete" || (ev.key === "Backspace" && mod)) {
       ev.preventDefault();
       cb.onDelete();
@@ -716,17 +771,22 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
     } else if (ev.key === "/" && !mod && !ev.altKey) {
       ev.preventDefault();
       cb.onFocusFilter();
-    } else if (mod && ev.shiftKey && ev.key.toLowerCase() === "c") {
+    } else if (ev.altKey && (ev.shiftKey || ev.metaKey) && lower === "r") {
+      ev.preventDefault();
+      cb.onRevealInExplorer?.();
+    } else if (ev.altKey && ev.shiftKey && !mod && lower === "c") {
       ev.preventDefault();
       cb.onCopyPath();
-    } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === "c") {
+    } else if (mod && ev.shiftKey && lower === "c") {
+      ev.preventDefault();
+      (cb.onCopyRelativePath ?? cb.onCopyPath)();
+    } else if (mod && !ev.shiftKey && lower === "c") {
       ev.preventDefault();
       cb.onCopy();
-    } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === "x") {
+    } else if (mod && !ev.shiftKey && lower === "x") {
       ev.preventDefault();
       cb.onCut();
-    } else if (mod && !ev.shiftKey && ev.key.toLowerCase() === "v") {
-      // Only hijack paste when FilePort holds an internal copy/cut selection.
+    } else if (mod && !ev.shiftKey && lower === "v") {
       if (cb.hasInternalClipboard()) {
         ev.preventDefault();
         cb.onPaste();
@@ -758,7 +818,6 @@ export async function pickLocalFiles(options: { directory: boolean }): Promise<D
       if ((error as { name?: string })?.name === "AbortError") {
         return [];
       }
-      // Fall back to webkitdirectory input if picker API failed unexpectedly.
     }
   }
 
@@ -812,10 +871,6 @@ export type PreAcquiredSaveTarget =
   | { status: "blob_fallback" }
   | { status: "unsupported" };
 
-/**
- * MUST be invoked synchronously during the initiating click gesture BEFORE any RPC,
- * so browser user activation does not expire and user cancellation (`AbortError`) is respected cleanly.
- */
 export async function acquireSaveTargetOnGesture(suggestedName: string): Promise<PreAcquiredSaveTarget> {
   if (Platform.OS !== "web") return { status: "unsupported" };
   const win = globalThis as unknown as WindowLike;
@@ -892,98 +947,100 @@ export async function openDownloadWriter(input: {
   };
 }
 
-// --- Narrow same-window L <-> R desktop handoff bus (prompt-only, never auto-launches!) ---
+// --- Zero-pairing direct in-window Desktop RPC Bridge (L <-> R without screen jumps or pairing!) ---
 
-interface HandoffBus {
-  receivers: Map<string, LocalDesktopReceiver>;
-  pendingRequests: Map<string, DesktopHandoffRequest>;
+interface DesktopBridgeRegistry {
+  bridges: Map<string, RegisteredDesktopHostBridge>;
 }
 
-const HANDOFF_SYMBOL = "__filePortDesktopHandoffBusV1__";
+const DESKTOP_BRIDGE_SYMBOL = "__filePortDesktopBridgeV2__";
 
-function getHandoffBus(): HandoffBus {
+function getDesktopBridgeRegistry(): DesktopBridgeRegistry {
   const g = globalThis as Record<string, unknown>;
-  const existing = g[HANDOFF_SYMBOL] as HandoffBus | undefined;
-  if (existing && existing.receivers instanceof Map && existing.pendingRequests instanceof Map) {
+  const existing = g[DESKTOP_BRIDGE_SYMBOL] as DesktopBridgeRegistry | undefined;
+  if (existing && existing.bridges instanceof Map) {
     return existing;
   }
-  const created: HandoffBus = {
-    receivers: new Map(),
-    pendingRequests: new Map(),
-  };
-  g[HANDOFF_SYMBOL] = created;
+  const created: DesktopBridgeRegistry = { bridges: new Map() };
+  g[DESKTOP_BRIDGE_SYMBOL] = created;
   return created;
 }
 
-export function registerLocalDesktopReceiver(desktopHostId: string, receiver: LocalDesktopReceiver): () => void {
-  const bus = getHandoffBus();
-  bus.receivers.set(desktopHostId, receiver);
+export function registerDesktopHostBridge(bridge: RegisteredDesktopHostBridge): () => void {
+  const registry = getDesktopBridgeRegistry();
+  registry.bridges.set(bridge.key, bridge);
   return () => {
-    if (bus.receivers.get(desktopHostId) === receiver) {
-      bus.receivers.delete(desktopHostId);
+    if (registry.bridges.get(bridge.key) === bridge) {
+      registry.bridges.delete(bridge.key);
     }
   };
 }
 
-export function hasLocalDesktopReceiver(desktopHostId: string): boolean {
-  return getHandoffBus().receivers.has(desktopHostId);
+export function listDesktopHostBridges(): RegisteredDesktopHostBridge[] {
+  return [...getDesktopBridgeRegistry().bridges.values()];
 }
 
-export function storePendingHandoffRequest(
-  input: Omit<DesktopHandoffRequest, "requestId" | "createdAtMs" | "expiresAtMs">,
-): DesktopHandoffRequest {
-  const bus = getHandoffBus();
-  const now = Date.now();
-  for (const [id, req] of bus.pendingRequests) {
-    if (req.expiresAtMs <= now) bus.pendingRequests.delete(id);
-  }
-  const request: DesktopHandoffRequest = {
-    ...input,
-    requestId: randomHexClient(16),
-    createdAtMs: now,
-    expiresAtMs: now + HANDOFF_TTL_MS,
-  };
-  bus.pendingRequests.set(request.requestId, request);
-  return request;
-}
+/**
+ * Automatically selects the best online local GUI desktop host bridge in the current Paseo window
+ * without requiring manual pairing or host-ID configuration:
+ * 1. Explicit `preferredDesktopHostId` (if configured and has GUI session)
+ * 2. Online GUI host whose `connectedHosts` lists `currentHostId` (returning its SSH `targetDescription`!)
+ * 3. Current host itself if it has a GUI desktop session (`isLocalSelf: true`)
+ * 4. Any online local GUI desktop host registered in this window
+ */
+export async function findBestDesktopBridge(
+  currentHostId: string,
+  preferredDesktopHostId?: string,
+): Promise<{
+  bridge: RegisteredDesktopHostBridge;
+  isLocalSelf: boolean;
+  sshTargetHint?: string;
+} | null> {
+  const bridges = listDesktopHostBridges();
+  if (bridges.length === 0) return null;
 
-/** Peeks at a pending handoff request WITHOUT consuming it so a mismatched host never eats it. */
-export function peekPendingHandoffRequest(requestId: string): DesktopHandoffRequest | null {
-  const bus = getHandoffBus();
-  const req = bus.pendingRequests.get(requestId);
-  if (!req) return null;
-  if (Date.now() > req.expiresAtMs) {
-    bus.pendingRequests.delete(requestId);
-    return null;
-  }
-  return req;
-}
+  await Promise.all(
+    bridges.map((b) => (b.cachedInfo ? Promise.resolve(b.cachedInfo) : b.refreshInfo().catch(() => null))),
+  );
 
-/** Consumes a pending handoff request ONLY when `activeHostId` matches `req.desktopHostId`. */
-export function consumePendingHandoffRequest(
-  requestId: string,
-  activeHostId: string,
-): { status: "consumed"; request: DesktopHandoffRequest } | { status: "wrong_host"; targetHostId: string } | { status: "missing" } {
-  const bus = getHandoffBus();
-  const req = peekPendingHandoffRequest(requestId);
-  if (!req) return { status: "missing" };
-  if (req.desktopHostId !== activeHostId) {
-    return { status: "wrong_host", targetHostId: req.desktopHostId };
-  }
-  bus.pendingRequests.delete(requestId);
-  return { status: "consumed", request: req };
-}
+  const guiBridges = bridges.filter((b) => b.cachedInfo?.capabilities.supportsNativeDesktopOpen === true);
+  if (guiBridges.length === 0) return null;
 
-export async function dispatchDesktopHandoff(request: DesktopHandoffRequest): Promise<DesktopHandoffOutcome> {
-  const bus = getHandoffBus();
-  // Verify the request actually exists in the pending bus, matches target host, and is unexpired.
-  const registered = bus.pendingRequests.get(request.requestId);
-  if (!registered || registered.desktopHostId !== request.desktopHostId || Date.now() > registered.expiresAtMs) {
-    return { accepted: false, status: "rejected", message: "Desktop handoff request is invalid or expired" };
+  const isSameHost = (b: RegisteredDesktopHostBridge, targetId: string) =>
+    b.hostId === targetId || b.cachedInfo?.selfServerId === targetId;
+
+  const pref = preferredDesktopHostId?.trim();
+  if (pref) {
+    const matchedPref = guiBridges.find((b) => isSameHost(b, pref));
+    if (matchedPref) {
+      const remoteEntry = matchedPref.cachedInfo?.connectedHosts.find((h) => h.serverId === currentHostId);
+      return {
+        bridge: matchedPref,
+        isLocalSelf: isSameHost(matchedPref, currentHostId),
+        sshTargetHint: remoteEntry?.targetDescription,
+      };
+    }
   }
-  const receiver = bus.receivers.get(request.desktopHostId);
-  if (!receiver) {
-    return { accepted: false, status: "unavailable", message: "No active local desktop receiver in this window" };
+
+  // If another local GUI host lists `currentHostId` as a connected remote host, route to that local GUI host!
+  for (const b of guiBridges) {
+    if (isSameHost(b, currentHostId)) continue;
+    const remoteEntry = b.cachedInfo?.connectedHosts.find((h) => h.serverId === currentHostId);
+    if (remoteEntry) {
+      return {
+        bridge: b,
+        isLocalSelf: false,
+        sshTargetHint: remoteEntry.targetDescription,
+      };
+    }
   }
-  return receiver(registered);
+
+  // If browsing the local GUI desktop host directly
+  const selfGui = guiBridges.find((b) => isSameHost(b, currentHostId));
+  if (selfGui) {
+    return { bridge: selfGui, isLocalSelf: true };
+  }
+
+  // Fallback to the first available online GUI desktop host in this window
+  return { bridge: guiBridges[0], isLocalSelf: false };
 }

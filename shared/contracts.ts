@@ -5,7 +5,7 @@ import {
   CapSchema,
   ConflictPolicySchema,
   DesktopActionKindSchema,
-  DesktopProofSchema,
+  DesktopExecuteResultSchema,
   DesktopResolveResultSchema,
   DirectoryContextSchema,
   DiscoveredMountSchema,
@@ -193,6 +193,56 @@ export const entryPreview = defineRpc({
     totalSize: z.number().int().nonnegative(),
     revision: RevSchema,
     reason: z.string().max(256).optional(),
+  }),
+});
+
+export const entryReadText = defineRpc({
+  name: "entry.read-text",
+  input: z.strictObject({
+    session: CapSchema,
+    entry: CapSchema,
+    maxBytes: z.number().int().min(4096).max(2 * 1024 * 1024).default(1024 * 1024),
+  }),
+  output: z.strictObject({
+    mode: z.enum(["text", "binary"]),
+    content: z.string(),
+    revision: RevSchema,
+    size: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+    writable: z.boolean(),
+  }),
+});
+
+export const entryWriteText = defineRpc({
+  name: "entry.write-text",
+  input: z.strictObject({
+    session: CapSchema,
+    entry: CapSchema,
+    content: z.string().max(2 * 1024 * 1024),
+    expectedRev: RevSchema,
+    op: OpIdSchema,
+  }),
+  output: OperationReceiptSchema,
+});
+
+export const entryDeletePermanent = defineRpc({
+  name: "entry.delete",
+  input: z.strictObject({
+    session: CapSchema,
+    entries: z
+      .array(
+        z.strictObject({
+          entry: CapSchema,
+          expectedRev: RevSchema,
+        }),
+      )
+      .min(1)
+      .max(200),
+    op: OpIdSchema,
+  }),
+  output: z.strictObject({
+    deletedCount: z.number().int().nonnegative(),
+    conflicts: z.array(MutationConflictSchema),
   }),
 });
 
@@ -511,82 +561,44 @@ export const opStatus = defineRpc({
   output: z.strictObject({
     found: z.boolean(),
     receipt: OperationReceiptSchema.optional(),
+    trashPut: z
+      .strictObject({
+        trashed: z.array(TrashItemSchema),
+        conflicts: z.array(MutationConflictSchema),
+      })
+      .optional(),
+    trashPurge: z
+      .strictObject({
+        purgedCount: z.number().int().nonnegative(),
+        reclaimedBytes: z.number().int().nonnegative(),
+        hasMore: z.boolean().optional(),
+        remainingCount: z.number().int().nonnegative().optional(),
+      })
+      .optional(),
   }),
 });
 
-// --- Desktop pairing, mount discovery, persistent mappings, and authenticated OS launchers ---
+// --- Zero-pairing desktop discovery, mount mappings, and direct 1-click OS launchers ---
 
-export const desktopPairStatus = defineRpc({
-  name: "desktop.pair.status",
-  input: z.strictObject({
-    deviceId: z.string().min(8).max(128),
-  }),
+export const desktopInfo = defineRpc({
+  name: "desktop.info",
+  input: z.strictObject({}),
   output: z.strictObject({
-    hostInstanceId: CapSchema,
-    epoch: z.number().int().nonnegative(),
-    paired: z.boolean(),
-    pairedAt: z.string().max(64).nullable(),
-    deviceCount: z.number().int().nonnegative(),
-    legacyRePairRequired: z.boolean().default(false),
     capabilities: HostCapabilitiesSchema,
-  }),
-});
-
-/**
- * Initiates local desktop pairing. The 6-character challenge code is NEVER returned over RPC;
- * it is written exclusively to an owner-only local file on the desktop host (`pairing-code.txt`).
- */
-export const desktopPairBegin = defineRpc({
-  name: "desktop.pair.begin",
-  input: z.strictObject({
-    deviceId: z.string().min(8).max(128),
-    deviceLabel: z.string().min(1).max(128),
-    purpose: z.enum(["pair", "revoke"]).default("pair"),
-  }),
-  output: z.strictObject({
-    challengeId: CapSchema,
-    challengeFilePath: PathStringSchema,
-    expiresAt: z.string().min(1).max(64),
-    note: z.string().max(320),
-  }),
-});
-
-export const desktopPairFinish = defineRpc({
-  name: "desktop.pair.finish",
-  input: z.strictObject({
-    challengeId: CapSchema,
-    challengeCode: z.string().min(6).max(12),
-    deviceId: z.string().min(8).max(128),
-    deviceLabel: z.string().min(1).max(128),
-    deviceSecret: CapSchema,
-    replaceExisting: z.boolean().default(false),
-  }),
-  output: z.strictObject({
-    hostInstanceId: CapSchema,
-    epoch: z.number().int().nonnegative(),
-    paired: z.boolean(),
-    pairedAt: z.string().min(1).max(64),
-  }),
-});
-
-export const desktopPairRevoke = defineRpc({
-  name: "desktop.pair.revoke",
-  input: z.strictObject({
-    deviceId: z.string().min(8).max(128),
-    proof: DesktopProofSchema.optional(),
-    challengeId: CapSchema.optional(),
-    challengeCode: z.string().min(6).max(12).optional(),
-  }),
-  output: z.strictObject({
-    revoked: z.boolean(),
-    epoch: z.number().int().nonnegative(),
+    selfServerId: z.string().nullable(),
+    connectedHosts: z.array(
+      z.strictObject({
+        serverId: z.string(),
+        label: z.string().nullable(),
+        targetDescription: z.string(),
+      }),
+    ),
   }),
 });
 
 export const mountsDiscover = defineRpc({
   name: "mounts.discover",
   input: z.strictObject({
-    proof: DesktopProofSchema,
     forceRefresh: z.boolean().default(false),
   }),
   output: z.strictObject({
@@ -598,9 +610,7 @@ export const mountsDiscover = defineRpc({
 
 export const mappingList = defineRpc({
   name: "mapping.list",
-  input: z.strictObject({
-    proof: DesktopProofSchema,
-  }),
+  input: z.strictObject({}),
   output: z.strictObject({
     revision: RevSchema,
     mappings: z.array(MountMappingSchema),
@@ -610,7 +620,6 @@ export const mappingList = defineRpc({
 export const mappingSave = defineRpc({
   name: "mapping.save",
   input: z.strictObject({
-    proof: DesktopProofSchema,
     expectedRevision: RevSchema,
     mapping: MountMappingSchema,
   }),
@@ -625,7 +634,6 @@ export const mappingSave = defineRpc({
 export const mappingRemove = defineRpc({
   name: "mapping.remove",
   input: z.strictObject({
-    proof: DesktopProofSchema,
     expectedRevision: RevSchema,
     mappingId: z.string().min(1).max(128),
   }),
@@ -640,16 +648,13 @@ export const mappingRemove = defineRpc({
 export const desktopResolve = defineRpc({
   name: "desktop.resolve",
   input: z.strictObject({
-    proof: DesktopProofSchema,
-    /**
-     * Strictly separates local-session actions (authenticated by L's live session & handle cap)
-     * from remote handoffs (always routed through desktop mount mappings, never trusting a caller-supplied hostInstanceId).
-     */
     mode: z.enum(["local_workspace", "remote_handoff"]).default("remote_handoff"),
     localSession: CapSchema.optional(),
     localTargetCap: CapSchema.optional(),
     remoteHostId: z.string().min(1).max(256).optional(),
     remoteHostName: z.string().max(255).optional(),
+    remoteHomePath: PathStringSchema.nullable().optional(),
+    sshTargetHint: z.string().max(512).optional(),
     remotePath: PathStringSchema.optional(),
     remoteParentDir: PathStringSchema.optional(),
     remoteFlavor: PlatformFlavorSchema.default("posix"),
@@ -664,7 +669,6 @@ export const desktopResolve = defineRpc({
 export const desktopOpen = defineRpc({
   name: "desktop.open",
   input: z.strictObject({
-    proof: DesktopProofSchema,
     actionToken: CapSchema,
     terminalId: z.string().max(64).optional(),
   }),
@@ -674,4 +678,26 @@ export const desktopOpen = defineRpc({
     targetLabel: z.string().min(1).max(128),
     detail: z.string().max(512).optional(),
   }),
+});
+
+export const desktopExecute = defineRpc({
+  name: "desktop.execute",
+  input: z.strictObject({
+    mode: z.enum(["local_workspace", "remote_mount"]).default("local_workspace"),
+    localSession: CapSchema.optional(),
+    localTargetCap: CapSchema.optional(),
+    remoteHostId: z.string().min(1).max(256).optional(),
+    remoteHostName: z.string().max(255).optional(),
+    remoteHomePath: PathStringSchema.nullable().optional(),
+    sshTargetHint: z.string().max(512).optional(),
+    remotePath: PathStringSchema.optional(),
+    remoteParentDir: PathStringSchema.optional(),
+    remoteFlavor: PlatformFlavorSchema.default("posix"),
+    remoteShellFlavor: RemoteShellFlavorSchema.optional(),
+    action: DesktopActionKindSchema,
+    preferredMappingId: z.string().max(128).optional(),
+    preferredLocalPath: PathStringSchema.optional(),
+    terminalId: z.string().max(64).optional(),
+  }),
+  output: DesktopExecuteResultSchema,
 });

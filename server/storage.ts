@@ -17,7 +17,7 @@ import {
 } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, basename } from "node:path";
 import { promisify } from "node:util";
 import { canonicalJson } from "../shared/frames";
 
@@ -482,21 +482,151 @@ async function enforceAndVerifyPosixOwnerOnly(
 }
 
 /**
- * Creates (if absent) and verifies that `dirPath` is a non-symlink directory with strict owner-only
- * permissions (`0700` owned by current UID on POSIX; verified SID-only DACL on Windows).
- * Fails closed (`OwnerOnlyPermissionError`) whenever permissions cannot be established and verified.
+ * Flushes directory entry metadata to disk on POSIX so atomic renames and exclusive creations
+ * survive host power loss in write-ahead order. Ignores only `EINVAL`/`ENOTSUP`/`EOPNOTSUPP`
+ * on filesystems that do not support directory `fsync`.
  */
-export async function ensurePrivateDir(dirPath: string, newlyCreatedExclusive = false): Promise<void> {
+export async function syncDirectory(dirPath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: FileHandle | null = null;
+  try {
+    const flags =
+      constants.O_RDONLY | (typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0);
+    handle = await open(dirPath, flags);
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EINVAL" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EBADF" || code === "EROFS") {
+      return;
+    }
+    throw error;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Acquires a cross-process + cross-worker exclusive lockfile inside a private owner-only directory,
+ * breaking stale locks ONLY when the recorded `(pid, workerId)` owner is provably no longer alive.
+ */
+export async function withPrivateFileLock<T>(
+  lockPath: string,
+  ownerWorkerId: string,
+  activeWorkerIds: ReadonlySet<string>,
+  task: () => Promise<T>,
+  timeoutMs = 15_000,
+): Promise<T> {
+  await ensurePrivateDir(dirname(lockPath));
+  const deadline = Date.now() + timeoutMs;
+  let lockIdentity: { dev: bigint; ino: bigint } | null = null;
+
+  while (true) {
+    let fd: FileHandle | null = null;
+    try {
+      fd = await open(lockPath, "wx", 0o600);
+      const st = await fd.stat({ bigint: true });
+      await fd.writeFile(
+        JSON.stringify({ pid: process.pid, workerId: ownerWorkerId, createdAtMs: Date.now() }),
+        "utf8",
+      );
+      await fd.sync();
+      await fd.close();
+      fd = null;
+      lockIdentity = { dev: st.dev, ino: st.ino };
+      break;
+    } catch (error) {
+      if (fd) await fd.close().catch(() => {});
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw error;
+
+      // Inspect lock owner liveness before considering stale recovery.
+      let brokeStale = false;
+      try {
+        const st = await lstat(lockPath, { bigint: true });
+        if (st.isFile() && !st.isSymbolicLink()) {
+          const h = await open(lockPath, constants.O_RDONLY);
+          let raw = "";
+          try {
+            raw = await h.readFile({ encoding: "utf8" });
+          } finally {
+            await h.close().catch(() => {});
+          }
+          let dead = false;
+          try {
+            const parsed = JSON.parse(raw) as { pid?: number; workerId?: string; createdAtMs?: number };
+            if (typeof parsed.pid === "number") {
+              if (parsed.pid === process.pid) {
+                dead = typeof parsed.workerId === "string" && !activeWorkerIds.has(parsed.workerId);
+              } else {
+                dead = !isProcessAlive(parsed.pid);
+              }
+            }
+          } catch {
+            // Partially written lockfile: only treat as stale if aged > 2 seconds.
+            dead = Date.now() - Number(st.mtimeMs) > 2000;
+          }
+          if (dead) {
+            const cur = await lstat(lockPath, { bigint: true }).catch(() => null);
+            if (cur && cur.dev === st.dev && cur.ino === st.ino) {
+              await unlink(lockPath).catch(() => {});
+              brokeStale = true;
+            }
+          }
+        }
+      } catch {
+        // Lock disappeared concurrently; retry acquire immediately.
+        brokeStale = true;
+      }
+
+      if (brokeStale) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for exclusive FilePort store lock: ${basename(lockPath)}`);
+      }
+      await new Promise((r) => setTimeout(r, 12 + Math.floor(Math.random() * 15)));
+    }
+  }
+
+  try {
+    return await task();
+  } finally {
+    if (lockIdentity) {
+      const cur = await lstat(lockPath, { bigint: true }).catch(() => null);
+      if (cur && cur.dev === lockIdentity.dev && cur.ino === lockIdentity.ino) {
+        await unlink(lockPath).catch(() => {});
+      }
+    }
+  }
+}
+
+/**
+ * Creates (if absent) and verifies that `dirPath` is a non-symlink directory with strict owner-only
+ * permissions (`0700` owned by current UID on POSIX; verified owner SID + SID-only DACL on Windows).
+ * Returns the verified `(dev, ino)` identity unchanged across enforcement. Fails closed on error.
+ */
+export async function ensurePrivateDir(
+  dirPath: string,
+  trustedPrivateParent = false,
+): Promise<{ dev: bigint; ino: bigint }> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  const preStat = await lstat(dirPath);
+  const preStat = await lstat(dirPath, { bigint: true });
   if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
     throw new OwnerOnlyPermissionError("Private directory path is not a regular directory");
   }
   if (process.platform !== "win32") {
     await enforceAndVerifyPosixOwnerOnly(dirPath, true);
   } else {
-    await enforceAndVerifyWindowsOwnerOnlyAcl(dirPath, true, newlyCreatedExclusive);
+    await enforceAndVerifyWindowsOwnerOnlyAcl(dirPath, true, trustedPrivateParent);
   }
+  const postStat = await lstat(dirPath, { bigint: true });
+  if (
+    postStat.isSymbolicLink() ||
+    !postStat.isDirectory() ||
+    postStat.dev !== preStat.dev ||
+    postStat.ino !== preStat.ino
+  ) {
+    throw new OwnerOnlyPermissionError("Private directory changed concurrently during permission verification");
+  }
+  return { dev: postStat.dev, ino: postStat.ino };
 }
 
 /**
@@ -561,6 +691,7 @@ export async function writePrivateTextAtomic(filePath: string, text: string): Pr
       await enforceAndVerifyWindowsOwnerOnlyAcl(tmpPath, false, true);
     }
     await rename(tmpPath, filePath);
+    await syncDirectory(dir);
   } catch (error) {
     if (handle) await handle.close().catch(() => {});
     await rm(tmpPath, { force: true }).catch(() => {});
@@ -583,7 +714,10 @@ export async function readPrivateText(filePath: string): Promise<string | null> 
   let handle: FileHandle | null = null;
   try {
     if (process.platform !== "win32") {
-      const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+      const flags =
+        constants.O_RDONLY |
+        (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+        (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
       try {
         handle = await open(filePath, flags);
       } catch (error) {
@@ -650,26 +784,36 @@ const MIGRATABLE_STATE_FILES = [
 
 const MIGRATION_IN_PROGRESS_FILE = ".migration-in-progress.json";
 const MIGRATION_STAGING_DIR = ".migration-staging";
+const MIGRATION_TRASH_OWNER_FILE = ".fileport-migration-owner.json";
+
+async function hasRecoverableTrashPayloads(dirPath: string): Promise<boolean> {
+  const trashDir = join(dirPath, "trash");
+  const idxSt = await lstat(join(trashDir, "index.json")).catch(() => null);
+  if (idxSt) return true;
+  const entries = await readdir(trashDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const itemDir = join(trashDir, entry.name);
+    const metaSt = await lstat(join(itemDir, "meta.json")).catch(() => null);
+    const payloadSt = await lstat(join(itemDir, "payload")).catch(() => null);
+    if (metaSt || payloadSt) return true;
+  }
+  return false;
+}
 
 async function hasExistingPluginState(dirPath: string): Promise<boolean> {
-  // If an earlier migration was interrupted before writing migrated-from.json, allow resume!
-  const inProgress = await lstat(join(dirPath, MIGRATION_IN_PROGRESS_FILE)).catch(() => null);
-  const completed = await lstat(join(dirPath, "migrated-from.json")).catch(() => null);
-  if (inProgress && !completed) {
-    return false;
-  }
   const markers = [
     ...MIGRATABLE_STATE_FILES,
     "operation-journal.json",
     "desktop-pairing.json",
     "migrated-from.json",
-    join("trash", "index.json"),
   ];
   for (const rel of markers) {
     const st = await lstat(join(dirPath, rel)).catch(() => null);
     if (st) return true;
   }
-  return false;
+  return hasRecoverableTrashPayloads(dirPath);
 }
 
 /**
@@ -821,11 +965,30 @@ export async function importLegacyPluginData(
 
   const inProgressPath = join(activeDataDir, MIGRATION_IN_PROGRESS_FILE);
   const stagingDir = join(activeDataDir, MIGRATION_STAGING_DIR);
+  const resolvedSource = resolve(sourceDir);
+
+  // Verify destination trash ownership BEFORE touching anything: refuse to overwrite unrelated active trash!
+  const dstTrashCheck = join(activeDataDir, "trash");
+  const existingTrashBefore = await lstat(dstTrashCheck).catch(() => null);
+  if (existingTrashBefore) {
+    const ownerMarker = await readPrivateJson<{ version?: number; sourceDir?: string }>(
+      join(dstTrashCheck, MIGRATION_TRASH_OWNER_FILE),
+    ).catch(() => null);
+    const ownedByThisMigration =
+      ownerMarker?.version === 1 &&
+      typeof ownerMarker.sourceDir === "string" &&
+      resolve(ownerMarker.sourceDir) === resolvedSource;
+    if (!ownedByThisMigration && (await hasRecoverableTrashPayloads(activeDataDir))) {
+      throw new Error(
+        "Refusing to replace active recoverable trash directory that is not proven to belong to this legacy migration",
+      );
+    }
+  }
 
   // Persist resumable migration manifest BEFORE touching any state file.
   await writePrivateJsonAtomic(inProgressPath, {
     version: 1,
-    sourceDir: resolve(sourceDir),
+    sourceDir: resolvedSource,
     startedAt: new Date().toISOString(),
   });
 
@@ -853,7 +1016,13 @@ export async function importLegacyPluginData(
   const srcTrashIndex = join(srcTrashDir, "index.json");
   const srcTrashSt = await lstat(srcTrashIndex).catch(() => null);
   if (srcTrashSt?.isFile() && !srcTrashSt.isSymbolicLink()) {
-    await stageLegacyTrashStore(srcTrashDir, join(stagingDir, "trash"));
+    const stagedTrashDir = join(stagingDir, "trash");
+    await stageLegacyTrashStore(srcTrashDir, stagedTrashDir);
+    // Stamp provenance marker inside staged trash so an interrupted promotion can prove ownership on resume!
+    await writePrivateJsonAtomic(join(stagedTrashDir, MIGRATION_TRASH_OWNER_FILE), {
+      version: 1,
+      sourceDir: resolvedSource,
+    });
     importedTrash = true;
   }
 
@@ -869,21 +1038,40 @@ export async function importLegacyPluginData(
     const dstTrash = join(activeDataDir, "trash");
     const existingDstTrash = await lstat(dstTrash).catch(() => null);
     if (existingDstTrash) {
+      const ownerMarker = await readPrivateJson<{ version?: number; sourceDir?: string }>(
+        join(dstTrash, MIGRATION_TRASH_OWNER_FILE),
+      ).catch(() => null);
+      const ownedByThisMigration =
+        ownerMarker?.version === 1 &&
+        typeof ownerMarker.sourceDir === "string" &&
+        resolve(ownerMarker.sourceDir) === resolvedSource;
+      if (!ownedByThisMigration) {
+        if (await hasRecoverableTrashPayloads(activeDataDir)) {
+          throw new Error(
+            "Refusing to delete active trash directory not proven to belong to this legacy migration",
+          );
+        }
+      }
       await rm(dstTrash, { recursive: true, force: true });
     }
     await rename(stagedTrash, dstTrash);
+    await syncDirectory(activeDataDir);
   }
 
   await writePrivateJsonAtomic(join(activeDataDir, "migrated-from.json"), {
     version: 1,
-    sourceDir: resolve(sourceDir),
+    sourceDir: resolvedSource,
     migratedAt: new Date().toISOString(),
     importedFiles,
     importedTrash,
   });
 
+  if (importedTrash) {
+    await rm(join(activeDataDir, "trash", MIGRATION_TRASH_OWNER_FILE), { force: true }).catch(() => {});
+  }
   await rm(inProgressPath, { force: true }).catch(() => {});
   await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  await syncDirectory(activeDataDir);
 
   return { importedFiles, importedTrash };
 }
@@ -898,6 +1086,8 @@ export interface LegacyMigrationOutcome {
  * Automatically migrates state from a single unambiguous owner-verified legacy `file-port-<hash>`
  * store when initializing an empty default `file-port` store. When multiple legacy stores exist,
  * preserves all of them untouched and records `legacy-stores-notice.json` so no ambiguous import occurs.
+ * When resuming an interrupted migration (`.migration-in-progress.json` present without `migrated-from.json`),
+ * binds STRICTLY to the marker's recorded `sourceDir` rather than rediscovering a changed candidate set!
  */
 export async function migrateLegacyPluginDataIfNeeded(
   activeDataDir: string,
@@ -911,6 +1101,30 @@ export async function migrateLegacyPluginDataIfNeeded(
     return { status: "skipped_existing" };
   }
   await ensurePrivateDir(activeDataDir);
+
+  const completedMarker = await lstat(join(activeDataDir, "migrated-from.json")).catch(() => null);
+  const inProgressPath = join(activeDataDir, MIGRATION_IN_PROGRESS_FILE);
+  const inProgressMarker = await lstat(inProgressPath).catch(() => null);
+  if (inProgressMarker && !completedMarker) {
+    // Resume ONLY from the exact verified legacy source recorded in the in-progress marker!
+    const marker = await readPrivateJson<{ version?: number; sourceDir?: string }>(inProgressPath);
+    if (!marker || marker.version !== 1 || typeof marker.sourceDir !== "string" || !marker.sourceDir.trim()) {
+      throw new Error("Corrupted .migration-in-progress.json marker; refusing ambiguous legacy migration resume");
+    }
+    const recordedSource = resolve(marker.sourceDir);
+    const sourceName = basename(recordedSource);
+    if (
+      dirname(recordedSource) !== pluginDataRoot ||
+      !/^file-port-[0-9a-f]{12}$/.test(sourceName) ||
+      recordedSource === resolve(activeDataDir)
+    ) {
+      throw new Error(`Invalid legacy migration source recorded in marker: ${sourceName}`);
+    }
+    await ensurePrivateDir(recordedSource);
+    await importLegacyPluginData(recordedSource, activeDataDir);
+    return { status: "migrated", sourceDir: recordedSource };
+  }
+
   if (await hasExistingPluginState(activeDataDir)) {
     return { status: "skipped_existing" };
   }

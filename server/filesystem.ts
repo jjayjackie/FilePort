@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   access,
@@ -8,7 +9,6 @@ import {
   mkdir,
   open,
   readdir,
-  readFile,
   readlink,
   realpath,
   rename,
@@ -16,9 +16,11 @@ import {
   stat,
   symlink,
   unlink,
+  utimes,
 } from "node:fs/promises";
 import type { BigIntStats, Stats } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { isUnsafeWindowsNamespace } from "../shared/frames";
 import {
   makeConflict,
@@ -42,7 +44,111 @@ import {
   type SessionRecord,
   validateOsSegmentName,
 } from "./roots";
-import { isInternalArtifactName, ISOLATE_PREFIX, KeyedMutex, randomCap, STAGING_PREFIX } from "./storage";
+import {
+  checkIsMountpoint,
+  readLinuxMountpoints,
+  removeOwnedStageTree,
+  safeRemoveTree,
+  unlinkIfOwned,
+} from "./safe-remove";
+import {
+  isInternalArtifactName,
+  ISOLATE_PREFIX,
+  KeyedMutex,
+  randomCap,
+  STAGING_PREFIX,
+  syncDirectory,
+} from "./storage";
+
+const execFileAsync = promisify(execFile);
+
+export { checkIsMountpoint, readLinuxMountpoints, removeOwnedStageTree, safeRemoveTree, unlinkIfOwned };
+
+/**
+ * Thrown when a live destination or source was already moved into a backup/isolation path
+ * and could not be automatically verified or exclusively restored (e.g. a competing save
+ * arrived or post-rename inspection failed). Callers MUST persist recovery evidence and
+ * settle as `indeterminate` rather than reporting an ordinary conflict or clean failure.
+ */
+export class DisplacementUncertainError extends Error {
+  readonly code = "DISPLACEMENT_UNCERTAIN";
+  constructor(
+    message: string,
+    readonly backupPath: string,
+    readonly actualIdentity?: ObjectIdentity,
+  ) {
+    super(message);
+    this.name = "DisplacementUncertainError";
+  }
+}
+
+/**
+ * Probes whether the filesystem hosting `dirPath` supports atomic hard links (`link`) BEFORE
+ * isolating or displacing any live user file, failing closed with `EOPNOTSUPP` on volumes
+ * without hard-link support (e.g. FAT32/exFAT/certain FUSE mounts).
+ */
+export async function assertVolumeSupportsHardLinks(
+  dirPath: string,
+  linkImpl: (existingPath: string, newPath: string) => Promise<void> = link,
+): Promise<void> {
+  const probeDir = join(dirPath, `.fileport-hlprobe-${process.pid}-${randomCap().slice(0, 10)}`);
+  const probeSrc = join(probeDir, "a");
+  const probeDst = join(probeDir, "b");
+  await mkdir(probeDir, { recursive: false, mode: 0o700 });
+  let fd: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fd = await open(probeSrc, "wx", 0o600);
+    await fd.close();
+    fd = null;
+    await linkImpl(probeSrc, probeDst);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "ENOSYS" || code === "EOPNOTSUPP") {
+      const unsupported = new Error(
+        `Filesystem does not support hard links required for safe atomic no-replace file mutation: ${basename(dirPath)}`,
+      ) as NodeJS.ErrnoException;
+      unsupported.code = "EOPNOTSUPP";
+      throw unsupported;
+    }
+    throw error;
+  } finally {
+    if (fd) await fd.close().catch(() => {});
+    await unlink(probeDst).catch(() => {});
+    await unlink(probeSrc).catch(() => {});
+    await rmdir(probeDir).catch(() => {});
+  }
+}
+
+/**
+ * Checks whether a directory tree contains extended attributes or macOS resource forks that
+ * a copy-based POSIX fallback rename cannot preserve losslessly.
+ */
+async function detectUnsupportedExtendedMetadata(rootDir: string): Promise<string | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/xattr", ["-r", rootDir], {
+      timeout: 5000,
+    });
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => {
+        if (!line) return false;
+        // macOS 15+ may automatically stamp benign provenance metadata on temp files; flag user/Finder xattrs & resource forks.
+        const idx = line.lastIndexOf(": ");
+        const attrName = idx >= 0 ? line.slice(idx + 2).trim() : line;
+        return attrName !== "com.apple.provenance";
+      });
+    if (lines.length > 0) {
+      return `Directory contains extended attributes or macOS resource forks (${lines.length} attribute(s)) that cannot be preserved by copy-based POSIX rename; original directory preserved`;
+    }
+    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return null;
+    return `Unable to verify extended attributes before POSIX directory rename: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
 
 export function formatRevision(st: Stats | BigIntStats): string {
   const mtimeNs =
@@ -134,6 +240,8 @@ export interface CopiedDirRecord {
   sourceDev: bigint;
   sourceIno: bigint;
   mode: number;
+  atime?: Date;
+  mtime?: Date;
   copiedChildNames: string[];
 }
 
@@ -150,6 +258,8 @@ export interface CopiedTreeManifest {
   rootSourcePath: string;
   rootSourceDev: bigint;
   rootDirMode?: number;
+  rootDirAtime?: Date;
+  rootDirMtime?: Date;
   /** Directories in pre-order (root first; iterating in reverse visits children before parents). */
   directories: CopiedDirRecord[];
   files: CopiedFileRecord[];
@@ -698,6 +808,357 @@ export class FilesystemService {
     }
   }
 
+  /**
+   * Reads a regular text file (up to 2 MiB) for FilePort's side editor & file compare views.
+   * Works cleanly for both workspace files AND authorized parent-directory files.
+   */
+  async readEntryText(
+    sessionId: string,
+    entryCap: string,
+    maxBytes = 1024 * 1024,
+  ): Promise<{
+    mode: "text" | "binary";
+    content: string;
+    revision: string;
+    size: number;
+    truncated: boolean;
+    writable: boolean;
+  }> {
+    const { session, handle } = this.roots.requireHandle(sessionId, entryCap);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
+    const st = await lstat(handle.lexicalPath, { bigint: true });
+    let openPath = handle.lexicalPath;
+    if (st.isSymbolicLink()) {
+      const target = await realpath(handle.lexicalPath).catch(() => null);
+      if (!target || !this.roots.findAuthorizingRoot(session, target)) {
+        throw new Error("Symbolic link target is outside authorized roots");
+      }
+      openPath = target;
+    } else if (!st.isFile()) {
+      throw new Error("Only regular files can be opened in the text editor");
+    }
+    const { fd, fdStat } = await this.roots.openFileConfinedNoFollow(session, openPath);
+    try {
+      const totalSize = Number(fdStat.size);
+      const capBytes = Math.max(4096, Math.min(maxBytes, 2 * 1024 * 1024));
+      const toRead = Math.min(totalSize, capBytes);
+      const buf = Buffer.allocUnsafe(toRead);
+      let bytesRead = 0;
+      while (bytesRead < toRead) {
+        const res = await fd.read(buf, bytesRead, toRead - bytesRead, bytesRead);
+        if (res.bytesRead === 0) break;
+        bytesRead += res.bytesRead;
+      }
+      const slice = buf.subarray(0, bytesRead);
+      const writable = !st.isSymbolicLink() && this.roots.hasWriteAccess(session, openPath);
+      if (detectBinaryBuffer(slice)) {
+        const hexSample = slice.subarray(0, Math.min(slice.byteLength, 8192));
+        return {
+          mode: "binary",
+          content: formatHexDump(hexSample),
+          revision: formatRevision(fdStat),
+          size: totalSize,
+          truncated: totalSize > hexSample.byteLength,
+          writable: false,
+        };
+      }
+      return {
+        mode: "text",
+        content: slice.toString("utf8"),
+        revision: formatRevision(fdStat),
+        size: totalSize,
+        truncated: totalSize > bytesRead,
+        writable,
+      };
+    } finally {
+      await fd.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Atomically writes UTF-8 text to an existing regular file with optimistic concurrency (`expectedRev`),
+   * mode preservation, and non-clobbering write-ahead displacement.
+   */
+  async writeEntryText(input: {
+    session: string;
+    entry: string;
+    content: string;
+    expectedRev: string;
+    op: string;
+  }): Promise<OperationReceipt> {
+    const { session, handle, root } = this.roots.requireHandle(input.session, input.entry);
+    await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
+    const targetPath = handle.lexicalPath;
+    const parentDir = dirname(targetPath);
+    if (!this.roots.hasWriteAccess(session, targetPath) || !this.roots.hasWriteAccess(session, parentDir)) {
+      return {
+        op: input.op,
+        status: "conflict",
+        conflict: makeConflict({ code: "boundary_denied", message: "File is read-only" }),
+        committedAt: new Date().toISOString(),
+      };
+    }
+
+    return this.journal.executeIdempotent(
+      input.op,
+      "entry.write-text",
+      { targetPath, expectedRev: input.expectedRev, size: Buffer.byteLength(input.content, "utf8") },
+      async (updateEvidence, markPublished) =>
+        this.targetMutex.run(`entry:${parentDir}:${basename(targetPath)}`, async () => {
+          await this.roots.assertConfinedNoSymlinkAncestors(session, targetPath, { allowFinalSymlink: false });
+          if (!this.roots.hasWriteAccess(session, targetPath)) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({ code: "boundary_denied", message: "Write access revoked" }),
+              committedAt: new Date().toISOString(),
+            };
+          }
+          const cur = await statOptional(targetPath);
+          if (!cur || !cur.isFile() || cur.isSymbolicLink()) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({ code: "not_found", message: "Target file no longer exists or is not a regular file" }),
+              committedAt: new Date().toISOString(),
+            };
+          }
+          if (formatRevision(cur) !== input.expectedRev) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({
+                code: "revision_mismatch",
+                message: "File changed on disk since it was opened",
+                existingEntry: await this.buildEntry(session, root.rootId, targetPath, cur),
+              }),
+              committedAt: new Date().toISOString(),
+            };
+          }
+
+          const existingMode = Number(cur.mode) & 0o777;
+          const tmpPath = join(parentDir, `${STAGING_PREFIX}edit-${process.pid}-${randomCap().slice(0, 10)}.tmp`);
+          const bytes = Buffer.from(input.content, "utf8");
+          const sha256 = createHash("sha256").update(bytes).digest("hex");
+          let writer: Awaited<ReturnType<typeof open>> | null = null;
+          let tmpId: { dev: bigint; ino: bigint } | null = null;
+          let backup: VerifiedBackupResult | null = null;
+          try {
+            writer = await open(tmpPath, "wx", 0o600);
+            const tmpSt = await writer.stat({ bigint: true });
+            tmpId = { dev: tmpSt.dev, ino: tmpSt.ino };
+            await writer.writeFile(bytes);
+            if (process.platform !== "win32") {
+              await writer.chmod(existingMode);
+            }
+            await writer.sync();
+            await writer.close();
+            writer = null;
+
+            await assertVolumeSupportsHardLinks(parentDir);
+            backup = await createDisplacedBackupVerified({
+              destPath: targetPath,
+              expectedIdentity: { dev: String(cur.dev), ino: String(cur.ino) },
+              expectedRev: input.expectedRev,
+              expectedKind: "file",
+              onBeforeRename: async (plan) => {
+                await updateEvidence({
+                  phase: "backup_planned",
+                  targetPath,
+                  expectedSha256: sha256,
+                  priorTargetRev: plan.expectedRev,
+                  priorTargetIdentity: plan.backupIdentity,
+                  backupPath: plan.backupPath,
+                  backupIdentity: plan.backupIdentity,
+                  backupKind: plan.backupKind,
+                  backupExpectedRev: plan.expectedRev,
+                  backupPlanned: true,
+                  stagePath: tmpPath,
+                  stageIdentity: { dev: String(tmpId!.dev), ino: String(tmpId!.ino) },
+                  stageDisposable: true,
+                  expectedFinalMode: existingMode,
+                });
+              },
+            });
+
+            await updateEvidence({
+              phase: "publishing",
+              targetPath,
+              expectedSha256: sha256,
+              backupPath: backup.backupPath,
+              backupIdentity: backup.backupIdentity,
+              backupKind: backup.backupKind,
+              backupPlanned: false,
+              stagePath: tmpPath,
+              stageIdentity: { dev: String(tmpId.dev), ino: String(tmpId.ino) },
+              stageDisposable: true,
+              expectedFinalMode: existingMode,
+            });
+
+            const pub = await publishFileNoReplace(tmpPath, targetPath, { removeSource: true, mode: existingMode });
+            markPublished(targetPath);
+            if (!pub.sourceRemoved && tmpId) {
+              await unlinkIfOwned(tmpPath, tmpId.dev, tmpId.ino);
+            }
+            tmpId = null;
+            await disposeVerifiedBackup(backup);
+            backup = null;
+            const entry = await this.buildEntry(session, root.rootId, targetPath);
+            return {
+              op: input.op,
+              status: "committed",
+              entry,
+              committedAt: new Date().toISOString(),
+            };
+          } catch (error) {
+            if (writer) await writer.close().catch(() => {});
+            if (tmpId) {
+              await unlinkIfOwned(tmpPath, tmpId.dev, tmpId.ino);
+            }
+            if (backup) {
+              await rollbackBackupSafe(backup.backupPath, targetPath, backup.backupIdentity);
+            }
+            const code = (error as NodeJS.ErrnoException)?.code;
+            if (code === "REVISION_MISMATCH" || code === "EEXIST") {
+              const raced = await statOptional(targetPath);
+              return {
+                op: input.op,
+                status: "conflict",
+                conflict: makeConflict({
+                  code: "revision_mismatch",
+                  message: error instanceof Error ? error.message : "File changed concurrently while saving",
+                  existingEntry: raced ? await this.buildEntry(session, root.rootId, targetPath, raced) : undefined,
+                }),
+                committedAt: new Date().toISOString(),
+              };
+            }
+            throw error;
+          }
+        }),
+      { phase: "staging", targetPath, stageDisposable: true },
+      { ownerWorkspaceRoot: session.workspaceGrant.canonicalPath },
+    );
+  }
+
+  /**
+   * Permanently deletes selected entries within writable authorized roots (for VS Code's "Delete Permanently"),
+   * refusing protected workspace/grant roots and mountpoints, and using mount-aware `safeRemoveTree`/`unlinkIfOwned`.
+   */
+  async deleteEntriesPermanent(input: {
+    session: string;
+    entries: Array<{ entry: string; expectedRev: string }>;
+    op: string;
+  }): Promise<{ deletedCount: number; conflicts: MutationConflict[] }> {
+    const session = this.roots.requireSession(input.session);
+    const conflicts: MutationConflict[] = [];
+    let deletedCount = 0;
+
+    for (const req of input.entries) {
+      let resolved: ReturnType<RootManager["requireHandle"]>;
+      try {
+        resolved = this.roots.requireHandle(input.session, req.entry);
+        await this.roots.assertConfinedNoSymlinkAncestors(session, resolved.handle.lexicalPath, {
+          allowFinalSymlink: true,
+        });
+      } catch (error) {
+        conflicts.push(
+          makeConflict({
+            code: "boundary_denied",
+            message: error instanceof Error ? error.message : "Invalid file handle",
+          }),
+        );
+        continue;
+      }
+
+      const targetPath = resolved.handle.lexicalPath;
+      const parentDir = dirname(targetPath);
+      const name = basename(targetPath);
+      if (this.roots.isProtectedFromDestruction(session, resolved.handle.canonicalPath)) {
+        conflicts.push(
+          makeConflict({
+            code: "protected_path",
+            message: `Protected root or ancestor directory cannot be deleted: ${name}`,
+            affectedNames: [name],
+            affectedCount: 1,
+          }),
+        );
+        continue;
+      }
+      if (!this.roots.hasWriteAccess(session, parentDir) || !this.roots.hasWriteAccess(session, targetPath)) {
+        conflicts.push(
+          makeConflict({
+            code: "boundary_denied",
+            message: `Entry is read-only and cannot be deleted: ${name}`,
+            affectedNames: [name],
+            affectedCount: 1,
+          }),
+        );
+        continue;
+      }
+
+      await this.targetMutex.run(`entry:${parentDir}:${name}`, async () => {
+        const st = await statOptional(targetPath);
+        if (!st) {
+          conflicts.push(makeConflict({ code: "not_found", message: `Entry no longer exists: ${name}` }));
+          return;
+        }
+        if (formatRevision(st) !== req.expectedRev) {
+          conflicts.push(
+            makeConflict({
+              code: "revision_mismatch",
+              message: `Entry changed on disk since last listed: ${name}`,
+              existingEntry: await this.buildEntry(session, resolved.root.rootId, targetPath, st),
+            }),
+          );
+          return;
+        }
+        if (!st.isSymbolicLink()) {
+          const mountCheck = await checkIsMountpoint(targetPath);
+          if (mountCheck.isMount) {
+            conflicts.push(
+              makeConflict({
+                code: "protected_path",
+                message: `Mounted filesystem root cannot be deleted: ${name}`,
+                affectedNames: [name],
+                affectedCount: 1,
+              }),
+            );
+            return;
+          }
+        }
+        try {
+          if (st.isDirectory() && !st.isSymbolicLink()) {
+            await safeRemoveTree(targetPath, st.dev, undefined, { dev: String(st.dev), ino: String(st.ino) });
+          } else {
+            const res = await unlinkIfOwned(targetPath, st.dev, st.ino);
+            if (!res.unlinked) {
+              conflicts.push(
+                makeConflict({
+                  code: "revision_mismatch",
+                  message: res.reason ?? `Entry changed before deletion: ${name}`,
+                }),
+              );
+              return;
+            }
+          }
+          await syncDirectory(parentDir).catch(() => {});
+          deletedCount += 1;
+        } catch (error) {
+          conflicts.push(
+            makeConflict({
+              code: "boundary_denied",
+              message: error instanceof Error ? error.message : `Failed to delete ${name}`,
+              affectedNames: [name],
+              affectedCount: 1,
+            }),
+          );
+        }
+      });
+    }
+
+    return { deletedCount, conflicts };
+  }
+
   async createEntry(input: {
     session: string;
     parent: string;
@@ -1040,6 +1501,16 @@ export class FilesystemService {
                       stageDisposable: false,
                     });
                   },
+                  onUnrestoredDisplacement: async (info) => {
+                    await updateEvidence({
+                      phase: "publishing",
+                      sourcePath,
+                      targetPath: destPath,
+                      stagePath: info.backupPath,
+                      ...(info.actualIdentity ? { stageIdentity: info.actualIdentity } : {}),
+                      stageDisposable: false,
+                    }).catch(() => {});
+                  },
                 });
                 markPublished(destPath);
                 if (!pub.sourceRemoved && pub.sourceCleanupError) {
@@ -1091,6 +1562,21 @@ export class FilesystemService {
                     committedAt: new Date().toISOString(),
                   };
                 }
+                if (error instanceof DisplacementUncertainError) {
+                  const warn = makeConflict({
+                    code: "partial_cleanup",
+                    message: error.message,
+                    affectedNames: [basename(error.backupPath)],
+                    affectedCount: 1,
+                  });
+                  return {
+                    op: input.op,
+                    status: "indeterminate",
+                    warnings: [warn],
+                    message: error.message,
+                    committedAt: new Date().toISOString(),
+                  };
+                }
                 if (code === "EOPNOTSUPP" || code === "ENOTSUP") {
                   return {
                     op: input.op,
@@ -1111,7 +1597,8 @@ export class FilesystemService {
               //   hardlinks, and symlinks atomically in O(1)!
               // - On POSIX, use private staging (zero visible partial dest on read error/budget/revocation,
               //   symlink preservation without following, intra-tree hardlink preservation, full RO-policy
-              //   descendant validation, live authority checks, and isolated SHA-256 source cleanup!).
+              //   descendant validation, live authority checks, unsupported extended metadata check, and
+              //   isolated SHA-256 + revision source cleanup!).
               const settings = this.getHostSettings();
               if (process.platform === "win32") {
                 try {
@@ -1150,10 +1637,16 @@ export class FilesystemService {
                 }
               } else {
                 try {
+                  const srcDirIdentity: ObjectIdentity = { dev: String(srcStat.dev), ino: String(srcStat.ino) };
+                  const parentStat = await lstat(parentDir, { bigint: true });
+                  const destParentIdentity: ObjectIdentity = { dev: String(parentStat.dev), ino: String(parentStat.ino) };
                   const moved = await this.publishLiveDirectoryNoReplace({
                     session,
                     sourceDir: sourcePath,
                     destDir: destPath,
+                    expectedSourceIdentity: srcDirIdentity,
+                    expectedDestParentIdentity: destParentIdentity,
+                    detectUnsupportedMetadata: true,
                     maxDepth: settings.maxPathSegments,
                     maxEntries: settings.maxRecursiveEntries,
                     checkAuthority: checkLiveAuthority,
@@ -1200,6 +1693,20 @@ export class FilesystemService {
                   }
                 } catch (error) {
                   const code = (error as NodeJS.ErrnoException)?.code;
+                  if (code === "EOPNOTSUPP" || code === "ENOTSUP") {
+                    return {
+                      op: input.op,
+                      status: "conflict",
+                      conflict: makeConflict({
+                        code: "unsupported",
+                        message:
+                          error instanceof Error
+                            ? error.message
+                            : `Directory rename cannot preserve extended metadata on this filesystem: ${input.name}`,
+                      }),
+                      committedAt: new Date().toISOString(),
+                    };
+                  }
                   if (code === "EEXIST") {
                     const raced = await statOptional(destPath);
                     return {
@@ -1477,322 +1984,384 @@ export class FilesystemService {
     deferRootDirMode?: boolean;
     /** True when the caller already exclusively claimed `destPath` via `mkdir(..., { recursive: false })`. */
     destRootAlreadyCreated?: boolean;
+    /** Authorized session + identities so copy starts strictly from the exact authorized source & pinned dest parent! */
+    session?: SessionRecord;
+    expectedSourceIdentity?: ObjectIdentity;
+    expectedDestParentIdentity?: ObjectIdentity;
+    /** Invoked IMMEDIATELY after creating the root stage object (BEFORE copying children) so callers own cleanup! */
+    onStageRootCreated?: (stagePath: string, stageIdentity: ObjectIdentity) => Promise<void> | void;
   }): Promise<{ skippedCount: number; skippedReasons: string[]; manifest: CopiedTreeManifest }> {
     if (input.shouldCancel()) throw new Error("Operation cancelled");
     const srcStat = await lstat(input.sourcePath, { bigint: true });
-    if (srcStat.isSymbolicLink()) {
-      if (input.preserveSymlinks) {
-        const linkTarget = await readlink(input.sourcePath);
-        if (input.policyDestRoot && this.roots.isBlockedByReadPolicyForCreate(input.policyDestRoot, "symlink")) {
-          const err = new Error("Destination path is blocked by a configured read-only host policy") as NodeJS.ErrnoException;
+    if (input.expectedSourceIdentity) {
+      if (
+        !hasUsableFileIdentity(input.expectedSourceIdentity) ||
+        !hasUsableFileIdentity(srcStat) ||
+        String(srcStat.dev) !== input.expectedSourceIdentity.dev ||
+        String(srcStat.ino) !== input.expectedSourceIdentity.ino
+      ) {
+        throw new Error(`Authorized source object identity changed before copy: ${basename(input.sourcePath)}`);
+      }
+    }
+
+    const pinnedDestParent = input.session
+      ? await this.roots.openPinnedDirectory(input.session, dirname(input.destPath), input.expectedDestParentIdentity)
+      : null;
+    try {
+      if (pinnedDestParent) {
+        await pinnedDestParent.verifyStillPinned();
+      }
+      const rootDestOpenPath = pinnedDestParent ? pinnedDestParent.childPath(basename(input.destPath)) : input.destPath;
+
+      if (srcStat.isSymbolicLink()) {
+        if (input.preserveSymlinks) {
+          const linkTarget = await readlink(input.sourcePath);
+          if (input.policyDestRoot && this.roots.isBlockedByReadPolicyForCreate(input.policyDestRoot, "symlink")) {
+            const err = new Error("Destination path is blocked by a configured read-only host policy") as NodeJS.ErrnoException;
+            err.code = "EACCES";
+            throw err;
+          }
+          if (pinnedDestParent) await pinnedDestParent.verifyStillPinned();
+          await symlink(linkTarget, rootDestOpenPath);
+          const createdLinkSt = await lstat(input.destPath, { bigint: true });
+          if (input.onStageRootCreated && hasUsableFileIdentity(createdLinkSt)) {
+            await input.onStageRootCreated(input.destPath, {
+              dev: String(createdLinkSt.dev),
+              ino: String(createdLinkSt.ino),
+            });
+          }
+          return {
+            skippedCount: 0,
+            skippedReasons: [],
+            manifest: {
+              rootKind: "file",
+              rootSourcePath: input.sourcePath,
+              rootSourceDev: srcStat.dev,
+              directories: [],
+              files: [],
+              symlinks: [
+                {
+                  relativePath: "",
+                  sourcePath: input.sourcePath,
+                  sourceDev: srcStat.dev,
+                  sourceIno: srcStat.ino,
+                  linkTarget,
+                },
+              ],
+            },
+          };
+        }
+        throw new Error(`Refusing to follow symbolic link during copy: ${basename(input.sourcePath)}`);
+      }
+      if (srcStat.isDirectory() && isPathWithin(input.sourcePath, input.destPath)) {
+        throw new Error("Cannot copy a directory into itself");
+      }
+
+      const rootDev = srcStat.dev;
+      // Fail closed on Linux whenever /proc/self/mountinfo cannot be read so nested bind mounts are never missed!
+      const linuxMounts = await readLinuxMountpoints({ required: true });
+      const resolvedRoot = resolve(input.sourcePath);
+      const allowedPrefix = input.allowSourcePrefix ? resolve(input.allowSourcePrefix) : null;
+      const policyDestRoot = input.policyDestRoot ? resolve(input.policyDestRoot) : null;
+      let skippedCount = 0;
+      const skippedReasons: string[] = [];
+      const directories: CopiedDirRecord[] = [];
+      const files: CopiedFileRecord[] = [];
+      const symlinks: CopiedSymlinkRecord[] = [];
+      /** Tracks intra-tree hardlink groups (`sourceDev:sourceIno` -> first copied destination record). */
+      const copiedHardlinks = new Map<
+        string,
+        { destPath: string; sha256: string; size: number; destDev: bigint; destIno: bigint }
+      >();
+
+      const recordSkip = (reason: string) => {
+        skippedCount += 1;
+        if (skippedReasons.length < 10 && !skippedReasons.includes(reason)) {
+          skippedReasons.push(reason);
+        }
+      };
+
+      const isExcludedForCopy = (candidatePath: string): boolean => {
+        const name = basename(candidatePath);
+        if (isInternalArtifactName(name)) return true;
+        const resolved = resolve(candidatePath);
+        if (allowedPrefix && isPathWithin(allowedPrefix, resolved)) {
+          return false;
+        }
+        return this.roots.isExcludedInternalPath(resolved, name);
+      };
+
+      const checkPolicyForRel = (relPath: string, kind: "file" | "directory" | "symlink") => {
+        if (!policyDestRoot) return;
+        const finalTarget = relPath ? join(policyDestRoot, relPath) : policyDestRoot;
+        if (this.roots.isBlockedByReadPolicyForCreate(finalTarget, kind)) {
+          const err = new Error(
+            `Destination path "${relPath || basename(policyDestRoot)}" is blocked by a configured read-only host policy`,
+          ) as NodeJS.ErrnoException;
           err.code = "EACCES";
           throw err;
         }
-        await symlink(linkTarget, input.destPath);
-        return {
-          skippedCount: 0,
-          skippedReasons: [],
-          manifest: {
-            rootKind: "file",
-            rootSourcePath: input.sourcePath,
-            rootSourceDev: srcStat.dev,
-            directories: [],
-            files: [],
-            symlinks: [
-              {
-                relativePath: "",
-                sourcePath: input.sourcePath,
-                sourceDev: srcStat.dev,
-                sourceIno: srcStat.ino,
-                linkTarget,
-              },
-            ],
-          },
-        };
-      }
-      throw new Error(`Refusing to follow symbolic link during copy: ${basename(input.sourcePath)}`);
-    }
-    if (srcStat.isDirectory() && isPathWithin(input.sourcePath, input.destPath)) {
-      throw new Error("Cannot copy a directory into itself");
-    }
+      };
 
-    const rootDev = srcStat.dev;
-    // Fail closed on Linux whenever /proc/self/mountinfo cannot be read so nested bind mounts are never missed!
-    const linuxMounts = await readLinuxMountpoints({ required: true });
-    const resolvedRoot = resolve(input.sourcePath);
-    const allowedPrefix = input.allowSourcePrefix ? resolve(input.allowSourcePrefix) : null;
-    const policyDestRoot = input.policyDestRoot ? resolve(input.policyDestRoot) : null;
-    let skippedCount = 0;
-    const skippedReasons: string[] = [];
-    const directories: CopiedDirRecord[] = [];
-    const files: CopiedFileRecord[] = [];
-    const symlinks: CopiedSymlinkRecord[] = [];
-    /** Tracks intra-tree hardlink groups (`sourceDev:sourceIno` -> first copied destination record). */
-    const copiedHardlinks = new Map<
-      string,
-      { destPath: string; sha256: string; size: number; destDev: bigint; destIno: bigint }
-    >();
-
-    const recordSkip = (reason: string) => {
-      skippedCount += 1;
-      if (skippedReasons.length < 10 && !skippedReasons.includes(reason)) {
-        skippedReasons.push(reason);
-      }
-    };
-
-    const isExcludedForCopy = (candidatePath: string): boolean => {
-      const name = basename(candidatePath);
-      if (isInternalArtifactName(name)) return true;
-      const resolved = resolve(candidatePath);
-      if (allowedPrefix && isPathWithin(allowedPrefix, resolved)) {
-        return false;
-      }
-      return this.roots.isExcludedInternalPath(resolved, name);
-    };
-
-    const checkPolicyForRel = (relPath: string, kind: "file" | "directory" | "symlink") => {
-      if (!policyDestRoot) return;
-      const finalTarget = relPath ? join(policyDestRoot, relPath) : policyDestRoot;
-      if (this.roots.isBlockedByReadPolicyForCreate(finalTarget, kind)) {
-        const err = new Error(
-          `Destination path "${relPath || basename(policyDestRoot)}" is blocked by a configured read-only host policy`,
-        ) as NodeJS.ErrnoException;
-        err.code = "EACCES";
-        throw err;
-      }
-    };
-
-    const walk = async (
-      src: string,
-      srcOpenPath: string,
-      dst: string,
-      dstOpenPath: string,
-      relPath: string,
-      depth: number,
-    ): Promise<boolean> => {
-      if (input.shouldCancel()) throw new Error("Operation cancelled");
-      if (depth > input.maxDepth) throw new Error(`Copy exceeded maximum path depth (${input.maxDepth})`);
-      if (isExcludedForCopy(src)) {
-        if (input.strictComplete) {
-          throw new Error("Cannot move directory containing FilePort private plugin data");
-        }
-        recordSkip(`excluded:${basename(src)}`);
-        return false;
-      }
-      const st = await lstat(srcOpenPath, { bigint: true });
-      if (st.isSymbolicLink()) {
-        if (input.preserveSymlinks) {
-          checkPolicyForRel(relPath, "symlink");
-          input.counter.count += 1;
-          if (input.counter.count > input.maxEntries) {
-            throw new Error(`Copy exceeded maximum entry budget (${input.maxEntries})`);
+      const walk = async (
+        src: string,
+        srcOpenPath: string,
+        dst: string,
+        dstOpenPath: string,
+        relPath: string,
+        depth: number,
+      ): Promise<boolean> => {
+        if (input.shouldCancel()) throw new Error("Operation cancelled");
+        if (depth > input.maxDepth) throw new Error(`Copy exceeded maximum path depth (${input.maxDepth})`);
+        if (isExcludedForCopy(src)) {
+          if (input.strictComplete) {
+            throw new Error("Cannot move directory containing FilePort private plugin data");
           }
-          const linkTarget = await readlink(srcOpenPath);
-          await symlink(linkTarget, dstOpenPath);
-          symlinks.push({
-            relativePath: relPath,
-            sourcePath: src,
-            sourceDev: st.dev,
-            sourceIno: st.ino,
-            linkTarget,
-          });
-          return true;
+          recordSkip(`excluded:${basename(src)}`);
+          return false;
         }
-        if (input.strictComplete) {
-          throw new Error(`Cross-volume move cannot transfer symbolic link safely: ${basename(src)}`);
+        const st = await lstat(srcOpenPath, { bigint: true });
+        if (depth === 0 && (st.dev !== srcStat.dev || st.ino !== srcStat.ino)) {
+          throw new Error(`Source root changed concurrently at start of copy: ${basename(src)}`);
         }
-        recordSkip(`symlink:${basename(src)}`);
-        return false;
-      }
-      const resolvedSrc = resolve(src);
-      const isNestedMount =
-        st.dev !== rootDev || (resolvedSrc !== resolvedRoot && linuxMounts.has(resolvedSrc));
-      if (isNestedMount) {
-        if (input.strictComplete) {
-          throw new Error(`Cross-volume move cannot cross nested mountpoint: ${basename(src)}`);
-        }
-        recordSkip(`mountpoint:${basename(src)}`);
-        return false;
-      }
-      input.counter.count += 1;
-      if (input.counter.count > input.maxEntries) {
-        throw new Error(`Copy exceeded maximum entry budget (${input.maxEntries})`);
-      }
-      if (st.isDirectory()) {
-        checkPolicyForRel(relPath, "directory");
-        const dirMode = Number(st.mode) & 0o777;
-        if (!(depth === 0 && input.destRootAlreadyCreated)) {
-          await mkdir(dstOpenPath, { recursive: false, mode: 0o700 });
-        }
-        const dstDirPre = await lstat(dstOpenPath, { bigint: true });
-        if (dstDirPre.isSymbolicLink() || !dstDirPre.isDirectory()) {
-          throw new Error(`Destination directory changed concurrently: ${basename(dst)}`);
-        }
-        const dirRecord: CopiedDirRecord = {
-          relativePath: relPath,
-          sourcePath: src,
-          sourceDev: st.dev,
-          sourceIno: st.ino,
-          mode: dirMode,
-          copiedChildNames: [],
-        };
-        directories.push(dirRecord);
-
-        // Pin BOTH source AND destination directory descriptors on POSIX!
-        let pinnedSrcFd: Awaited<ReturnType<typeof open>> | null = null;
-        let pinnedDstFd: Awaited<ReturnType<typeof open>> | null = null;
-        if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
-          const dirFlags =
-            constants.O_RDONLY |
-            constants.O_DIRECTORY |
-            (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
-          pinnedSrcFd = await open(srcOpenPath, dirFlags);
-          try {
-            pinnedDstFd = await open(dstOpenPath, dirFlags);
-          } catch (err) {
-            await pinnedSrcFd.close().catch(() => {});
-            throw err;
-          }
-        }
-        try {
-          let readDirTarget = srcOpenPath;
-          let srcChildOpenBase: string | null = null;
-          let dstChildOpenBase: string | null = null;
-          if (pinnedSrcFd) {
-            const fdSt = await pinnedSrcFd.stat({ bigint: true });
-            if (!fdSt.isDirectory() || fdSt.dev !== st.dev || fdSt.ino !== st.ino) {
-              throw new Error(`Source directory changed concurrently during copy: ${basename(src)}`);
+        if (st.isSymbolicLink()) {
+          if (input.preserveSymlinks) {
+            checkPolicyForRel(relPath, "symlink");
+            input.counter.count += 1;
+            if (input.counter.count > input.maxEntries) {
+              throw new Error(`Copy exceeded maximum entry budget (${input.maxEntries})`);
             }
-            if (process.platform === "linux" && typeof pinnedSrcFd.fd === "number" && pinnedSrcFd.fd >= 0) {
-              readDirTarget = `/proc/self/fd/${pinnedSrcFd.fd}`;
-              srcChildOpenBase = readDirTarget;
-            }
-          }
-          if (pinnedDstFd) {
-            const dstFdSt = await pinnedDstFd.stat({ bigint: true });
-            if (!dstFdSt.isDirectory() || dstFdSt.dev !== dstDirPre.dev || dstFdSt.ino !== dstDirPre.ino) {
-              throw new Error(`Destination directory identity changed concurrently: ${basename(dst)}`);
-            }
-            if (process.platform === "linux" && typeof pinnedDstFd.fd === "number" && pinnedDstFd.fd >= 0) {
-              dstChildOpenBase = `/proc/self/fd/${pinnedDstFd.fd}`;
-            }
-          }
-          const children = await readdir(readDirTarget);
-          for (const child of children) {
-            // On non-Linux, re-verify destination directory identity immediately before each child mutation!
-            if (!dstChildOpenBase) {
-              const curDst = await lstat(dst, { bigint: true });
-              if (curDst.isSymbolicLink() || !curDst.isDirectory() || curDst.dev !== dstDirPre.dev || curDst.ino !== dstDirPre.ino) {
-                throw new Error(`Destination directory was substituted concurrently: ${basename(dst)}`);
-              }
-            }
-            const childRel = relPath ? join(relPath, child) : child;
-            const childSrc = join(src, child);
-            const childDst = join(dst, child);
-            const childSrcOpen = srcChildOpenBase ? `${srcChildOpenBase}/${child}` : childSrc;
-            const childDstOpen = dstChildOpenBase ? `${dstChildOpenBase}/${child}` : childDst;
-            const copiedChild = await walk(childSrc, childSrcOpen, childDst, childDstOpen, childRel, depth + 1);
-            if (copiedChild) {
-              dirRecord.copiedChildNames.push(child);
-            }
-          }
-          if (process.platform !== "win32" && !(depth === 0 && input.deferRootDirMode)) {
-            if (pinnedDstFd) {
-              await pinnedDstFd.chmod(dirMode);
-              const postDirStat = await pinnedDstFd.stat();
-              if ((postDirStat.mode & 0o777) !== dirMode) {
-                throw new Error(`Failed to preserve directory permissions on ${basename(dst)}`);
-              }
-            } else {
-              await chmod(dst, dirMode);
-              const postDirStat = await lstat(dst);
-              if ((postDirStat.mode & 0o777) !== dirMode) {
-                throw new Error(`Failed to preserve directory permissions on ${basename(dst)}`);
-              }
-            }
-          }
-        } finally {
-          if (pinnedDstFd) await pinnedDstFd.close().catch(() => {});
-          if (pinnedSrcFd) await pinnedSrcFd.close().catch(() => {});
-        }
-        return true;
-      }
-      if (st.isFile()) {
-        checkPolicyForRel(relPath, "file");
-        const fileMode = Number(st.mode) & 0o777;
-        const hardlinkKey = hasUsableFileIdentity(st) && st.nlink > 1n ? `${st.dev}:${st.ino}` : null;
-        const priorHardlink = hardlinkKey ? copiedHardlinks.get(hardlinkKey) : undefined;
-        if (priorHardlink) {
-          // Preserve intra-tree hardlink relationship while keeping staged copy isolated from live source!
-          try {
-            await link(priorHardlink.destPath, dstOpenPath);
-            files.push({
+            const linkTarget = await readlink(srcOpenPath);
+            await symlink(linkTarget, dstOpenPath);
+            symlinks.push({
               relativePath: relPath,
               sourcePath: src,
               sourceDev: st.dev,
               sourceIno: st.ino,
-              sourceRevision: formatRevision(st),
-              destSize: priorHardlink.size,
-              sha256: priorHardlink.sha256,
-              destDev: priorHardlink.destDev,
-              destIno: priorHardlink.destIno,
-              mode: fileMode,
+              linkTarget,
             });
             return true;
-          } catch (linkErr) {
-            const code = (linkErr as NodeJS.ErrnoException)?.code;
-            if (code === "EEXIST") throw linkErr;
-            // Fallback to independent atomic copy if hardlinks unsupported on destination fs.
           }
+          if (input.strictComplete) {
+            throw new Error(`Cross-volume move cannot transfer symbolic link safely: ${basename(src)}`);
+          }
+          recordSkip(`symlink:${basename(src)}`);
+          return false;
         }
-        const copied = await copySingleFileAtomic(srcOpenPath, dstOpenPath, fileMode, {
-          allowReplace: false,
-          expectedSrcStat: st,
-        });
-        if (hardlinkKey) {
-          copiedHardlinks.set(hardlinkKey, {
-            destPath: dst,
+        const resolvedSrc = resolve(src);
+        const isNestedMount =
+          st.dev !== rootDev || (resolvedSrc !== resolvedRoot && linuxMounts.has(resolvedSrc));
+        if (isNestedMount) {
+          if (input.strictComplete) {
+            throw new Error(`Cross-volume move cannot cross nested mountpoint: ${basename(src)}`);
+          }
+          recordSkip(`mountpoint:${basename(src)}`);
+          return false;
+        }
+        input.counter.count += 1;
+        if (input.counter.count > input.maxEntries) {
+          throw new Error(`Copy exceeded maximum entry budget (${input.maxEntries})`);
+        }
+        if (st.isDirectory()) {
+          checkPolicyForRel(relPath, "directory");
+          const dirMode = Number(st.mode) & 0o7777;
+          if (!(depth === 0 && input.destRootAlreadyCreated)) {
+            if (depth === 0 && pinnedDestParent) {
+              await pinnedDestParent.verifyStillPinned();
+            }
+            await mkdir(dstOpenPath, { recursive: false, mode: 0o700 });
+          }
+          const dstDirPre = await lstat(dstOpenPath, { bigint: true });
+          if (dstDirPre.isSymbolicLink() || !dstDirPre.isDirectory()) {
+            throw new Error(`Destination directory changed concurrently: ${basename(dst)}`);
+          }
+          if (depth === 0 && input.onStageRootCreated && hasUsableFileIdentity(dstDirPre)) {
+            await input.onStageRootCreated(dst, { dev: String(dstDirPre.dev), ino: String(dstDirPre.ino) });
+          }
+          const dirRecord: CopiedDirRecord = {
+            relativePath: relPath,
+            sourcePath: src,
+            sourceDev: st.dev,
+            sourceIno: st.ino,
+            mode: dirMode,
+            atime: st.atime,
+            mtime: st.mtime,
+            copiedChildNames: [],
+          };
+          directories.push(dirRecord);
+
+          // Pin BOTH source AND destination directory descriptors on POSIX!
+          let pinnedSrcFd: Awaited<ReturnType<typeof open>> | null = null;
+          let pinnedDstFd: Awaited<ReturnType<typeof open>> | null = null;
+          if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
+            const dirFlags =
+              constants.O_RDONLY |
+              constants.O_DIRECTORY |
+              (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+            pinnedSrcFd = await open(srcOpenPath, dirFlags);
+            try {
+              pinnedDstFd = await open(dstOpenPath, dirFlags);
+            } catch (err) {
+              await pinnedSrcFd.close().catch(() => {});
+              throw err;
+            }
+          }
+          try {
+            let readDirTarget = srcOpenPath;
+            let srcChildOpenBase: string | null = null;
+            let dstChildOpenBase: string | null = null;
+            if (pinnedSrcFd) {
+              const fdSt = await pinnedSrcFd.stat({ bigint: true });
+              if (!fdSt.isDirectory() || fdSt.dev !== st.dev || fdSt.ino !== st.ino) {
+                throw new Error(`Source directory changed concurrently during copy: ${basename(src)}`);
+              }
+              if (process.platform === "linux" && typeof pinnedSrcFd.fd === "number" && pinnedSrcFd.fd >= 0) {
+                readDirTarget = `/proc/self/fd/${pinnedSrcFd.fd}`;
+                srcChildOpenBase = readDirTarget;
+              }
+            }
+            if (pinnedDstFd) {
+              const dstFdSt = await pinnedDstFd.stat({ bigint: true });
+              if (!dstFdSt.isDirectory() || dstFdSt.dev !== dstDirPre.dev || dstFdSt.ino !== dstDirPre.ino) {
+                throw new Error(`Destination directory identity changed concurrently: ${basename(dst)}`);
+              }
+              if (process.platform === "linux" && typeof pinnedDstFd.fd === "number" && pinnedDstFd.fd >= 0) {
+                dstChildOpenBase = `/proc/self/fd/${pinnedDstFd.fd}`;
+              }
+            }
+            const children = await readdir(readDirTarget);
+            for (const child of children) {
+              // On non-Linux, re-verify destination directory identity immediately before each child mutation!
+              if (!dstChildOpenBase) {
+                const curDst = await lstat(dst, { bigint: true });
+                if (curDst.isSymbolicLink() || !curDst.isDirectory() || curDst.dev !== dstDirPre.dev || curDst.ino !== dstDirPre.ino) {
+                  throw new Error(`Destination directory was substituted concurrently: ${basename(dst)}`);
+                }
+              }
+              const childRel = relPath ? join(relPath, child) : child;
+              const childSrc = join(src, child);
+              const childDst = join(dst, child);
+              const childSrcOpen = srcChildOpenBase ? `${srcChildOpenBase}/${child}` : childSrc;
+              const childDstOpen = dstChildOpenBase ? `${dstChildOpenBase}/${child}` : childDst;
+              const copiedChild = await walk(childSrc, childSrcOpen, childDst, childDstOpen, childRel, depth + 1);
+              if (copiedChild) {
+                dirRecord.copiedChildNames.push(child);
+              }
+            }
+            if (process.platform !== "win32" && !(depth === 0 && input.deferRootDirMode)) {
+              if (pinnedDstFd) {
+                await pinnedDstFd.chmod(dirMode);
+                const postDirStat = await pinnedDstFd.stat();
+                if ((postDirStat.mode & 0o777) !== (dirMode & 0o777)) {
+                  throw new Error(`Failed to preserve directory permissions on ${basename(dst)}`);
+                }
+              } else {
+                await chmod(dst, dirMode);
+                const postDirStat = await lstat(dst);
+                if ((postDirStat.mode & 0o777) !== (dirMode & 0o777)) {
+                  throw new Error(`Failed to preserve directory permissions on ${basename(dst)}`);
+                }
+              }
+            }
+            // Preserve directory timestamps AFTER child population!
+            if (pinnedDstFd) {
+              await pinnedDstFd.utimes(st.atime, st.mtime).catch(() => {});
+            } else {
+              await utimes(dst, st.atime, st.mtime).catch(() => {});
+            }
+          } finally {
+            if (pinnedDstFd) await pinnedDstFd.close().catch(() => {});
+            if (pinnedSrcFd) await pinnedSrcFd.close().catch(() => {});
+          }
+          return true;
+        }
+        if (st.isFile()) {
+          checkPolicyForRel(relPath, "file");
+          const fileMode = Number(st.mode) & 0o7777;
+          const hardlinkKey = hasUsableFileIdentity(st) && st.nlink > 1n ? `${st.dev}:${st.ino}` : null;
+          const priorHardlink = hardlinkKey ? copiedHardlinks.get(hardlinkKey) : undefined;
+          if (priorHardlink) {
+            // Preserve intra-tree hardlink relationship while keeping staged copy isolated from live source!
+            try {
+              await link(priorHardlink.destPath, dstOpenPath);
+              files.push({
+                relativePath: relPath,
+                sourcePath: src,
+                sourceDev: st.dev,
+                sourceIno: st.ino,
+                sourceRevision: formatRevision(st),
+                destSize: priorHardlink.size,
+                sha256: priorHardlink.sha256,
+                destDev: priorHardlink.destDev,
+                destIno: priorHardlink.destIno,
+                mode: fileMode,
+              });
+              return true;
+            } catch (linkErr) {
+              const code = (linkErr as NodeJS.ErrnoException)?.code;
+              if (code === "EEXIST") throw linkErr;
+              // Fallback to independent atomic copy if hardlinks unsupported on destination fs.
+            }
+          }
+          if (depth === 0 && pinnedDestParent) {
+            await pinnedDestParent.verifyStillPinned();
+          }
+          const copied = await copySingleFileAtomic(srcOpenPath, dstOpenPath, fileMode, {
+            allowReplace: false,
+            expectedSrcStat: st,
+          });
+          if (depth === 0 && input.onStageRootCreated && copied.destIno !== 0n) {
+            await input.onStageRootCreated(dst, { dev: String(copied.destDev), ino: String(copied.destIno) });
+          }
+          if (hardlinkKey) {
+            copiedHardlinks.set(hardlinkKey, {
+              destPath: dst,
+              sha256: copied.sha256,
+              size: copied.size,
+              destDev: copied.destDev,
+              destIno: copied.destIno,
+            });
+          }
+          files.push({
+            relativePath: relPath,
+            sourcePath: src,
+            sourceDev: st.dev,
+            sourceIno: st.ino,
+            sourceRevision: copied.sourcePostRev,
+            destSize: copied.size,
             sha256: copied.sha256,
-            size: copied.size,
             destDev: copied.destDev,
             destIno: copied.destIno,
+            mode: fileMode,
           });
+          return true;
         }
-        files.push({
-          relativePath: relPath,
-          sourcePath: src,
-          sourceDev: st.dev,
-          sourceIno: st.ino,
-          sourceRevision: copied.sourcePostRev,
-          destSize: copied.size,
-          sha256: copied.sha256,
-          destDev: copied.destDev,
-          destIno: copied.destIno,
-          mode: fileMode,
-        });
-        return true;
-      }
-      if (input.strictComplete) {
-        throw new Error(`Cross-volume move cannot transfer special filesystem entry: ${basename(src)}`);
-      }
-      recordSkip(`special:${basename(src)}`);
-      return false;
-    };
+        if (input.strictComplete) {
+          throw new Error(`Cross-volume move cannot transfer special filesystem entry: ${basename(src)}`);
+        }
+        recordSkip(`special:${basename(src)}`);
+        return false;
+      };
 
-    await walk(input.sourcePath, input.sourcePath, input.destPath, input.destPath, "", 0);
-    return {
-      skippedCount,
-      skippedReasons,
-      manifest: {
-        rootKind: srcStat.isDirectory() ? "directory" : "file",
-        rootSourcePath: input.sourcePath,
-        rootSourceDev: rootDev,
-        rootDirMode: srcStat.isDirectory() ? Number(srcStat.mode) & 0o777 : undefined,
-        directories,
-        files,
-        symlinks,
-      },
-    };
+      await walk(input.sourcePath, input.sourcePath, input.destPath, rootDestOpenPath, "", 0);
+      return {
+        skippedCount,
+        skippedReasons,
+        manifest: {
+          rootKind: srcStat.isDirectory() ? "directory" : "file",
+          rootSourcePath: input.sourcePath,
+          rootSourceDev: rootDev,
+          rootDirMode: srcStat.isDirectory() ? Number(srcStat.mode) & 0o7777 : undefined,
+          rootDirAtime: srcStat.isDirectory() ? srcStat.atime : undefined,
+          rootDirMtime: srcStat.isDirectory() ? srcStat.mtime : undefined,
+          directories,
+          files,
+          symlinks,
+        },
+      };
+    } finally {
+      if (pinnedDestParent) await pinnedDestParent.close();
+    }
   }
 
   /**
@@ -1812,6 +2381,9 @@ export class FilesystemService {
     session?: SessionRecord;
     sourceDir: string;
     destDir: string;
+    expectedSourceIdentity?: ObjectIdentity;
+    expectedDestParentIdentity?: ObjectIdentity;
+    detectUnsupportedMetadata?: boolean;
     maxDepth: number;
     maxEntries: number;
     shouldCancel?: () => boolean;
@@ -1822,6 +2394,7 @@ export class FilesystemService {
     onStageCreated?: (stageDir: string, stageIdentity: ObjectIdentity) => Promise<void>;
     onBeforePublish?: () => Promise<void>;
     onManifestCopied?: (manifest: CopiedTreeManifest) => Promise<void>;
+    onBeforeIsolateSourceFile?: (info: { sourcePath: string; isolatedPath: string; sourceIdentity: ObjectIdentity }) => Promise<void>;
   }): Promise<{
     manifest: CopiedTreeManifest;
     cleanup: ManifestCleanupResult;
@@ -1842,7 +2415,25 @@ export class FilesystemService {
     if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
       throw new Error(`Source is not a regular directory: ${basename(input.sourceDir)}`);
     }
-    const targetMode = Number(srcStat.mode) & 0o777;
+    if (input.expectedSourceIdentity) {
+      if (
+        !hasUsableFileIdentity(input.expectedSourceIdentity) ||
+        !hasUsableFileIdentity(srcStat) ||
+        String(srcStat.dev) !== input.expectedSourceIdentity.dev ||
+        String(srcStat.ino) !== input.expectedSourceIdentity.ino
+      ) {
+        throw new Error(`Authorized source directory identity changed before move: ${basename(input.sourceDir)}`);
+      }
+    }
+    if (input.detectUnsupportedMetadata) {
+      const unsupportedMeta = await detectUnsupportedExtendedMetadata(input.sourceDir);
+      if (unsupportedMeta) {
+        const err = new Error(unsupportedMeta) as NodeJS.ErrnoException;
+        err.code = "EOPNOTSUPP";
+        throw err;
+      }
+    }
+    const targetMode = Number(srcStat.mode) & 0o7777;
     if (await statOptional(input.destDir)) {
       const existsErr = new Error(`Destination already exists: ${basename(input.destDir)}`) as NodeJS.ErrnoException;
       existsErr.code = "EEXIST";
@@ -1861,8 +2452,11 @@ export class FilesystemService {
       }
 
       const { manifest } = await this.copyTreeSafe({
+        session: input.session,
         sourcePath: input.sourceDir,
         destPath: stageDir,
+        expectedSourceIdentity: input.expectedSourceIdentity ?? { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+        expectedDestParentIdentity: input.expectedDestParentIdentity,
         maxDepth: input.maxDepth,
         maxEntries: input.maxEntries,
         counter: { count: 0 },
@@ -1876,7 +2470,6 @@ export class FilesystemService {
       });
 
       assertAuthorized();
-      // Re-validate ALL manifest final paths against current live host policy right before publication!
       const policyEntries: Array<{ relPath: string; kind: "file" | "directory" | "symlink" }> = [
         ...manifest.directories.filter((d) => d.relativePath.length > 0).map((d) => ({ relPath: d.relativePath, kind: "directory" as const })),
         ...manifest.files.map((f) => ({ relPath: f.relativePath, kind: "file" as const })),
@@ -1890,12 +2483,16 @@ export class FilesystemService {
       if (input.onBeforePublish) {
         await input.onBeforePublish();
       }
+      // Re-verify BOTH live root authority AND full descendant read-only policy IMMEDIATELY BEFORE publication!
       assertAuthorized();
+      this.roots.assertTreePathsNotBlockedByReadPolicy(input.destDir, policyEntries);
 
       // Publish the complete private stage into `destDir` exclusively!
       const pub = await publishDirectoryNoReplace(stageDir, input.destDir, {
         finalMode: targetMode,
         expectedSrcStat: stageSt,
+        preserveAtime: manifest.rootDirAtime ?? srcStat.atime,
+        preserveMtime: manifest.rootDirMtime ?? srcStat.mtime,
       });
       stageOwnedActive = false;
       if (pub.partialDestinationLeft) {
@@ -1914,10 +2511,11 @@ export class FilesystemService {
       // Verify ALL published bytes (full SHA-256) and symlink targets on `destDir` BEFORE touching live source!
       await verifyPublishedTreeManifestOnDestination(manifest, input.destDir);
 
-      // Cleanup source with continuous live authority checks and isolated SHA-256 verification!
+      // Cleanup source with continuous live authority checks, revision + SHA-256 verification, and pinned isolation!
       const cleanup = await removeVerifiedManifestSource(
         manifest,
         () => Boolean(input.shouldCancel?.() || !input.checkAuthority()),
+        input.onBeforeIsolateSourceFile,
       );
       return { manifest, cleanup };
     } catch (error) {
@@ -2013,29 +2611,6 @@ export async function hashFileNoFollow(filePath: string): Promise<{ sha256: stri
 }
 
 /**
- * Checks whether `targetPath` itself is a mounted filesystem root or Linux bind-mount (file or dir).
- * Fails closed on Linux if `/proc/self/mountinfo` cannot be read.
- */
-export async function checkIsMountpoint(targetPath: string): Promise<{ isMount: boolean; reason?: string }> {
-  const resolved = resolve(targetPath);
-  const linuxMounts = await readLinuxMountpoints({ required: true });
-  if (linuxMounts.has(resolved)) {
-    return { isMount: true, reason: "Entry is an active Linux mountpoint or bind-mount" };
-  }
-  const st = await statOptional(resolved);
-  if (!st || st.isSymbolicLink()) return { isMount: false };
-  const parent = dirname(resolved);
-  if (parent === resolved) {
-    return { isMount: true, reason: "Filesystem root cannot be moved or removed" };
-  }
-  const parentSt = await statOptional(parent);
-  if (parentSt && st.dev !== parentSt.dev) {
-    return { isMount: true, reason: "Entry resides on a different mounted filesystem than its parent" };
-  }
-  return { isMount: false };
-}
-
-/**
  * Verifies AFTER publishing and BEFORE deleting source that EVERY directory, regular file, and
  * preserved symlink in `manifest` is present at `publishedRootPath` with matching size, exact
  * SHA-256 content digest (`O_NOFOLLOW`), and exact symlink target (`readlink`)!
@@ -2091,6 +2666,7 @@ export async function verifyPublishedTreeManifestOnDestination(
 export async function removeVerifiedManifestSource(
   manifest: CopiedTreeManifest,
   shouldAbort?: () => boolean,
+  onBeforeIsolateFile?: (info: { sourcePath: string; isolatedPath: string; sourceIdentity: ObjectIdentity }) => Promise<void>,
 ): Promise<ManifestCleanupResult> {
   const preservedPaths: string[] = [];
   const errors: string[] = [];
@@ -2133,7 +2709,8 @@ export async function removeVerifiedManifestSource(
         !st.isFile() ||
         st.dev !== file.sourceDev ||
         st.ino !== file.sourceIno ||
-        Number(st.size) !== file.destSize
+        Number(st.size) !== file.destSize ||
+        formatRevision(st) !== file.sourceRevision
       ) {
         preservedPaths.push(label);
         continue;
@@ -2147,6 +2724,23 @@ export async function removeVerifiedManifestSource(
       const isoItemOp = `${isoDirOp}/item`;
       const isoItemReal = join(isoDirReal, "item");
       await mkdir(isoDirOp, { recursive: false, mode: 0o700 });
+      if (onBeforeIsolateFile) {
+        try {
+          await onBeforeIsolateFile({
+            sourcePath: file.sourcePath,
+            isolatedPath: isoItemReal,
+            sourceIdentity: { dev: String(file.sourceDev), ino: String(file.sourceIno) },
+          });
+        } catch (cbErr) {
+          await rmdir(isoDirOp).catch(() => {});
+          throw cbErr;
+        }
+      }
+      if (shouldAbort?.()) {
+        await rmdir(isoDirOp).catch(() => {});
+        errors.push("Cleanup aborted before isolating source file");
+        break;
+      }
       let movedToIso = false;
       try {
         await rename(targetOpPath, isoItemOp);
@@ -2157,22 +2751,37 @@ export async function removeVerifiedManifestSource(
       }
 
       if (movedToIso) {
+        // Keep isolation directory pinned on Linux so verification and unlink operate on the pinned dirfd!
+        let isoDirFd: Awaited<ReturnType<typeof open>> | null = null;
+        let isoItemPinnedOp = isoItemReal;
         let verifiedMatch = false;
         try {
-          const isoSt = await statOptional(isoItemReal);
+          if (process.platform === "linux" && typeof constants.O_DIRECTORY === "number") {
+            const dirFlags =
+              constants.O_RDONLY |
+              constants.O_DIRECTORY |
+              (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+            isoDirFd = await open(isoDirOp, dirFlags);
+            if (typeof isoDirFd.fd === "number" && isoDirFd.fd >= 0) {
+              isoItemPinnedOp = `/proc/self/fd/${isoDirFd.fd}/item`;
+            }
+          }
+          const isoSt = await statOptional(isoItemPinnedOp);
           if (
             isoSt &&
             !isoSt.isSymbolicLink() &&
             isoSt.isFile() &&
             isoSt.dev === file.sourceDev &&
             isoSt.ino === file.sourceIno &&
-            Number(isoSt.size) === file.destSize
+            Number(isoSt.size) === file.destSize &&
+            formatRevision(isoSt) === file.sourceRevision
           ) {
-            const { sha256, stat: postHashStat } = await hashFileNoFollow(isoItemReal);
+            const { sha256, stat: postHashStat } = await hashFileNoFollow(isoItemPinnedOp);
             if (
               postHashStat.dev === file.sourceDev &&
               postHashStat.ino === file.sourceIno &&
               Number(postHashStat.size) === file.destSize &&
+              formatRevision(postHashStat) === file.sourceRevision &&
               sha256 === file.sha256
             ) {
               verifiedMatch = true;
@@ -2182,19 +2791,39 @@ export async function removeVerifiedManifestSource(
           verifiedMatch = false;
         }
 
-        if (verifiedMatch) {
-          await unlink(isoItemReal);
-          await rmdir(isoDirReal).catch(() => {});
-        } else {
-          // Content or identity differed (e.g. same-size timestamp-preserving edit or concurrent replacement)!
-          // Restore EXCLUSIVELY back to sourcePath; never clobber a competing file at sourcePath!
-          const restored = await rollbackBackupSafe(isoItemReal, file.sourcePath);
-          if (restored.restored) {
-            await rmdir(isoDirReal).catch(() => {});
+        // Recheck live authority/cancellation IMMEDIATELY BEFORE unlinking after hashing!
+        const abortedBeforeUnlink = Boolean(shouldAbort?.());
+        try {
+          if (verifiedMatch && !abortedBeforeUnlink) {
+            await unlink(isoItemPinnedOp);
+            if (isoDirFd) {
+              await isoDirFd.close().catch(() => {});
+              isoDirFd = null;
+            }
+            await rmdir(isoDirOp).catch(() => rmdir(isoDirReal).catch(() => {}));
           } else {
-            errors.push(`${label}: Modified candidate preserved in ${isoDirName}`);
+            if (isoDirFd) {
+              await isoDirFd.close().catch(() => {});
+              isoDirFd = null;
+            }
+            // Content, revision, identity differed OR authority revoked during hash: restore exclusively!
+            const restored = await rollbackBackupSafe(isoItemReal, file.sourcePath, {
+              dev: String(file.sourceDev),
+              ino: String(file.sourceIno),
+            });
+            if (restored.restored) {
+              await rmdir(isoDirOp).catch(() => rmdir(isoDirReal).catch(() => {}));
+            } else {
+              errors.push(`${label}: Modified or unrevoked candidate preserved in ${isoDirName}`);
+            }
+            preservedPaths.push(label);
+            if (abortedBeforeUnlink) {
+              errors.push("Cleanup aborted after write authority changed during verification");
+              break;
+            }
           }
-          preservedPaths.push(label);
+        } finally {
+          if (isoDirFd) await isoDirFd.close().catch(() => {});
         }
       }
     } catch (error) {
@@ -2274,128 +2903,40 @@ export async function removeVerifiedManifestSource(
   };
 }
 
-function unescapeMountinfoToken(token: string): string {
-  return token.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(Number.parseInt(oct, 8)));
-}
-
 /**
- * Reads Linux `/proc/self/mountinfo` to detect nested bind-mounts (directories AND files) that share `st_dev`.
- * When `options.required === true` on Linux, fails closed if `/proc/self/mountinfo` cannot be read.
+ * Publishes a staged symlink to `destPath` EXCLUSIVELY via OS-atomic `symlink(target, destPath)`
+ * (throws `EEXIST` if any entry exists at `destPath`, NEVER overwriting a competing entry!).
  */
-export async function readLinuxMountpoints(options: { required?: boolean } = {}): Promise<Set<string>> {
-  const result = new Set<string>();
-  if (process.platform !== "linux") return result;
+export async function publishSymlinkNoReplace(
+  stagedSymlinkPath: string,
+  destPath: string,
+  options: { removeSource?: boolean } = {},
+): Promise<PublishResult> {
+  const removeSource = options.removeSource !== false;
+  const target = await readlink(stagedSymlinkPath);
+  await symlink(target, destPath);
+  await syncDirectory(dirname(destPath)).catch(() => {});
+  if (!removeSource) return { sourceRemoved: false };
   try {
-    const raw = await readFile("/proc/self/mountinfo", "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const fields = line.split(" ");
-      if (fields.length >= 5 && fields[4]) {
-        result.add(resolve(unescapeMountinfoToken(fields[4])));
-      }
+    await unlink(stagedSymlinkPath);
+    await syncDirectory(dirname(stagedSymlinkPath)).catch(() => {});
+    return { sourceRemoved: true };
+  } catch (unlinkErr) {
+    if ((unlinkErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { sourceRemoved: true };
     }
-  } catch (error) {
-    if (options.required) {
-      throw new Error(
-        `Cannot determine Linux mount boundaries (/proc/self/mountinfo unreadable): ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    return {
+      sourceRemoved: false,
+      sourceCleanupError: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
+    };
   }
-  return result;
-}
-
-/**
- * Unlinks `targetPath` ONLY if its current OS identity `(dev, ino)` still matches the object
- * created by this operation, guaranteeing a competing file is never deleted on error.
- */
-export async function unlinkIfOwned(targetPath: string, expectedDev: bigint, expectedIno: bigint): Promise<void> {
-  try {
-    const current = await lstat(targetPath, { bigint: true });
-    if (expectedIno !== 0n) {
-      if (current.dev !== expectedDev || current.ino !== expectedIno) return;
-    } else if (!isInternalArtifactName(basename(targetPath))) {
-      return;
-    }
-    await unlink(targetPath);
-  } catch {
-    // Already removed or inaccessible.
-  }
-}
-
-/**
- * Bottom-up safe tree removal for owned staging/trash directories that NEVER follows symlinks,
- * NEVER crosses `st_dev` mount boundaries, NEVER descends into Linux mountpoints or bind-mounts
- * (INCLUDING at the top-level stage root itself!), and optionally verifies `expectedRootIdentity`.
- */
-export async function safeRemoveTree(
-  rootPath: string,
-  expectedDev?: bigint,
-  shouldAbort?: () => boolean,
-  expectedRootIdentity?: ObjectIdentity,
-): Promise<void> {
-  const rootStat = await statOptional(rootPath);
-  if (!rootStat) return;
-  if (expectedRootIdentity) {
-    if (
-      !hasUsableFileIdentity(expectedRootIdentity) ||
-      !hasUsableFileIdentity(rootStat) ||
-      String(rootStat.dev) !== expectedRootIdentity.dev ||
-      String(rootStat.ino) !== expectedRootIdentity.ino
-    ) {
-      throw new Error(`Refusing to remove unowned or substituted staging object: ${basename(rootPath)}`);
-    }
-  }
-  const rootMount = await checkIsMountpoint(rootPath);
-  if (rootMount.isMount) {
-    throw new Error(`Refusing to remove mountpoint at cleanup root: ${basename(rootPath)}`);
-  }
-  const dev = expectedDev ?? rootStat.dev;
-  const linuxMounts = await readLinuxMountpoints({ required: true });
-
-  const removeNode = async (current: string): Promise<void> => {
-    if (shouldAbort?.()) throw new Error("Operation cancelled");
-    const st = await statOptional(current);
-    if (!st) return;
-    if (st.dev !== dev) {
-      throw new Error(`Refusing to delete across mountpoint boundary: ${basename(current)}`);
-    }
-    const resolvedCur = resolve(current);
-    if (linuxMounts.has(resolvedCur)) {
-      throw new Error(`Refusing to delete mountpoint: ${basename(current)}`);
-    }
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      await unlink(current);
-      return;
-    }
-    const children = await readdir(current);
-    for (const child of children) {
-      await removeNode(join(current, child));
-    }
-    await rmdir(current);
-  };
-
-  await removeNode(rootPath);
-}
-
-/**
- * Ownership-verified recursive cleanup strictly for plugin-created temporary staging directories.
- * Refuses to delete unless `expectedIdentity` is usable and matches the live object on disk!
- */
-export async function removeOwnedStageTree(
-  stagePath: string,
-  expectedIdentity: ObjectIdentity | undefined,
-  shouldAbort?: () => boolean,
-): Promise<void> {
-  if (!hasUsableFileIdentity(expectedIdentity)) {
-    throw new Error(`Refusing to remove staging path without captured identity: ${basename(stagePath)}`);
-  }
-  await safeRemoveTree(stagePath, BigInt(expectedIdentity!.dev), shouldAbort, expectedIdentity);
 }
 
 /**
  * Moves a single regular file (or symlink) on the SAME volume WITHOUT EVER:
- * 1. Overwriting a competing entry at `destPath` (`link` is OS-atomic exclusive, `EEXIST` on conflict!), OR
- * 2. Unlinking a newly-saved competing file that took over `srcPath` between `link` and `unlink`!
+ * 1. Overwriting a competing entry at `destPath` (`link` is OS-atomic exclusive, `EEXIST` on conflict!),
+ * 2. Isolating/hiding a live source file on a volume that lacks hard-link support (`assertVolumeSupportsHardLinks` runs first!), OR
+ * 3. Unlinking a newly-saved competing file that took over `srcPath` between `link` and `unlink`!
  * Isolates `srcPath` inside an exclusive private `0700` `.fileport-iso-*` directory first (with optional
  * write-ahead journal callback BEFORE `rename`), verifies exact `(dev, ino)` & `expectedRev` inside isolation,
  * publishes exclusively to `destPath`, and cleans the isolated copy safely.
@@ -2409,6 +2950,12 @@ export async function moveFileSameVolumeIsolated(
     mode?: number;
     checkAuthority?: () => boolean;
     onBeforeIsolate?: (isolatedPath: string, srcIdentity: ObjectIdentity) => Promise<void>;
+    onUnrestoredDisplacement?: (info: {
+      backupPath: string;
+      actualIdentity?: ObjectIdentity;
+      reason: string;
+    }) => Promise<void>;
+    linkImpl?: (existingPath: string, newPath: string) => Promise<void>;
   } = {},
 ): Promise<PublishResult> {
   if (options.checkAuthority && !options.checkAuthority()) {
@@ -2424,7 +2971,17 @@ export async function moveFileSameVolumeIsolated(
     throw err;
   }
 
-  // Symlinks cannot always be hardlinked across platforms; check absence + isolate cleanly.
+  if (!preStat.isSymbolicLink()) {
+    const destParentStat = await lstat(dirname(destPath), { bigint: true });
+    if (preStat.dev !== destParentStat.dev) {
+      const exdev = new Error("Cross-device link not permitted") as NodeJS.ErrnoException;
+      exdev.code = "EXDEV";
+      throw exdev;
+    }
+    // Fail closed BEFORE isolating/hiding the live source file if the volume does not support hard links!
+    await assertVolumeSupportsHardLinks(dirname(destPath), options.linkImpl);
+  }
+
   const isoDir = join(dirname(srcPath), `${ISOLATE_PREFIX}${process.pid}-${randomCap().slice(0, 10)}`);
   const isoItem = join(isoDir, "item");
   await mkdir(isoDir, { recursive: false, mode: 0o700 });
@@ -2440,50 +2997,108 @@ export async function moveFileSameVolumeIsolated(
     }
     await rename(srcPath, isoItem);
     isolated = true;
+    await syncDirectory(dirname(srcPath)).catch(() => {});
 
-    const isoStat = await lstat(isoItem, { bigint: true });
-    const identityMismatch = String(isoStat.dev) !== srcIdentity.dev || String(isoStat.ino) !== srcIdentity.ino;
-    const revMismatch = Boolean(options.expectedRev && formatRevision(isoStat) !== options.expectedRev);
-    if (identityMismatch || revMismatch) {
-      await rollbackBackupSafe(isoItem, srcPath);
-      await rmdir(isoDir).catch(() => {});
+    let isoStat: BigIntStats | null = null;
+    let actualIsoIdentity: ObjectIdentity | undefined;
+    let postInspectErr: string | null = null;
+    try {
+      isoStat = await statOptional(isoItem);
+      if (isoStat && hasUsableFileIdentity(isoStat)) {
+        actualIsoIdentity = { dev: String(isoStat.dev), ino: String(isoStat.ino) };
+      }
+    } catch (inspectErr) {
+      postInspectErr = inspectErr instanceof Error ? inspectErr.message : String(inspectErr);
+    }
+
+    const identityMismatch =
+      !isoStat || String(isoStat.dev) !== srcIdentity.dev || String(isoStat.ino) !== srcIdentity.ino;
+    const revMismatch = Boolean(isoStat && options.expectedRev && formatRevision(isoStat) !== options.expectedRev);
+    if (postInspectErr || identityMismatch || revMismatch) {
+      const reason = postInspectErr
+        ? `Post-isolation inspection failed: ${postInspectErr}`
+        : "Source file changed concurrently during isolation";
+      const rb = await rollbackBackupSafe(isoItem, srcPath, actualIsoIdentity, options.linkImpl);
+      if (rb.restored) {
+        await syncDirectory(dirname(srcPath)).catch(() => {});
+        await rmdir(isoDir).catch(() => {});
+        isolated = false;
+        const err = new Error(reason) as NodeJS.ErrnoException;
+        err.code = "REVISION_MISMATCH";
+        throw err;
+      }
       isolated = false;
-      const err = new Error("Source file changed concurrently during isolation") as NodeJS.ErrnoException;
-      err.code = "REVISION_MISMATCH";
-      throw err;
+      const fullReason = `${reason} (restore blocked: ${rb.reason ?? "source path occupied"})`;
+      await options.onUnrestoredDisplacement?.({
+        backupPath: isoItem,
+        actualIdentity: actualIsoIdentity,
+        reason: fullReason,
+      });
+      throw new DisplacementUncertainError(fullReason, isoItem, actualIsoIdentity);
     }
 
     if (options.checkAuthority && !options.checkAuthority()) {
-      await rollbackBackupSafe(isoItem, srcPath, srcIdentity);
-      await rmdir(isoDir).catch(() => {});
+      const rb = await rollbackBackupSafe(isoItem, srcPath, actualIsoIdentity, options.linkImpl);
+      if (rb.restored) {
+        await syncDirectory(dirname(srcPath)).catch(() => {});
+        await rmdir(isoDir).catch(() => {});
+        isolated = false;
+        const err = new Error("Write access revoked before publishing moved file") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }
       isolated = false;
-      const err = new Error("Write access revoked before publishing moved file") as NodeJS.ErrnoException;
-      err.code = "EACCES";
-      throw err;
+      const fullReason = `Write access revoked before publishing moved file (restore blocked: ${rb.reason ?? "source path occupied"})`;
+      await options.onUnrestoredDisplacement?.({
+        backupPath: isoItem,
+        actualIdentity: actualIsoIdentity,
+        reason: fullReason,
+      });
+      throw new DisplacementUncertainError(fullReason, isoItem, actualIsoIdentity);
     }
 
-    if (isoStat.isSymbolicLink()) {
-      const target = await readlink(isoItem);
-      await symlink(target, destPath);
-      await unlink(isoItem).catch(() => {});
-      await rmdir(isoDir).catch(() => {});
+    if (isoStat!.isSymbolicLink()) {
+      const pubSym = await publishSymlinkNoReplace(isoItem, destPath, { removeSource: true });
       isolated = false;
-      return { sourceRemoved: true };
+      if (pubSym.sourceRemoved) {
+        await rmdir(isoDir).catch(() => {});
+      }
+      return pubSym;
     }
 
     const pub = await publishFileNoReplace(isoItem, destPath, {
       removeSource: true,
-      mode: options.mode ?? Number(isoStat.mode) & 0o777,
+      mode: options.mode ?? Number(isoStat!.mode) & 0o7777,
+      linkImpl: options.linkImpl,
     });
     isolated = false;
-    await rmdir(isoDir).catch(() => {});
+    if (pub.sourceRemoved) {
+      await rmdir(isoDir).catch(() => {});
+    }
     return pub;
   } catch (error) {
+    if (error instanceof DisplacementUncertainError) {
+      throw error;
+    }
     if (isolated) {
-      const restored = await rollbackBackupSafe(isoItem, srcPath);
+      const curIsoSt = await statOptional(isoItem);
+      const curIsoId =
+        curIsoSt && hasUsableFileIdentity(curIsoSt)
+          ? { dev: String(curIsoSt.dev), ino: String(curIsoSt.ino) }
+          : undefined;
+      const restored = await rollbackBackupSafe(isoItem, srcPath, curIsoId, options.linkImpl);
       if (restored.restored) {
+        await syncDirectory(dirname(srcPath)).catch(() => {});
         await rmdir(isoDir).catch(() => {});
+        throw error;
       }
+      const fullReason = `Failed to restore isolated source after error (${error instanceof Error ? error.message : String(error)}; restore blocked: ${restored.reason ?? "source path occupied"})`;
+      await options.onUnrestoredDisplacement?.({
+        backupPath: isoItem,
+        actualIdentity: curIsoId,
+        reason: fullReason,
+      });
+      throw new DisplacementUncertainError(fullReason, isoItem, curIsoId);
     } else {
       await rmdir(isoDir).catch(() => {});
     }
@@ -2501,14 +3116,17 @@ export async function moveFileSameVolumeIsolated(
 export async function publishFileNoReplace(
   srcPath: string,
   destPath: string,
-  options: { removeSource?: boolean; mode?: number } = {},
+  options: { removeSource?: boolean; mode?: number; linkImpl?: (existingPath: string, newPath: string) => Promise<void> } = {},
 ): Promise<PublishResult> {
   const removeSource = options.removeSource !== false;
+  const doLink = options.linkImpl ?? link;
   try {
-    await link(srcPath, destPath);
+    await doLink(srcPath, destPath);
+    await syncDirectory(dirname(destPath)).catch(() => {});
     if (!removeSource) return { sourceRemoved: false };
     try {
       await unlink(srcPath);
+      await syncDirectory(dirname(srcPath)).catch(() => {});
       return { sourceRemoved: true };
     } catch (unlinkErr) {
       if ((unlinkErr as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -2632,43 +3250,79 @@ export async function planDisplacedBackup(input: {
 
 /**
  * Step 2 of write-ahead verified displacement: executes `rename(destPath, backupPath)` AFTER the
- * caller durably recorded `plan.backupPath` & `plan.backupIdentity`, then re-verifies identity,
- * exact revision, and directory emptiness under the hidden backup name!
+ * caller durably recorded `plan.backupPath` & `plan.backupIdentity`, taking IMMEDIATE rollback
+ * responsibility from the successful rename onward!
+ * - If a competing editor replaced `destPath` between planning and rename, restores the ACTUAL
+ *   displaced object (by its actual `(dev, ino)` — never rejecting rollback on stale planned identity!).
+ * - If restoration is blocked or post-rename inspection fails, invokes `onUnrestoredDisplacement`
+ *   and throws `DisplacementUncertainError` so callers persist actual identity and return `indeterminate`.
  */
 export async function executeDisplacedBackupVerified(
   plan: PlannedBackup,
   assertAllowed?: () => void,
+  options: {
+    onUnrestoredDisplacement?: (info: {
+      backupPath: string;
+      actualIdentity?: ObjectIdentity;
+      reason: string;
+    }) => Promise<void>;
+    linkImpl?: (existingPath: string, newPath: string) => Promise<void>;
+  } = {},
 ): Promise<VerifiedBackupResult> {
   assertAllowed?.();
   await rename(plan.destPath, plan.backupPath);
+  await syncDirectory(dirname(plan.destPath)).catch(() => {});
 
-  const bakSt = await statOptional(plan.backupPath);
+  let actualBakSt: BigIntStats | null = null;
+  let actualIdentity: ObjectIdentity | undefined;
   let postMismatchReason: string | null = null;
-  if (!bakSt || String(bakSt.dev) !== plan.backupIdentity.dev || String(bakSt.ino) !== plan.backupIdentity.ino) {
-    postMismatchReason = "Displaced backup identity mismatch";
-  } else if (formatRevision(bakSt) !== plan.expectedRev && !bakSt.isDirectory()) {
-    postMismatchReason = "Displaced file was modified in-place during displacement";
-  } else if (bakSt.isDirectory() && plan.requireEmptyDir) {
-    const postChildren = await readdir(plan.backupPath);
-    if (postChildren.length > 0) {
-      postMismatchReason = "Displaced directory gained new children during displacement";
+  try {
+    actualBakSt = await statOptional(plan.backupPath);
+    if (actualBakSt && hasUsableFileIdentity(actualBakSt)) {
+      actualIdentity = { dev: String(actualBakSt.dev), ino: String(actualBakSt.ino) };
     }
+    if (!actualBakSt || String(actualBakSt.dev) !== plan.backupIdentity.dev || String(actualBakSt.ino) !== plan.backupIdentity.ino) {
+      postMismatchReason = "Displaced backup identity mismatch (destination replaced between plan and rename)";
+    } else if (formatRevision(actualBakSt) !== plan.expectedRev && !actualBakSt.isDirectory()) {
+      postMismatchReason = "Displaced file was modified in-place during displacement";
+    } else if (actualBakSt.isDirectory() && plan.requireEmptyDir) {
+      const postChildren = await readdir(plan.backupPath);
+      if (postChildren.length > 0) {
+        postMismatchReason = "Displaced directory gained new children during displacement";
+      }
+    }
+  } catch (inspectErr) {
+    postMismatchReason = `Post-displacement inspection failed: ${inspectErr instanceof Error ? inspectErr.message : String(inspectErr)}`;
   }
 
   if (postMismatchReason) {
-    await rollbackBackupSafe(plan.backupPath, plan.destPath, plan.backupIdentity);
-    const err = new Error(postMismatchReason) as NodeJS.ErrnoException;
-    err.code = "REVISION_MISMATCH";
-    throw err;
+    // Roll back using the ACTUAL displaced object's identity (so a competing editor's save is restored cleanly!).
+    const rb = await rollbackBackupSafe(plan.backupPath, plan.destPath, actualIdentity, options.linkImpl);
+    if (rb.restored) {
+      await syncDirectory(dirname(plan.destPath)).catch(() => {});
+      const err = new Error(postMismatchReason) as NodeJS.ErrnoException;
+      err.code = "REVISION_MISMATCH";
+      throw err;
+    }
+    await options.onUnrestoredDisplacement?.({
+      backupPath: plan.backupPath,
+      actualIdentity,
+      reason: `${postMismatchReason} (rollback blocked: ${rb.reason ?? "destination occupied"})`,
+    });
+    throw new DisplacementUncertainError(
+      `${postMismatchReason}; displaced object preserved at ${basename(plan.backupPath)}`,
+      plan.backupPath,
+      actualIdentity,
+    );
   }
 
   return {
     backupPath: plan.backupPath,
     backupIdentity: plan.backupIdentity,
-    expectedRev: formatRevision(bakSt!),
+    expectedRev: formatRevision(actualBakSt!),
     kind: plan.kind,
     backupKind: plan.backupKind,
-    originalMode: Number(bakSt!.mode) & 0o777,
+    originalMode: Number(actualBakSt!.mode) & 0o7777,
   };
 }
 
@@ -2685,22 +3339,34 @@ export async function createDisplacedBackupVerified(input: {
   requireEmptyDir?: boolean;
   assertAllowed?: () => void;
   onBeforeRename?: (plan: PlannedBackup) => Promise<void>;
+  onUnrestoredDisplacement?: (info: {
+    backupPath: string;
+    actualIdentity?: ObjectIdentity;
+    reason: string;
+  }) => Promise<void>;
+  linkImpl?: (existingPath: string, newPath: string) => Promise<void>;
 }): Promise<VerifiedBackupResult> {
   const plan = await planDisplacedBackup(input);
   if (input.onBeforeRename) {
     await input.onBeforeRename(plan);
   }
-  return executeDisplacedBackupVerified(plan, input.assertAllowed);
+  return executeDisplacedBackupVerified(plan, input.assertAllowed, {
+    onUnrestoredDisplacement: input.onUnrestoredDisplacement,
+    linkImpl: input.linkImpl,
+  });
 }
 
 /**
  * Safely disposes a displaced backup AFTER replacement succeeded:
  * - For directories that were verified empty: uses kernel `rmdir` ONLY (guaranteed to fail with
  *   `ENOTEMPTY` instead of recursively wiping any unexpected children!).
- * - For regular files: re-verifies `(dev, ino)` AND exact `expectedRev` before unlinking (preserving
- *   any concurrently modified backup!).
+ * - For regular files: re-verifies usable `(dev, ino)` AND exact `expectedRev` before unlinking (preserving
+ *   any concurrently modified backup or zero-inode object!).
  */
 export async function disposeVerifiedBackup(backup: VerifiedBackupResult): Promise<{ disposed: boolean; reason?: string }> {
+  if (!hasUsableFileIdentity(backup.backupIdentity)) {
+    return { disposed: false, reason: "Backup lacks usable non-zero file identity; preserved on disk" };
+  }
   const st = await statOptional(backup.backupPath);
   if (!st) return { disposed: true };
   if (String(st.dev) !== backup.backupIdentity.dev || String(st.ino) !== backup.backupIdentity.ino) {
@@ -2720,19 +3386,31 @@ export async function disposeVerifiedBackup(backup: VerifiedBackupResult): Promi
   if (formatRevision(st) !== backup.expectedRev) {
     return { disposed: false, reason: "Backup file revision changed before disposal; preserved on disk" };
   }
-  await unlinkIfOwned(backup.backupPath, BigInt(backup.backupIdentity.dev), BigInt(backup.backupIdentity.ino));
+  const res = await unlinkIfOwned(backup.backupPath, BigInt(backup.backupIdentity.dev), BigInt(backup.backupIdentity.ino));
+  if (!res.unlinked) {
+    return { disposed: false, reason: res.reason ?? "Backup file could not be safely unlinked; preserved on disk" };
+  }
   return { disposed: true };
 }
 
 /**
  * Publishes an ALREADY-COPIED disposable staging directory `srcDir` into `destDir` WITHOUT EVER
- * overwriting a competing entry (including a competing empty directory).
- * Callers moving a LIVE user source directory MUST use `publishLiveDirectoryNoReplace` instead!
+ * overwriting a competing entry (file, symlink, OR empty directory) at the root OR any child:
+ * - Regular files: exclusive `link` + `unlink` (records installed `(dev, ino)`).
+ * - Symlinks: exclusive `readlink` + `symlink` + identity-verified `unlinkIfOwned` (records installed `(dev, ino)`).
+ * - Subdirectories: native exclusive `rename` on Windows; recursive exclusive `publishDirectoryNoReplace` on POSIX!
+ * - Rollback verifies EVERY installed child's exact `(dev, ino)` before returning it, leaving any competing
+ *   replacement untouched and surfacing `partialDestinationLeft: true`!
  */
 export async function publishDirectoryNoReplace(
   srcDir: string,
   destDir: string,
-  options: { finalMode?: number; expectedSrcStat?: BigIntStats } = {},
+  options: {
+    finalMode?: number;
+    expectedSrcStat?: BigIntStats;
+    preserveAtime?: Date;
+    preserveMtime?: Date;
+  } = {},
 ): Promise<PublishResult> {
   const srcStat = options.expectedSrcStat ?? (await lstat(srcDir, { bigint: true }));
   if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
@@ -2745,11 +3423,11 @@ export async function publishDirectoryNoReplace(
     throw exdev;
   }
 
-  const targetMode = typeof options.finalMode === "number" ? options.finalMode & 0o777 : Number(srcStat.mode) & 0o777;
+  const targetMode = typeof options.finalMode === "number" ? options.finalMode & 0o7777 : Number(srcStat.mode) & 0o7777;
   // OS-atomic exclusive directory creation — fails with EEXIST if ANY file, symlink, or empty dir exists!
   await mkdir(destDir, { recursive: false, mode: 0o700 });
 
-  const movedChildren: Array<{ name: string; kind: "dir" | "symlink" | "file" }> = [];
+  const installedChildren: Array<{ name: string; kind: "dir" | "symlink" | "file"; installedId: ObjectIdentity }> = [];
   const sourceCleanupErrors: string[] = [];
 
   try {
@@ -2759,49 +3437,117 @@ export async function publishDirectoryNoReplace(
       const dstChild = join(destDir, child);
       const childStat = await lstat(srcChild, { bigint: true });
       if (childStat.isDirectory()) {
-        await rename(srcChild, dstChild);
-        movedChildren.push({ name: child, kind: "dir" });
+        if (process.platform === "win32") {
+          // Windows MoveFileExW on directories is natively exclusive (never overwrites files or dirs).
+          await rename(srcChild, dstChild);
+          installedChildren.push({
+            name: child,
+            kind: "dir",
+            installedId: { dev: String(childStat.dev), ino: String(childStat.ino) },
+          });
+        } else {
+          const subPub = await publishDirectoryNoReplace(srcChild, dstChild, {
+            finalMode: Number(childStat.mode) & 0o7777,
+            expectedSrcStat: childStat,
+            preserveAtime: childStat.atime,
+            preserveMtime: childStat.mtime,
+          });
+          const dstSubSt = await lstat(dstChild, { bigint: true });
+          installedChildren.push({
+            name: child,
+            kind: "dir",
+            installedId: { dev: String(dstSubSt.dev), ino: String(dstSubSt.ino) },
+          });
+          if (subPub.partialDestinationLeft) {
+            throw new Error(subPub.sourceCleanupError ?? `Partial subdirectory publish for ${child}`);
+          }
+          if (!subPub.sourceRemoved && subPub.sourceCleanupError) {
+            sourceCleanupErrors.push(`${child}: ${subPub.sourceCleanupError}`);
+          }
+        }
       } else if (childStat.isSymbolicLink()) {
-        await rename(srcChild, dstChild);
-        movedChildren.push({ name: child, kind: "symlink" });
+        // OS-atomic exclusive symlink creation (NEVER overwrite-capable rename on POSIX!).
+        const pubSym = await publishSymlinkNoReplace(srcChild, dstChild);
+        const dstSymSt = await lstat(dstChild, { bigint: true });
+        installedChildren.push({
+          name: child,
+          kind: "symlink",
+          installedId: { dev: String(dstSymSt.dev), ino: String(dstSymSt.ino) },
+        });
+        if (!pubSym.sourceRemoved && pubSym.sourceCleanupError) {
+          sourceCleanupErrors.push(`${child}: ${pubSym.sourceCleanupError}`);
+        }
       } else {
         const pub = await publishFileNoReplace(srcChild, dstChild, {
           removeSource: true,
-          mode: Number(childStat.mode) & 0o777,
+          mode: Number(childStat.mode) & 0o7777,
+        });
+        installedChildren.push({
+          name: child,
+          kind: "file",
+          installedId: { dev: String(childStat.dev), ino: String(childStat.ino) },
         });
         if (!pub.sourceRemoved && pub.sourceCleanupError) {
           sourceCleanupErrors.push(`${child}: ${pub.sourceCleanupError}`);
         }
-        movedChildren.push({ name: child, kind: "file" });
       }
     }
 
     if (process.platform !== "win32") {
       await chmod(destDir, targetMode);
       const postModeStat = await lstat(destDir);
-      if ((postModeStat.mode & 0o777) !== targetMode) {
+      if ((postModeStat.mode & 0o777) !== (targetMode & 0o777)) {
         throw new Error(`Failed to preserve directory permissions on ${basename(destDir)}`);
       }
     }
+    if (options.preserveAtime && options.preserveMtime) {
+      await utimes(destDir, options.preserveAtime, options.preserveMtime).catch(() => {});
+    }
+    await syncDirectory(destDir).catch(() => {});
+    await syncDirectory(dirname(destDir)).catch(() => {});
   } catch (error) {
-    // Only remove destDir via rmdir if ALL moved children returned safely (NEVER rm -rf a partially populated dir!).
+    // Identity-verified rollback: ONLY return a child if its current `(dev, ino)` STILL matches what
+    // we installed (NEVER pull a competing replacement child into disposable staging!).
     let allReturned = true;
-    for (let i = movedChildren.length - 1; i >= 0; i -= 1) {
-      const item = movedChildren[i];
+    const unreturned: string[] = [];
+    for (let i = installedChildren.length - 1; i >= 0; i -= 1) {
+      const item = installedChildren[i];
       const srcChild = join(srcDir, item.name);
       const dstChild = join(destDir, item.name);
-      if (!(await statOptional(srcChild))) {
-        try {
-          if (item.kind === "dir" || item.kind === "symlink") {
-            await rename(dstChild, srcChild);
-          } else {
-            await publishFileNoReplace(dstChild, srcChild, { removeSource: true });
-          }
-        } catch {
-          allReturned = false;
-        }
-      } else {
+      const curDst = await statOptional(dstChild);
+      const curSrc = await statOptional(srcChild);
+      if (
+        !curDst ||
+        curSrc ||
+        !hasUsableFileIdentity(item.installedId) ||
+        String(curDst.dev) !== item.installedId.dev ||
+        String(curDst.ino) !== item.installedId.ino
+      ) {
         allReturned = false;
+        unreturned.push(item.name);
+        continue;
+      }
+      try {
+        if (item.kind === "file") {
+          await publishFileNoReplace(dstChild, srcChild, { removeSource: true });
+        } else if (item.kind === "symlink") {
+          await publishSymlinkNoReplace(dstChild, srcChild);
+        } else if (process.platform === "win32") {
+          await rename(dstChild, srcChild);
+        } else {
+          // On POSIX, only return a subdirectory if it is still empty; leave populated/modified subdirs untouched!
+          const subKids = await readdir(dstChild).catch(() => null);
+          if (subKids && subKids.length === 0) {
+            await mkdir(srcChild, { recursive: false, mode: 0o700 });
+            await rmdir(dstChild);
+          } else {
+            allReturned = false;
+            unreturned.push(item.name);
+          }
+        }
+      } catch {
+        allReturned = false;
+        unreturned.push(item.name);
       }
     }
     if (allReturned) {
@@ -2810,10 +3556,11 @@ export async function publishDirectoryNoReplace(
         throw error;
       }
     }
+    const detail = unreturned.length > 0 ? ` (retained entries: ${unreturned.slice(0, 5).join(", ")})` : "";
     return {
       sourceRemoved: false,
       partialDestinationLeft: true,
-      sourceCleanupError: error instanceof Error ? error.message : String(error),
+      sourceCleanupError: `${error instanceof Error ? error.message : String(error)}${detail}`,
     };
   }
 
@@ -2841,6 +3588,7 @@ export async function rollbackBackupSafe(
   backupPath: string,
   destPath: string,
   expectedBackupIdentity?: ObjectIdentity,
+  linkImpl?: (existingPath: string, newPath: string) => Promise<void>,
 ): Promise<{ restored: boolean; retainedBackupPath?: string; reason?: string }> {
   const bakStat = await statOptional(backupPath);
   if (!bakStat) {
@@ -2877,9 +3625,16 @@ export async function rollbackBackupSafe(
       // On POSIX, ordinary rename(nonEmptyDir, destPath) can overwrite a competing empty directory; retain backup!
       return { restored: false, retainedBackupPath: backupPath, reason: "posix_non_empty_dir_retained" };
     }
+    if (bakStat.isSymbolicLink()) {
+      const pubSym = await publishSymlinkNoReplace(backupPath, destPath);
+      return pubSym.sourceRemoved
+        ? { restored: true }
+        : { restored: true, retainedBackupPath: backupPath, reason: pubSym.sourceCleanupError };
+    }
     const pub = await publishFileNoReplace(backupPath, destPath, {
       removeSource: true,
-      mode: Number(bakStat.mode) & 0o777,
+      mode: Number(bakStat.mode) & 0o7777,
+      linkImpl,
     });
     if (!pub.sourceRemoved && pub.sourceCleanupError) {
       return { restored: true, retainedBackupPath: backupPath, reason: pub.sourceCleanupError };
@@ -2908,7 +3663,7 @@ export async function copySingleFileAtomic(
   mode = 0o644,
   options: { allowReplace?: boolean; expectedSrcStat?: BigIntStats } = {},
 ): Promise<{ sourcePreRev: string; sourcePostRev: string; size: number; sha256: string; destDev: bigint; destIno: bigint }> {
-  const effectiveMode = typeof mode === "number" ? mode & 0o777 : 0o644;
+  const effectiveMode = typeof mode === "number" ? mode & 0o7777 : 0o644;
   const tmpPath = join(dirname(destPath), `.fileport-copy-${process.pid}-${randomCap().slice(0, 12)}`);
   const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
   const reader = await open(srcPath, readFlags);
@@ -2959,18 +3714,20 @@ export async function copySingleFileAtomic(
     if (process.platform !== "win32") {
       await writer.chmod(effectiveMode);
       const postModeStat = await writer.stat();
-      if ((postModeStat.mode & 0o777) !== effectiveMode) {
+      if ((postModeStat.mode & 0o777) !== (effectiveMode & 0o777)) {
         throw new Error(
-          `Failed to preserve file permissions on ${basename(destPath)} (expected ${effectiveMode.toString(8)}, got ${(postModeStat.mode & 0o777).toString(8)})`,
+          `Failed to preserve file permissions on ${basename(destPath)} (expected ${(effectiveMode & 0o777).toString(8)}, got ${(postModeStat.mode & 0o777).toString(8)})`,
         );
       }
     }
+    await writer.utimes(postReaderStat.atime, postReaderStat.mtime).catch(() => {});
     await writer.sync();
     await writer.close();
     writer = null;
 
     if (options.allowReplace) {
       await rename(tmpPath, destPath);
+      await syncDirectory(dirname(destPath)).catch(() => {});
     } else {
       const pub = await publishFileNoReplace(tmpPath, destPath, { removeSource: true, mode: effectiveMode });
       if (!pub.sourceRemoved && tmpIdentity) {

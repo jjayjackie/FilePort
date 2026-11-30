@@ -5,8 +5,10 @@ import {
   type HostCapabilities,
   type HostOs,
   type HostSettings,
+  type MutationConflict,
   type OperationReceipt,
   type ResourceLimits,
+  type TrashItem,
 } from "../shared/schemas";
 import {
   createDefaultLaunchEnv,
@@ -15,12 +17,11 @@ import {
 } from "./desktop/launch";
 import { MountMappingStore } from "./desktop/mappings";
 import { MountDiscoveryService, type MountDiscoveryFn, type OsTopologyFn } from "./desktop/mounts/index";
-import { DesktopPairingService } from "./desktop/pairing";
 import { DesktopActionResolver } from "./desktop/resolve";
 import { FilesystemService, statOptional } from "./filesystem";
 import { JobManager } from "./jobs";
 import { OperationJournal } from "./journal";
-import { RootManager } from "./roots";
+import { RootManager, type SessionRecord } from "./roots";
 import {
   ensurePrivateDir,
   loadOrCreateHostInstanceId,
@@ -51,7 +52,6 @@ export class FilePortService {
   readonly trash: TrashService;
   readonly transfers: TransferManager;
   readonly jobs: JobManager;
-  readonly pairing: DesktopPairingService;
   readonly mappings: MountMappingStore;
   readonly mountDiscovery: MountDiscoveryService;
   readonly desktopResolver: DesktopActionResolver;
@@ -71,19 +71,12 @@ export class FilePortService {
     this.launchEnv = options.launchEnv ?? createDefaultLaunchEnv();
     this.rpcMutationDeadlineMs = options.rpcMutationDeadlineMs ?? DEFAULT_RPC_MUTATION_DEADLINE_MS;
 
-    const getHostInstanceId = () => this.getHostInstanceId();
-
     this.journal = new OperationJournal(this.dataDir);
     this.roots = new RootManager(this.dataDir, this.getHostSettings);
     this.fs = new FilesystemService(this.roots, this.journal, this.getHostSettings);
     this.trash = new TrashService(this.dataDir, this.roots, this.fs, this.journal);
     this.transfers = new TransferManager(this.dataDir, this.roots, this.fs, this.journal, this.getHostSettings);
     this.jobs = new JobManager(this.roots, this.fs, this.transfers, this.getHostSettings, this.journal);
-    this.pairing = new DesktopPairingService(
-      this.dataDir,
-      getHostInstanceId,
-      () => this.launchEnv.hasGuiSession(),
-    );
     this.mappings = new MountMappingStore(this.dataDir, this.launchEnv.platform);
     this.mountDiscovery = new MountDiscoveryService(options.mountDiscover, options.mountTopology);
     this.desktopResolver = new DesktopActionResolver(
@@ -117,7 +110,6 @@ export class FilePortService {
         await this.roots.ensureInitialized();
         await this.trash.ensureLoaded();
         await this.transfers.startupCleanup();
-        await this.pairing.ensureLoaded();
         await this.mappings.ensureLoaded();
       })().catch((err) => {
         this.initPromise = null;
@@ -180,6 +172,25 @@ export class FilePortService {
     };
   }
 
+  private async sanitizeConflictForSession(
+    session: SessionRecord,
+    conflict: MutationConflict,
+  ): Promise<MutationConflict> {
+    if (!conflict.existingEntry) return conflict;
+    const conflictPath = conflict.existingEntry.displayPath;
+    const authRoot = this.roots.findAuthorizingRoot(session, conflictPath);
+    const st = authRoot ? await statOptional(conflictPath).catch(() => null) : null;
+    if (authRoot && st) {
+      return {
+        ...conflict,
+        existingEntry: await this.fs.buildEntry(session, authRoot.rootId, conflictPath, st),
+      };
+    }
+    const nextConflict = { ...conflict };
+    delete nextConflict.existingEntry;
+    return nextConflict;
+  }
+
   /**
    * Workspace-scoped `op.status` lookup that prevents cross-workspace leakage and rebuilds (or omits)
    * entry capabilities strictly according to the requesting session's CURRENT root grants!
@@ -187,7 +198,12 @@ export class FilePortService {
   async getOperationStatus(
     sessionId: string,
     op: string,
-  ): Promise<{ found: boolean; receipt?: OperationReceipt }> {
+  ): Promise<{
+    found: boolean;
+    receipt?: OperationReceipt;
+    trashPut?: { trashed: TrashItem[]; conflicts: MutationConflict[] };
+    trashPurge?: { purgedCount: number; reclaimedBytes: number; hasMore?: boolean; remainingCount?: number };
+  }> {
     await this.init();
     const session = this.roots.requireSession(sessionId);
     const looked = await this.journal.lookupStatusForWorkspace(op, session.workspaceGrant.canonicalPath);
@@ -211,7 +227,6 @@ export class FilePortService {
     }
 
     const baseReceipt: OperationReceipt = { ...looked.receipt };
-    // Never return persisted stale entry capabilities verbatim — authorize & rebuild for THIS session!
     const targetPath = baseReceipt.entry?.displayPath ?? looked.targetPath;
     if (baseReceipt.entry) {
       delete baseReceipt.entry;
@@ -225,22 +240,29 @@ export class FilePortService {
         }
       }
     }
-    if (baseReceipt.conflict?.existingEntry) {
-      const conflictPath = baseReceipt.conflict.existingEntry.displayPath;
-      const authRoot = this.roots.findAuthorizingRoot(session, conflictPath);
-      const st = authRoot ? await statOptional(conflictPath).catch(() => null) : null;
-      if (authRoot && st) {
-        baseReceipt.conflict = {
-          ...baseReceipt.conflict,
-          existingEntry: await this.fs.buildEntry(session, authRoot.rootId, conflictPath, st),
-        };
-      } else {
-        const nextConflict = { ...baseReceipt.conflict };
-        delete nextConflict.existingEntry;
-        baseReceipt.conflict = nextConflict;
-      }
+    if (baseReceipt.conflict) {
+      baseReceipt.conflict = await this.sanitizeConflictForSession(session, baseReceipt.conflict);
     }
-    return { found: true, receipt: baseReceipt };
+    if (baseReceipt.warnings && baseReceipt.warnings.length > 0) {
+      baseReceipt.warnings = await Promise.all(
+        baseReceipt.warnings.map((w) => this.sanitizeConflictForSession(session, w)),
+      );
+    }
+    let sanitizedTrashPut = looked.resultData?.trashPut;
+    if (sanitizedTrashPut && sanitizedTrashPut.conflicts.length > 0) {
+      sanitizedTrashPut = {
+        ...sanitizedTrashPut,
+        conflicts: await Promise.all(
+          sanitizedTrashPut.conflicts.map((c) => this.sanitizeConflictForSession(session, c)),
+        ),
+      };
+    }
+    return {
+      found: true,
+      receipt: baseReceipt,
+      ...(sanitizedTrashPut ? { trashPut: sanitizedTrashPut } : {}),
+      ...(looked.resultData?.trashPurge ? { trashPurge: looked.resultData.trashPurge } : {}),
+    };
   }
 
   /**
@@ -313,6 +335,7 @@ export class FilePortService {
   async dispose(): Promise<void> {
     this.jobs.dispose();
     await this.transfers.dispose();
+    this.journal.dispose();
     this.roots.dispose();
   }
 }

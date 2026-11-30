@@ -304,22 +304,12 @@ export type MountMapping = z.infer<typeof MountMappingSchema>;
 
 export const DesktopActionKindSchema = z.enum([
   "reveal",
+  "open-default",
   "open-containing-folder",
   "open-native-terminal",
   "open-ssh-terminal",
 ]);
 export type DesktopActionKind = z.infer<typeof DesktopActionKindSchema>;
-
-export const DesktopProofSchema = z.strictObject({
-  deviceId: z.string().min(8).max(128),
-  hostInstanceId: CapSchema,
-  epoch: z.number().int().nonnegative(),
-  timestamp: z.number().int().positive(),
-  nonce: z.string().regex(/^[0-9a-f]{32}$/),
-  requestHash: CapSchema,
-  signature: CapSchema,
-});
-export type DesktopProof = z.infer<typeof DesktopProofSchema>;
 
 export const DesktopCandidateSchema = z.strictObject({
   source: z.enum(["mapping", "auto-mount"]),
@@ -343,6 +333,17 @@ export const DesktopResolveResultSchema = z.strictObject({
   availableTerminals: z.array(z.string().min(1).max(64)),
 });
 export type DesktopResolveResult = z.infer<typeof DesktopResolveResultSchema>;
+
+export const DesktopExecuteResultSchema = z.strictObject({
+  status: z.enum(["launched", "ambiguous", "unbound", "mount_offline", "unavailable"]),
+  effectiveAction: DesktopActionKindSchema.nullable(),
+  targetLabel: z.string().max(128).nullable(),
+  resolvedLocalPath: PathStringSchema.nullable(),
+  detail: z.string().max(512).nullable(),
+  reason: z.string().max(512).nullable(),
+  candidates: z.array(DesktopCandidateSchema),
+});
+export type DesktopExecuteResult = z.infer<typeof DesktopExecuteResultSchema>;
 
 export const Base64PayloadSchema = z.string().max(BASE64_MAX_CHARS);
 
