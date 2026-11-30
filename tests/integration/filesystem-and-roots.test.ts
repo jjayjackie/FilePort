@@ -1516,7 +1516,7 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       await mkdir(unownedStageDir);
       await assert.rejects(
         () => removeOwnedStageTree(unownedStageDir, { dev: "999999", ino: "999999" }),
-        /identity|mismatch|changed/i,
+        /unowned|substituted|identity|mismatch|changed/i,
       );
       assert.equal(await stat(unownedStageDir).then(() => true, () => false), true);
       await rm(unownedStageDir, { recursive: true, force: true });
@@ -1590,17 +1590,15 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       //      is DENIED trash.restore (even into wsDir!), and previewPurge excludes it!
       const trashAfterRevoke = await svc.trash.list({ session: sA.session, limit: 100 });
       assert.ok(trashAfterRevoke.items.some((i) => i.trashId === extTrashId));
-      await assert.rejects(
-        () =>
-          svc.trash.restore({
-            session: sA.session,
-            trashId: extTrashId,
-            destination: sA.initialDir.dir,
-            policy: "fail",
-            op: randomUUID(),
-          }),
-        /write access|revoked|authorized/i,
-      );
+      const deniedExtRestore = await svc.trash.restore({
+        session: sA.session,
+        trashId: extTrashId,
+        destination: sA.initialDir.dir,
+        policy: "fail",
+        op: randomUUID(),
+      });
+      assert.equal(deniedExtRestore.status, "conflict");
+      assert.equal(deniedExtRestore.conflict?.code, "boundary_denied");
       const previewOnlyExt = await svc.trash.previewPurge({
         session: sA.session,
         trashIds: [extTrashId],
