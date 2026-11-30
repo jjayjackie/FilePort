@@ -989,7 +989,7 @@ export class TransferManager {
     let localTmpId: { dev: bigint; ino: bigint } | null = null;
     let filesystemPublished = false;
     let committedPublishedPath: string | null = null;
-    let activeReplaceBackup: VerifiedBackupResult | null = null;
+    const replaceRollbackState: { backup: VerifiedBackupResult | null } = { backup: null };
 
     const cleanupLocalTmp = async () => {
       if (localWriter) {
@@ -1345,7 +1345,7 @@ export class TransferManager {
               throw dispErr;
             }
             // Take immediate rollback ownership BEFORE any subsequent journal write or publish attempt!
-            activeReplaceBackup = verifiedBackup;
+            replaceRollbackState.backup = verifiedBackup;
 
             await this.journal.updateIntentEvidence(input.op, {
               phase: "publishing",
@@ -1370,7 +1370,7 @@ export class TransferManager {
                 mode: existingMode,
               });
               filesystemPublished = true;
-              activeReplaceBackup = null;
+              replaceRollbackState.backup = null;
               committedPublishedPath = desiredPath;
               if (!pub.sourceRemoved) {
                 await unlinkIfOwned(stagePathToPublish, stageIdToPublish.dev, stageIdToPublish.ino);
@@ -1380,7 +1380,7 @@ export class TransferManager {
               if (code === "EEXIST" || code === "EOPNOTSUPP" || code === "ENOTSUP") {
                 const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
                 if (rb.restored) {
-                  activeReplaceBackup = null;
+                  replaceRollbackState.backup = null;
                 }
                 await cleanupLocalTmp();
                 await this.cleanupUploadLease(lease, rb.restored ? "conflict" : "indeterminate");
@@ -1419,7 +1419,7 @@ export class TransferManager {
               }
               const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
               if (rb.restored) {
-                activeReplaceBackup = null;
+                replaceRollbackState.backup = null;
               }
               throw pubErr;
             }
@@ -1824,12 +1824,13 @@ export class TransferManager {
         await this.persistStageManifest(true);
         return indeterminate;
       }
-      if (activeReplaceBackup) {
-        const rb = await rollbackBackupSafe(activeReplaceBackup.backupPath, desiredPath, activeReplaceBackup.backupIdentity);
+      const pendingBackup = replaceRollbackState.backup;
+      if (pendingBackup) {
+        const rb = await rollbackBackupSafe(pendingBackup.backupPath, desiredPath, pendingBackup.backupIdentity);
         if (rb.restored) {
-          activeReplaceBackup = null;
+          replaceRollbackState.backup = null;
         } else {
-          const retainedName = basename(activeReplaceBackup.backupPath);
+          const retainedName = basename(pendingBackup.backupPath);
           const warning = makeConflict({
             code: "partial_cleanup",
             message: `Replace upload failed and displaced backup could not be restored automatically; preserved on disk as ${retainedName}`,
