@@ -64,9 +64,9 @@ import {
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
 import { FileCompareModal } from "./editor";
-import { resolveUnifiedDesktopBridge } from "./local-desktop";
+import { autoMaterializeMountMappings, resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
-import { useTransferQueue } from "./transfers";
+import { executeCrossHostEntryTransfer, useTransferQueue } from "./transfers";
 import {
   Badge,
   Banner,
@@ -84,21 +84,32 @@ import {
   attachPanelContextMenuGuard,
   attachRowWebHandlers,
   attachTreeKeyboardHandler,
+  canDropInternalPayload,
   detectClientMacLike,
+  findDesktopHostBridgeById,
+  getSharedFileClipboard,
   isWebPlatform,
+  notifyWorkspaceFsMutated,
   pickLocalFiles,
   readStoredJson,
+  rememberHostCapabilitiesMeta,
+  setSharedFileClipboard,
+  subscribeSharedFileClipboard,
+  subscribeWorkspaceFsMutated,
   toContainerRelativeCoords,
   triggerNativeFileAnchorClick,
   writeStoredJson,
   type DroppedUploadItem,
+  type InternalDragPayload,
   type RegisteredDesktopHostBridge,
+  type SharedFileClipboardState,
 } from "./web";
 
-interface ClipboardState {
-  mode: "copy" | "cut";
-  hostId: string;
-  entries: FileEntry[];
+const PARENT_DROP_TARGET_ID = "__fileport_parent_drop__";
+
+function normalizePathForCompare(raw: string): string {
+  const trimmed = raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  return trimmed.length > 0 ? trimmed : "/";
 }
 
 interface ParentGrantPrompt {
@@ -293,6 +304,69 @@ function InlineNameRow({
   );
 }
 
+function UpDropRow({
+  label,
+  lockedLabel,
+  locked,
+  compact,
+  dropHovered,
+  theme,
+  onPress,
+  onDragHoverChange,
+  canAcceptInternalDrop,
+}: {
+  label: string;
+  lockedLabel: string;
+  locked: boolean;
+  compact: boolean;
+  dropHovered: boolean;
+  theme: PluginWorkspacePanelProps["theme"];
+  onPress(): void;
+  onDragHoverChange?(hovered: boolean): void;
+  canAcceptInternalDrop?(payload: InternalDragPayload): boolean;
+}) {
+  const c = theme.colors;
+  const tx = useText(theme);
+  const rowRef = useRef<unknown>(null);
+  const handlersRef = useRef({ onDragHoverChange, canAcceptInternalDrop });
+  handlersRef.current = { onDragHoverChange, canAcceptInternalDrop };
+  const hasDrop = Boolean(onDragHoverChange);
+
+  useEffect(() => {
+    if (!hasDrop) return () => {};
+    return attachRowWebHandlers(rowRef.current, {
+      onDragHoverChange: (hovered) => handlersRef.current.onDragHoverChange?.(hovered),
+      canAcceptInternalDrop: (payload) => handlersRef.current.canAcceptInternalDrop?.(payload) ?? true,
+    });
+  }, [hasDrop]);
+
+  return (
+    <View ref={rowRef as never}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          height: compact ? 38 : 26,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 10,
+          gap: 7,
+          borderLeftWidth: 2,
+          borderLeftColor: dropHovered ? c.accent : "transparent",
+          backgroundColor: dropHovered ? c.surface2 : pressed ? c.surface1 : "transparent",
+          borderBottomWidth: 1,
+          borderBottomColor: c.border,
+        })}
+      >
+        <Icon name="CornerLeftUp" size={13} color={c.accent} />
+        <Text style={[tx.body, { color: c.foregroundMuted, fontWeight: "600" }]}>{label}</Text>
+        {locked ? <Badge theme={theme} label={lockedLabel} icon="Lock" tone="warning" /> : null}
+      </Pressable>
+    </View>
+  );
+}
+
 function TreeRow({
   entry,
   depth,
@@ -310,6 +384,8 @@ function TreeRow({
   onActivate,
   onOpenMenuAt,
   onDragHoverChange,
+  getDragPayload,
+  canAcceptInternalDrop,
 }: {
   entry: FileEntry;
   depth: number;
@@ -327,23 +403,50 @@ function TreeRow({
   onActivate(): void;
   onOpenMenuAt(coords?: { x: number; y: number }): void;
   onDragHoverChange?(hovered: boolean): void;
+  getDragPayload?(): InternalDragPayload | null;
+  canAcceptInternalDrop?(payload: InternalDragPayload): boolean;
 }) {
   const c = theme.colors;
   const tx = useText(theme);
   const rowRef = useRef<unknown>(null);
   const lastTapRef = useRef<number>(0);
   const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  const handlersRef = useRef({
+    onSelect,
+    onOpenMenuAt,
+    onDragHoverChange,
+    getDragPayload,
+    canAcceptInternalDrop,
+  });
+  handlersRef.current = {
+    onSelect,
+    onOpenMenuAt,
+    onDragHoverChange,
+    getDragPayload,
+    canAcceptInternalDrop,
+  };
+  const isDraggable = Boolean(getDragPayload);
+  const isDropTarget = Boolean(onDragHoverChange);
 
   useEffect(() => {
     return attachRowWebHandlers(rowRef.current, {
       onContextMenu: (coords) => {
-        onSelect();
-        onOpenMenuAt(coords);
+        handlersRef.current.onSelect();
+        handlersRef.current.onOpenMenuAt(coords);
       },
-      onDragHoverChange,
+      onDragHoverChange: isDropTarget
+        ? (isHovered) => handlersRef.current.onDragHoverChange?.(isHovered)
+        : undefined,
       onHoverChange: setHovered,
+      getDragPayload: isDraggable ? () => handlersRef.current.getDragPayload?.() ?? null : undefined,
+      onDragStateChange: isDraggable ? setDragging : undefined,
+      canAcceptInternalDrop: isDropTarget
+        ? (payload) => handlersRef.current.canAcceptInternalDrop?.(payload) ?? true
+        : undefined,
     });
-  }, [onDragHoverChange, onOpenMenuAt, onSelect]);
+  }, [isDraggable, isDropTarget]);
 
   const handlePress = () => {
     const now = Date.now();
@@ -382,6 +485,7 @@ function TreeRow({
           paddingLeft: 6 + depth * 14,
           paddingRight: 8,
           gap: 5,
+          opacity: dragging ? 0.55 : 1,
           borderLeftWidth: 2,
           borderLeftColor: dropHovered || selected ? c.accent : "transparent",
           backgroundColor: dropHovered
@@ -533,6 +637,8 @@ export function FilePortPanel({
   const currentDirPathRef = useRef<string | null>(null);
   const currentDirCapRef = useRef<string | null>(null);
   const uploadRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextSelfMutatedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -541,6 +647,10 @@ export function FilePortPanel({
       if (uploadRefreshTimerRef.current) {
         clearTimeout(uploadRefreshTimerRef.current);
         uploadRefreshTimerRef.current = null;
+      }
+      if (autoExpandTimerRef.current) {
+        clearTimeout(autoExpandTimerRef.current);
+        autoExpandTimerRef.current = null;
       }
     };
   }, []);
@@ -611,7 +721,8 @@ export function FilePortPanel({
   const [deletingPermanent, setDeletingPermanent] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [transfersOpen, setTransfersOpen] = useState(false);
-  const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
+  const [clipboard, setClipboardState] = useState<SharedFileClipboardState | null>(() => getSharedFileClipboard());
+  useEffect(() => subscribeSharedFileClipboard(() => setClipboardState(getSharedFileClipboard())), []);
   const [dragActive, setDragActive] = useState(false);
   const [hoveredDropDir, setHoveredDropDir] = useState<DropTargetDir | null>(null);
   const hoveredDropDirRef = useRef<DropTargetDir | null>(null);
@@ -619,6 +730,7 @@ export function FilePortPanel({
 
   // Inline quick-bind / disambiguation for unmounted, offline, or editable SSH mounts (never switches screens!)
   const [remoteDesktopBridge, setRemoteDesktopBridge] = useState<RegisteredDesktopHostBridge | null>(null);
+  const [remoteSshHint, setRemoteSshHint] = useState<string | undefined>(undefined);
   const [quickBindState, setQuickBindState] = useState<{
     bridge: RegisteredDesktopHostBridge;
     remotePrefix: string;
@@ -877,6 +989,15 @@ export function FilePortPanel({
         setWorkspaceRoot(opened.workspaceRoot);
         setRoots(opened.roots);
         setCapabilities(opened.capabilities);
+        rememberHostCapabilitiesMeta({
+          hostId: host.id,
+          label: host.label,
+          homePath: opened.capabilities.homePath,
+          hostname: opened.capabilities.hostname,
+          os: opened.capabilities.os,
+          pathFlavor: opened.capabilities.pathFlavor,
+          workspaceRootPath: opened.workspaceRoot.displayPath,
+        });
         queue.setMaxConcurrent(opened.limits.maxConcurrentTransfers);
 
         let initialCap = opened.initialDir.dir;
@@ -958,6 +1079,60 @@ export function FilePortPanel({
     setExpandedDirs({});
     void loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
   }, [currentDir, loadDirectory, sessionId]);
+
+  const refreshCurrentRef = useRef(refreshCurrent);
+  refreshCurrentRef.current = refreshCurrent;
+
+  useEffect(() => {
+    return subscribeWorkspaceFsMutated((mutatedHostId) => {
+      if (mutatedHostId !== host.id) return;
+      if (skipNextSelfMutatedRef.current) {
+        skipNextSelfMutatedRef.current = false;
+        return;
+      }
+      refreshCurrentRef.current();
+    });
+  }, [host.id]);
+
+  const expandedDirsRef = useRef(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
+  const toggleExpandDirRef = useRef(toggleExpandDir);
+  toggleExpandDirRef.current = toggleExpandDir;
+
+  const clearAutoExpandTimer = useCallback(() => {
+    if (autoExpandTimerRef.current) {
+      clearTimeout(autoExpandTimerRef.current);
+      autoExpandTimerRef.current = null;
+    }
+  }, []);
+
+  const setHoveredFolderTarget = useCallback(
+    (entry: FileEntry | null, hovered: boolean) => {
+      clearAutoExpandTimer();
+      const next = hovered && entry ? { id: entry.id, displayPath: entry.displayPath } : null;
+      hoveredDropDirRef.current = next;
+      setHoveredDropDir(next);
+      if (hovered && entry && isFolderLikeEntry(entry) && !expandedDirsRef.current[entry.displayPath]) {
+        autoExpandTimerRef.current = setTimeout(() => {
+          autoExpandTimerRef.current = null;
+          if (hoveredDropDirRef.current?.id === entry.id && !expandedDirsRef.current[entry.displayPath]) {
+            void toggleExpandDirRef.current(entry);
+          }
+        }, 550);
+      }
+    },
+    [clearAutoExpandTimer],
+  );
+
+  const setHoveredParentTarget = useCallback(
+    (hovered: boolean) => {
+      clearAutoExpandTimer();
+      const next = hovered ? { id: PARENT_DROP_TARGET_ID, displayPath: ".." } : null;
+      hoveredDropDirRef.current = next;
+      setHoveredDropDir(next);
+    },
+    [clearAutoExpandTimer],
+  );
 
   const handleGoUp = useCallback(async () => {
     if (!sessionId || !currentDir) return;
@@ -1073,34 +1248,6 @@ export function FilePortPanel({
     [currentDir, queue, refreshBranchOrRoot, sessionId, transferRpc],
   );
 
-  // Desktop drag-and-drop & clipboard file paste onto current directory or hovered folder row
-  useEffect(() => {
-    return attachDropAndPasteTarget<DropTargetDir>(containerRef.current, {
-      getDropTarget: () => hoveredDropDirRef.current,
-      onDragActiveChange: (active) => {
-        setDragActive(active);
-        if (!active) {
-          hoveredDropDirRef.current = null;
-          setHoveredDropDir(null);
-        }
-      },
-      onDropItems: (result) => {
-        hoveredDropDirRef.current = null;
-        setHoveredDropDir(null);
-        if (result.skippedCount > 0) {
-          toast.show(t("transfer.droppedSkipped", { count: result.skippedCount }), { variant: "warning" });
-        }
-        if (result.items.length > 0) {
-          handleUploadItems(
-            result.items,
-            result.target?.id ?? currentDir?.dir,
-            result.target?.displayPath ?? currentDir?.displayPath,
-          );
-        }
-      },
-    });
-  }, [currentDir?.dir, currentDir?.displayPath, handleUploadItems, t, toast]);
-
   // Suppress Electron/Paseo's native Copy/Paste/Select All context menu everywhere inside FilePort
   useEffect(() => {
     return attachPanelContextMenuGuard(containerRef.current);
@@ -1149,8 +1296,8 @@ export function FilePortPanel({
     [capabilities?.pathFlavor],
   );
 
-  // Background pre-warm: keep local desktop mount table hot BEFORE the user ever right-clicks
-  // (works both when FilePort is installed locally AND zero-install over SSH, even when the SSH host has a GUI!).
+  // Background pre-warm: keep local desktop mount table hot AND auto-materialize mount mappings
+  // BEFORE the user ever right-clicks (works both with local plugin AND zero-install over SSH!).
   useEffect(() => {
     if (!capabilities) return;
     let active = true;
@@ -1163,15 +1310,27 @@ export function FilePortPanel({
       if (!active) return;
       if (best && !best.isLocalSelf) {
         setRemoteDesktopBridge(best.bridge);
-        void best.bridge.discoverMounts(false).catch(() => {});
+        setRemoteSshHint(best.sshTargetHint);
+        void autoMaterializeMountMappings({
+          bridge: best.bridge,
+          remoteHostId: host.id,
+          remoteHostLabel: host.label,
+          remoteHomePath: capabilities.homePath,
+          workspaceRootPath: workspaceRoot?.displayPath ?? currentDirPathRef.current ?? null,
+          sampleRemotePath: currentDirPathRef.current ?? workspaceRoot?.displayPath ?? null,
+          remoteHostName: capabilities.hostname,
+          sshTargetHint: best.sshTargetHint,
+          remoteFlavor: capabilities.pathFlavor,
+        }).catch(() => {});
       } else {
         setRemoteDesktopBridge(null);
+        setRemoteSshHint(undefined);
       }
     })();
     return () => {
       active = false;
     };
-  }, [capabilities, host.id, hosts, preferredDesktopHostId]);
+  }, [capabilities, host.id, host.label, hosts, preferredDesktopHostId, workspaceRoot?.displayPath]);
 
   const openConfigureMountModal = useCallback(
     async (targetDirPath?: string) => {
@@ -1483,54 +1642,371 @@ export function FilePortPanel({
     }
   }, [callEntryDeletePermanent, permanentDeleteTarget, refreshBranchOrRoot, sessionId, t, toast]);
 
-  const handlePasteClipboard = useCallback(
-    async (destCap?: string, destPath?: string) => {
-      if (!sessionId || !currentDir || !clipboard) return;
-      if (clipboard.hostId !== host.id) {
-        toast.error(t("common.crossHostPasteUnsupported"));
-        return;
-      }
-      const targetCap = destCap ?? currentDir.dir;
-      const targetPath = destPath ?? currentDir.displayPath;
-      try {
-        const rpc = clipboard.mode === "cut" ? callEntryMove : callEntryCopy;
-        const { jobId } = await rpc({
-          session: sessionId,
-          entries: clipboard.entries.map((e) => e.id),
-          destination: targetCap,
-          policy: "keepBoth",
-          op: randomUuidClient(),
-        });
-        toast.show(t("common.jobRunning"), { variant: "info" });
-        for (let attempt = 0; attempt < 300; attempt += 1) {
-          await new Promise<void>((r) => {
-            setTimeout(() => r(), 160);
+  const writeClipboard = useCallback(
+    (mode: "copy" | "cut", entriesToClip: FileEntry[], parentPath: string) => {
+      if (!sessionId || entriesToClip.length === 0) return;
+      setSharedFileClipboard({
+        mode,
+        hostId: host.id,
+        hostLabel: host.label,
+        sourceWorkspaceId: workspaceId,
+        sourceSession: sessionId,
+        sourceParentPath: parentPath,
+        entries: entriesToClip,
+        copiedAtMs: Date.now(),
+      });
+    },
+    [host.id, host.label, sessionId, workspaceId],
+  );
+
+  const transferEntriesToDestination = useCallback(
+    async (
+      payload: InternalDragPayload,
+      mode: "copy" | "cut",
+      destCap: string,
+      destPath: string,
+      clearClipboardOnCut: boolean,
+    ) => {
+      if (!sessionId || !currentDir || payload.entries.length === 0) return;
+
+      // Path A: Same host (same workspace OR cross-workspace instant native OS copy/move via sourceSession!)
+      if (payload.sourceHostId === host.id) {
+        const normDest = normalizePathForCompare(destPath);
+        const normSrcParent = normalizePathForCompare(payload.sourceParentPath);
+        for (const entry of payload.entries) {
+          const normEntry = normalizePathForCompare(entry.displayPath);
+          if (normDest === normEntry || normDest.startsWith(`${normEntry}/`)) {
+            toast.error(t("common.cannotDropIntoSelf"));
+            return;
+          }
+        }
+        if (mode === "cut" && normSrcParent === normDest) {
+          return;
+        }
+
+        const runSameHostJob = async (srcSessionId: string, entryCaps: string[]) => {
+          const rpc = mode === "cut" ? callEntryMove : callEntryCopy;
+          const { jobId } = await rpc({
+            session: sessionId,
+            sourceSession: srcSessionId !== sessionId ? srcSessionId : undefined,
+            entries: entryCaps,
+            destination: destCap,
+            policy: "keepBoth",
+            op: randomUuidClient(),
           });
-          const status = await callJobStatus({ session: sessionId, jobId, limit: 100 });
-          if (status.status !== "running") {
-            if (status.status === "failed") {
-              toast.error(t("common.jobFailed", { reason: status.error ?? "failed" }));
-            } else if (status.conflicts && status.conflicts.length > 0) {
+          for (let attempt = 0; attempt < 300; attempt += 1) {
+            await new Promise<void>((r) => {
+              setTimeout(() => r(), 140);
+            });
+            const st = await callJobStatus({ session: sessionId, jobId, limit: 100 });
+            if (st.status !== "running") {
+              return st;
+            }
+          }
+          return null;
+        };
+
+        try {
+          toast.show(t("common.jobRunning"), { variant: "info" });
+          const isCrossWorkspace = payload.sourceSession !== sessionId;
+          let finalStatus: Awaited<ReturnType<typeof runSameHostJob>> = null;
+          let needsReopenRetry = false;
+
+          try {
+            finalStatus = await runSameHostJob(
+              payload.sourceSession,
+              payload.entries.map((e) => e.id),
+            );
+            if (
+              isCrossWorkspace &&
+              finalStatus &&
+              finalStatus.processedCount === 0 &&
+              finalStatus.conflicts?.some((cf) => cf.code === "boundary_denied")
+            ) {
+              needsReopenRetry = true;
+            }
+          } catch (firstErr) {
+            if (!isCrossWorkspace) throw firstErr;
+            needsReopenRetry = true;
+          }
+
+          // If the origin workspace session expired after switching tabs, silently reopen it and re-acquire caps!
+          if (needsReopenRetry) {
+            const reopened = await callSessionOpen({ workspaceId: payload.sourceWorkspaceId, protocol: 1 });
+            const resolvedParent = await callDirResolvePath({
+              session: reopened.session,
+              path: payload.sourceParentPath,
+            });
+            if (resolvedParent.status !== "ok" || !resolvedParent.directory) {
+              throw new Error(t("conflict.boundary_denied"));
+            }
+            const freshList = await callDirList({
+              session: reopened.session,
+              dir: resolvedParent.directory.dir,
+              limit: 500,
+              hidden: true,
+              sort: "name",
+              direction: "asc",
+            });
+            const freshCaps: string[] = [];
+            for (const orig of payload.entries) {
+              const hit = freshList.items.find(
+                (item) => item.displayPath === orig.displayPath || item.name === orig.name,
+              );
+              if (hit) freshCaps.push(hit.id);
+            }
+            if (freshCaps.length === 0) {
+              throw new Error(t("conflict.not_found"));
+            }
+            finalStatus = await runSameHostJob(reopened.session, freshCaps);
+          }
+
+          if (finalStatus) {
+            if (finalStatus.status === "failed") {
+              toast.error(t("common.jobFailed", { reason: finalStatus.error ?? "failed" }));
+            } else if (finalStatus.conflicts && finalStatus.conflicts.length > 0) {
               toast.show(
                 formatConflictForDisplay(
-                  status.conflicts[0],
+                  finalStatus.conflicts[0],
                   (key, params) => t(key as Parameters<typeof t>[0], params as never),
                   t("conflict.skipped_entry"),
                 ),
                 { variant: "warning" },
               );
+            } else if (finalStatus.processedCount > 0) {
+              toast.show(
+                t(mode === "cut" ? "common.movedSuccess" : "common.copiedSuccess", {
+                  count: finalStatus.processedCount,
+                }),
+                { variant: "success" },
+              );
             }
-            break;
           }
+
+          if (mode === "cut" && clearClipboardOnCut) {
+            setSharedFileClipboard(null);
+          }
+          await refreshBranchOrRoot(destPath);
+          if (mode === "cut" && normSrcParent !== normDest) {
+            if (
+              expandedDirsRef.current[payload.sourceParentPath] ||
+              normSrcParent === normalizePathForCompare(currentDir.displayPath)
+            ) {
+              await refreshBranchOrRoot(payload.sourceParentPath);
+            }
+          }
+          skipNextSelfMutatedRef.current = true;
+          notifyWorkspaceFsMutated(host.id);
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : String(error));
         }
-        if (clipboard.mode === "cut") setClipboard(null);
-        await refreshBranchOrRoot(targetPath);
+        return;
+      }
+
+      // Path B: Cross-host streaming copy / cut via TransferQueue (works across SSH/local hosts!)
+      const sourceBridge = findDesktopHostBridgeById(payload.sourceHostId);
+      if (!sourceBridge?.workspaceRpc) {
+        toast.error(t("common.crossHostPasteUnsupported"));
+        return;
+      }
+      try {
+        toast.show(t("common.jobRunning"), { variant: "info" });
+        const res = await executeCrossHostEntryTransfer({
+          sourceRpc: sourceBridge.workspaceRpc,
+          payload,
+          mode,
+          destQueue: queue,
+          destRpc: transferRpc,
+          destSession: sessionId,
+          destDirCap: destCap,
+          destDisplayPath: destPath,
+          onDestMutated: () => {
+            void refreshBranchOrRoot(destPath);
+          },
+        });
+        if (res.skippedCount > 0) {
+          toast.show(t("conflict.skipped_entry"), { variant: "warning" });
+        } else if (res.transferredCount > 0) {
+          toast.show(
+            t(mode === "cut" && res.sourceCleaned ? "common.movedSuccess" : "common.copiedSuccess", {
+              count: res.transferredCount,
+            }),
+            { variant: "success" },
+          );
+        }
+        if (mode === "cut" && res.sourceCleaned) {
+          if (clearClipboardOnCut) {
+            setSharedFileClipboard(null);
+          }
+          notifyWorkspaceFsMutated(payload.sourceHostId);
+        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callEntryCopy, callEntryMove, callJobStatus, clipboard, currentDir, host.id, refreshBranchOrRoot, sessionId, t, toast],
+    [
+      callDirList,
+      callDirResolvePath,
+      callEntryCopy,
+      callEntryMove,
+      callJobStatus,
+      callSessionOpen,
+      currentDir,
+      host.id,
+      queue,
+      refreshBranchOrRoot,
+      sessionId,
+      t,
+      toast,
+      transferRpc,
+    ],
   );
+
+  const handlePasteClipboard = useCallback(
+    async (destCap?: string, destPath?: string) => {
+      if (!sessionId || !currentDir || !clipboard || clipboard.entries.length === 0) return;
+      const targetCap = destCap ?? currentDir.dir;
+      const targetPath = destPath ?? currentDir.displayPath;
+      await transferEntriesToDestination(
+        {
+          sourceHostId: clipboard.hostId,
+          sourceHostLabel: clipboard.hostLabel,
+          sourceWorkspaceId: clipboard.sourceWorkspaceId,
+          sourceSession: clipboard.sourceSession,
+          sourceParentPath: clipboard.sourceParentPath,
+          entries: clipboard.entries,
+        },
+        clipboard.mode,
+        targetCap,
+        targetPath,
+        true,
+      );
+    },
+    [clipboard, currentDir, sessionId, transferEntriesToDestination],
+  );
+
+  // Desktop + Internal tree drag-and-drop & clipboard file paste (stable ref avoids mid-drag listener churn!)
+  const dropRuntimeRef = useRef({
+    currentDir,
+    sessionId,
+    allowWiderRootGrants: Boolean(capabilities?.allowWiderRootGrants),
+    hostId: host.id,
+    handleUploadItems,
+    transferEntriesToDestination,
+    callDirParent,
+    clearAutoExpandTimer,
+    t,
+    toast,
+  });
+  dropRuntimeRef.current = {
+    currentDir,
+    sessionId,
+    allowWiderRootGrants: Boolean(capabilities?.allowWiderRootGrants),
+    hostId: host.id,
+    handleUploadItems,
+    transferEntriesToDestination,
+    callDirParent,
+    clearAutoExpandTimer,
+    t,
+    toast,
+  };
+
+  useEffect(() => {
+    const resolveParentForDrop = async (): Promise<{ dir: string; displayPath: string } | null> => {
+      const rt = dropRuntimeRef.current;
+      if (!rt.sessionId || !rt.currentDir) return null;
+      const res = await rt.callDirParent({ session: rt.sessionId, dir: rt.currentDir.dir });
+      if (res.status === "ok" && res.directory) {
+        return { dir: res.directory.dir, displayPath: res.directory.displayPath };
+      }
+      if (res.boundaryReason === "grant_boundary" && res.proposedParentPath) {
+        if (rt.allowWiderRootGrants) {
+          setGrantPrompt({ path: res.proposedParentPath });
+        } else {
+          rt.toast.error(rt.t("nav.permissionDenied"));
+        }
+      } else {
+        rt.toast.error(rt.t("nav.permissionDenied"));
+      }
+      return null;
+    };
+
+    return attachDropAndPasteTarget<DropTargetDir>(containerRef.current, {
+      getDropTarget: () => hoveredDropDirRef.current,
+      onDragActiveChange: (active) => {
+        setDragActive(active);
+        if (!active) {
+          dropRuntimeRef.current.clearAutoExpandTimer();
+          hoveredDropDirRef.current = null;
+          setHoveredDropDir(null);
+        }
+      },
+      canAcceptInternalRootDrop: (payload, target) => {
+        const rt = dropRuntimeRef.current;
+        if (!rt.currentDir || rt.currentDir.mode !== "write") return false;
+        if (target?.id === PARENT_DROP_TARGET_ID) {
+          return Boolean(rt.currentDir.canGoUp);
+        }
+        const destPath = target?.displayPath ?? rt.currentDir.displayPath;
+        return canDropInternalPayload(payload, rt.hostId, destPath);
+      },
+      onInternalDrop: ({ payload, target, copyRequested, moveRequested }) => {
+        const rt = dropRuntimeRef.current;
+        rt.clearAutoExpandTimer();
+        hoveredDropDirRef.current = null;
+        setHoveredDropDir(null);
+        if (!rt.sessionId || !rt.currentDir) return;
+        const mode: "copy" | "cut" =
+          payload.sourceHostId === rt.hostId
+            ? copyRequested
+              ? "copy"
+              : "cut"
+            : moveRequested
+              ? "cut"
+              : "copy";
+
+        if (target?.id === PARENT_DROP_TARGET_ID) {
+          void resolveParentForDrop().then((parentDir) => {
+            if (!parentDir) return;
+            void dropRuntimeRef.current.transferEntriesToDestination(
+              payload,
+              mode,
+              parentDir.dir,
+              parentDir.displayPath,
+              false,
+            );
+          });
+          return;
+        }
+
+        const destCap = target?.id ?? rt.currentDir.dir;
+        const destPath = target?.displayPath ?? rt.currentDir.displayPath;
+        void rt.transferEntriesToDestination(payload, mode, destCap, destPath, false);
+      },
+      onDropItems: (result) => {
+        const rt = dropRuntimeRef.current;
+        rt.clearAutoExpandTimer();
+        hoveredDropDirRef.current = null;
+        setHoveredDropDir(null);
+        if (result.skippedCount > 0) {
+          rt.toast.show(rt.t("transfer.droppedSkipped", { count: result.skippedCount }), { variant: "warning" });
+        }
+        if (result.items.length === 0) return;
+        if (result.target?.id === PARENT_DROP_TARGET_ID) {
+          void resolveParentForDrop().then((parentDir) => {
+            if (!parentDir) return;
+            dropRuntimeRef.current.handleUploadItems(result.items, parentDir.dir, parentDir.displayPath);
+          });
+          return;
+        }
+        rt.handleUploadItems(
+          result.items,
+          result.target?.id ?? rt.currentDir?.dir,
+          result.target?.displayPath ?? rt.currentDir?.displayPath,
+        );
+      },
+    });
+  }, []);
 
   const handleDownload = useCallback(
     async (entry: FileEntry, format: "file" | "tar") => {
@@ -1788,15 +2264,15 @@ export function FilePortPanel({
       },
       onFocusFilter: () => setFilterOpen(true),
       onCopy: () => {
-        if (!selectedEntry) return;
-        setClipboard({ mode: "copy", hostId: host.id, entries: [selectedEntry] });
+        if (!selectedEntry || !currentDir) return;
+        writeClipboard("copy", [selectedEntry], selectedParentPath ?? currentDir.displayPath);
         toast.show(t("common.copied"), { variant: "info" });
       },
       onCut: () => {
-        if (!selectedEntry) return;
-        setClipboard({ mode: "cut", hostId: host.id, entries: [selectedEntry] });
+        if (!selectedEntry || !currentDir) return;
+        writeClipboard("cut", [selectedEntry], selectedParentPath ?? currentDir.displayPath);
       },
-      hasInternalClipboard: () => Boolean(clipboard && clipboard.hostId === host.id && clipboard.entries.length > 0),
+      hasInternalClipboard: () => Boolean(clipboard && clipboard.entries.length > 0),
       onPaste: () => {
         const dest = selectedEntry && isFolderLikeEntry(selectedEntry) ? selectedEntry : null;
         void handlePasteClipboard(dest?.id ?? currentDir?.dir, dest?.displayPath ?? currentDir?.displayPath);
@@ -1830,7 +2306,6 @@ export function FilePortPanel({
     handleGoUp,
     handleMoveToTrash,
     handlePasteClipboard,
-    host.id,
     loadDirectory,
     openFileDirectly,
     panelWidth,
@@ -1841,6 +2316,7 @@ export function FilePortPanel({
     t,
     toast,
     triggerDesktopAction,
+    writeClipboard,
   ]);
 
   const revealLabel = isMac ? t("menu.showInFinder") : t("menu.showInExplorer");
@@ -1951,7 +2427,7 @@ export function FilePortPanel({
       }
     }
 
-    // Group 3: Cut / Copy / Paste
+    // Group 3: Cut / Copy / Paste (cross-workspace & cross-host!)
     if (target) {
       items.push({
         id: "cut",
@@ -1959,7 +2435,7 @@ export function FilePortPanel({
         label: t("menu.cut"),
         shortcut: isMac ? "⌘X" : "Ctrl+X",
         disabled: !canWriteTarget,
-        onPress: () => setClipboard({ mode: "cut", hostId: host.id, entries: [target] }),
+        onPress: () => writeClipboard("cut", [target], parentPath),
       });
       items.push({
         id: "copy",
@@ -1967,12 +2443,12 @@ export function FilePortPanel({
         label: t("menu.copy"),
         shortcut: isMac ? "⌘C" : "Ctrl+C",
         onPress: () => {
-          setClipboard({ mode: "copy", hostId: host.id, entries: [target] });
+          writeClipboard("copy", [target], parentPath);
           toast.show(t("common.copied"), { variant: "info" });
         },
       });
     }
-    if (clipboard && clipboard.hostId === host.id) {
+    if (clipboard && clipboard.entries.length > 0) {
       items.push({
         id: "paste",
         group: "clipboard",
@@ -2117,7 +2593,6 @@ export function FilePortPanel({
     handleMoveToTrash,
     handlePasteClipboard,
     handlePickUpload,
-    host.id,
     isMac,
     loadDirectory,
     openConfigureMountModal,
@@ -2131,6 +2606,7 @@ export function FilePortPanel({
     toggleExpandDir,
     triggerDesktopAction,
     visibleNodes,
+    writeClipboard,
   ]);
 
   // Toolbar overflow floating menu (NO modal!)
@@ -2658,11 +3134,25 @@ export function FilePortPanel({
                   }}
                   onDragHoverChange={
                     isFolderLikeEntry(hit.entry)
-                      ? (hovered) => {
-                          const next = hovered ? { id: hit.entry.id, displayPath: hit.entry.displayPath } : null;
-                          hoveredDropDirRef.current = next;
-                          setHoveredDropDir(next);
-                        }
+                      ? (hovered) => setHoveredFolderTarget(hit.entry, hovered)
+                      : undefined
+                  }
+                  getDragPayload={
+                    sessionId
+                      ? () => ({
+                          sourceHostId: host.id,
+                          sourceHostLabel: host.label,
+                          sourceWorkspaceId: workspaceId,
+                          sourceSession: sessionId,
+                          sourceParentPath: hit.parentDisplayPath,
+                          entries: [hit.entry],
+                        })
+                      : undefined
+                  }
+                  canAcceptInternalDrop={
+                    isFolderLikeEntry(hit.entry)
+                      ? (payload) =>
+                          currentDir?.mode === "write" && canDropInternalPayload(payload, host.id, hit.entry.displayPath)
                       : undefined
                   }
                 />
@@ -2676,29 +3166,17 @@ export function FilePortPanel({
               keyExtractor={(node) => node.key}
               ListHeaderComponent={
                 currentDir?.canGoUp ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("nav.upRow")}
+                  <UpDropRow
+                    label={t("nav.upRow")}
+                    lockedLabel={t("nav.lockedBadge")}
+                    locked={currentDir.upBoundaryReason === "grant_boundary"}
+                    compact={layout.compact}
+                    dropHovered={hoveredDropDir?.id === PARENT_DROP_TARGET_ID}
+                    theme={theme}
                     onPress={() => void handleGoUp()}
-                    style={({ pressed }) => ({
-                      height: layout.compact ? 38 : 26,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      paddingHorizontal: 10,
-                      gap: 7,
-                      backgroundColor: pressed ? c.surface1 : "transparent",
-                      borderBottomWidth: 1,
-                      borderBottomColor: c.border,
-                    })}
-                  >
-                    <Icon name="CornerLeftUp" size={13} color={c.accent} />
-                    <Text style={[tx.body, { color: c.foregroundMuted, fontWeight: "600" }]}>
-                      {t("nav.upRow")}
-                    </Text>
-                    {currentDir.upBoundaryReason === "grant_boundary" ? (
-                      <Badge theme={theme} label={t("nav.lockedBadge")} icon="Lock" tone="warning" />
-                    ) : null}
-                  </Pressable>
+                    onDragHoverChange={currentDir.mode === "write" ? setHoveredParentTarget : undefined}
+                    canAcceptInternalDrop={() => Boolean(currentDir.canGoUp && currentDir.mode === "write")}
+                  />
                 ) : null
               }
               ListEmptyComponent={
@@ -2809,11 +3287,26 @@ export function FilePortPanel({
                     }}
                     onDragHoverChange={
                       node.isFolderLike
-                        ? (hovered) => {
-                            const next = hovered ? { id: node.entry.id, displayPath: node.entry.displayPath } : null;
-                            hoveredDropDirRef.current = next;
-                            setHoveredDropDir(next);
-                          }
+                        ? (hovered) => setHoveredFolderTarget(node.entry, hovered)
+                        : undefined
+                    }
+                    getDragPayload={
+                      sessionId
+                        ? () => ({
+                            sourceHostId: host.id,
+                            sourceHostLabel: host.label,
+                            sourceWorkspaceId: workspaceId,
+                            sourceSession: sessionId,
+                            sourceParentPath: node.parentPath,
+                            entries: [node.entry],
+                          })
+                        : undefined
+                    }
+                    canAcceptInternalDrop={
+                      node.isFolderLike
+                        ? (payload) =>
+                            currentDir?.mode === "write" &&
+                            canDropInternalPayload(payload, host.id, node.entry.displayPath)
                         : undefined
                     }
                   />
@@ -3005,7 +3498,10 @@ export function FilePortPanel({
           <Text numberOfLines={2} style={[tx.monoMuted, { textAlign: "center" }]}>
             {t("transfer.dropOverlayTarget", {
               host: host.label,
-              path: hoveredDropDir?.displayPath ?? currentDir?.displayPath ?? "",
+              path:
+                hoveredDropDir?.id === PARENT_DROP_TARGET_ID
+                  ? ".."
+                  : (hoveredDropDir?.displayPath ?? currentDir?.displayPath ?? ""),
             })}
           </Text>
         </View>
@@ -3168,6 +3664,10 @@ export function FilePortPanel({
         remoteHostLabel={host.label}
         remotePrefix={quickBindState?.remotePrefix ?? "/"}
         remoteFlavor={capabilities?.pathFlavor ?? "posix"}
+        remoteHomePath={capabilities?.homePath ?? null}
+        workspaceRootPath={workspaceRoot?.displayPath ?? currentDir?.displayPath ?? null}
+        remoteHostName={capabilities?.hostname ?? null}
+        sshTargetHint={remoteSshHint}
         hasPendingAction={Boolean(quickBindState?.pending)}
         onBound={() => {
           const pending = quickBindState?.pending;

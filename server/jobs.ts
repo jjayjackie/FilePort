@@ -381,6 +381,7 @@ export class JobManager {
   async startCopyOrMove(input: {
     mode: "copy" | "move";
     session: string;
+    sourceSession?: string;
     entries: string[];
     destination: string;
     policy: ConflictPolicy;
@@ -395,12 +396,18 @@ export class JobManager {
       throw new Error("Destination directory is read-only");
     }
 
+    const effectiveSourceSessionId = input.sourceSession ?? input.session;
+    let sourceSessionWorkspace: string | undefined;
+    if (effectiveSourceSessionId !== input.session) {
+      sourceSessionWorkspace = this.roots.requireSession(effectiveSourceSessionId).workspaceGrant.canonicalPath;
+    }
+
     // Reconnect-safe canonical idempotency key (hashes workspace + canonical source paths, NOT ephemeral session/caps!).
     const sourcePathsForHash: string[] = [];
     const watchedPaths: string[] = [destDir];
     for (const entryCap of input.entries) {
       try {
-        const src = this.roots.requireHandle(input.session, entryCap);
+        const src = this.roots.requireHandle(effectiveSourceSessionId, entryCap);
         sourcePathsForHash.push(src.handle.canonicalPath);
         watchedPaths.push(src.handle.canonicalPath);
       } catch {
@@ -410,12 +417,14 @@ export class JobManager {
 
     const requestHash = this.journal.hashRequest(`job.${input.mode}`, {
       workspacePath: destResolved.session.workspaceGrant.canonicalPath,
+      ...(sourceSessionWorkspace ? { sourceSessionWorkspace } : {}),
       sourcePaths: sourcePathsForHash,
       destDir,
       policy: input.policy,
     });
     const rawRequestHash = this.journal.hashRequest(`job.${input.mode}.raw`, {
       workspacePath: destResolved.session.workspaceGrant.canonicalPath,
+      ...(sourceSessionWorkspace ? { sourceSessionWorkspace } : {}),
       entries: input.entries,
       destination: input.destination,
       policy: input.policy,
@@ -577,8 +586,8 @@ export class JobManager {
           if (controller.signal.aborted) break;
           let resolved: ReturnType<RootManager["requireHandle"]>;
           try {
-            resolved = this.roots.requireHandle(input.session, entryCap);
-            await this.roots.assertConfinedNoSymlinkAncestors(session, resolved.handle.lexicalPath, {
+            resolved = this.roots.requireHandle(effectiveSourceSessionId, entryCap);
+            await this.roots.assertConfinedNoSymlinkAncestors(resolved.session, resolved.handle.lexicalPath, {
               allowFinalSymlink: input.mode === "move",
             });
           } catch (error) {
@@ -591,12 +600,13 @@ export class JobManager {
             continue;
           }
 
+          const srcSession = resolved.session;
           const sourcePath = resolved.handle.lexicalPath;
           const sourceParentDir = dirname(sourcePath);
           const sourceName = basename(sourcePath);
 
           if (input.mode === "move") {
-            if (this.roots.isProtectedFromDestruction(session, resolved.handle.canonicalPath)) {
+            if (this.roots.isProtectedFromDestruction(srcSession, resolved.handle.canonicalPath)) {
               job.conflicts.push(
                 makeConflict({
                   code: "protected_path",
@@ -607,7 +617,7 @@ export class JobManager {
               );
               continue;
             }
-            if (!this.roots.hasWriteAccess(session, sourceParentDir)) {
+            if (!this.roots.hasWriteAccess(srcSession, sourceParentDir)) {
               job.conflicts.push(
                 makeConflict({
                   code: "boundary_denied",
@@ -664,7 +674,7 @@ export class JobManager {
               controller.abort();
               return;
             }
-            if (input.mode === "move" && !this.roots.hasWriteAccess(session, sourceParentDir)) {
+            if (input.mode === "move" && !this.roots.hasWriteAccess(srcSession, sourceParentDir)) {
               job.conflicts.push(
                 makeConflict({ code: "boundary_denied", message: `Source write access was revoked: ${sourceName}` }),
               );
@@ -907,7 +917,7 @@ export class JobManager {
                         checkAuthority: () =>
                           !controller.signal.aborted &&
                           this.roots.hasWriteAccess(session, destDir) &&
-                          this.roots.hasWriteAccess(session, sourceParentDir),
+                          this.roots.hasWriteAccess(srcSession, sourceParentDir),
                         onBeforeIsolate: async (isoPath, srcId) => {
                           await this.journal.upsertBatchItemEvidence(input.op, {
                             itemKey,
@@ -960,7 +970,7 @@ export class JobManager {
                         shouldCancel: () => controller.signal.aborted,
                         checkAuthority: () =>
                           this.roots.hasWriteAccess(session, destDir) &&
-                          this.roots.hasWriteAccess(session, sourceParentDir),
+                          this.roots.hasWriteAccess(srcSession, sourceParentDir),
                         preserveSymlinks: true,
                         onStageCreated: async (stageDir, stageId) => {
                           await this.journal.upsertBatchItemEvidence(input.op, {
@@ -1099,7 +1109,7 @@ export class JobManager {
                     shouldCancel: () =>
                       controller.signal.aborted ||
                       !this.roots.hasWriteAccess(session, destDir) ||
-                      !this.roots.hasWriteAccess(session, sourceParentDir),
+                      !this.roots.hasWriteAccess(srcSession, sourceParentDir),
                     strictComplete: true,
                     preserveSymlinks: true,
                     policyDestRoot: decision.destPath,
@@ -1133,7 +1143,7 @@ export class JobManager {
                   if (
                     controller.signal.aborted ||
                     !this.roots.hasWriteAccess(session, destDir) ||
-                    !this.roots.hasWriteAccess(session, sourceParentDir)
+                    !this.roots.hasWriteAccess(srcSession, sourceParentDir)
                   ) {
                     throw new Error("Write authority revoked or cancelled before cross-volume move commit");
                   }
@@ -1288,7 +1298,7 @@ export class JobManager {
                     await verifyPublishedTreeManifestOnDestination(copyRes.manifest, decision.destPath);
                     const cleanup = await removeVerifiedManifestSource(
                       copyRes.manifest,
-                      () => controller.signal.aborted || !this.roots.hasWriteAccess(session, sourceParentDir),
+                      () => controller.signal.aborted || !this.roots.hasWriteAccess(srcSession, sourceParentDir),
                       async (info) => {
                         await this.journal
                           .upsertBatchItemEvidence(input.op, {

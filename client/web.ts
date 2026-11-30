@@ -5,8 +5,11 @@ import type {
   DesktopExecuteResult,
   DiscoveredMount,
   EntryKind,
+  FileEntry,
   HostCapabilities,
+  HostOs,
   MountMapping,
+  MutationConflict,
   PlatformFlavor,
   RemoteShellFlavor,
 } from "../shared/schemas";
@@ -72,11 +75,55 @@ export interface DesktopExecuteRequest {
   terminalId?: string;
 }
 
+export interface CrossHostWorkspaceRpc {
+  sessionOpen(workspaceId: string): Promise<{ session: string; initialDir: { dir: string; displayPath: string } }>;
+  dirResolvePath(
+    session: string,
+    path: string,
+  ): Promise<{ status: "ok" | "boundary" | "not_found"; directory?: { dir: string; displayPath: string } }>;
+  dirList(session: string, dir: string, cursor?: string): Promise<{ items: FileEntry[]; nextCursor: string | null }>;
+  downloadPrepare(input: {
+    session: string;
+    entry: string;
+    expectedRev: string;
+    format: "file" | "tar";
+    op: string;
+  }): Promise<{ jobId: string }>;
+  jobStatus(
+    session: string,
+    jobId: string,
+  ): Promise<{
+    status: "running" | "completed" | "cancelled" | "failed";
+    preparedDownload?: {
+      transfer: string;
+      fileName: string;
+      mimeType: string;
+      totalSize: number;
+      sha256: string;
+    };
+    error?: string;
+  }>;
+  downloadRead(transfer: string, offset: number, length: number): Promise<Uint8Array>;
+  downloadRead64(
+    transfer: string,
+    offset: number,
+    length: number,
+  ): Promise<{ data: string; bytesRead: number; eof: boolean }>;
+  downloadClose(transfer: string): Promise<void>;
+  trashPut(
+    session: string,
+    entries: Array<{ entry: string; expectedRev: string }>,
+    op: string,
+  ): Promise<{ pending?: boolean; conflicts: MutationConflict[] }>;
+  opStatus(session: string, op: string): Promise<{ found: boolean; receipt?: { status: string } }>;
+}
+
 export interface RegisteredDesktopHostBridge {
   key: string;
   hostId?: string;
   label?: string;
   cachedInfo: DesktopInfoSnapshot | null;
+  workspaceRpc?: CrossHostWorkspaceRpc;
   refreshInfo(): Promise<DesktopInfoSnapshot | null>;
   executeDesktop(input: DesktopExecuteRequest): Promise<DesktopExecuteResult>;
   discoverMounts(forceRefresh?: boolean): Promise<{
@@ -105,6 +152,36 @@ export interface RegisteredDesktopHostBridge {
   }>;
 }
 
+export interface SharedFileClipboardState {
+  mode: "copy" | "cut";
+  hostId: string;
+  hostLabel: string;
+  sourceWorkspaceId: string;
+  sourceSession: string;
+  sourceParentPath: string;
+  entries: FileEntry[];
+  copiedAtMs: number;
+}
+
+export interface InternalDragPayload {
+  sourceHostId: string;
+  sourceHostLabel: string;
+  sourceWorkspaceId: string;
+  sourceSession: string;
+  sourceParentPath: string;
+  entries: FileEntry[];
+}
+
+export interface CachedHostCapabilitiesMeta {
+  hostId: string;
+  label: string;
+  homePath: string | null;
+  hostname: string | null;
+  os: HostOs;
+  pathFlavor: PlatformFlavor;
+  workspaceRootPath?: string | null;
+}
+
 interface RectLike {
   left: number;
   top: number;
@@ -118,6 +195,8 @@ interface EventTargetLike {
   getBoundingClientRect?(): RectLike;
   querySelector?(selector: string): { click?(): void } | null;
   contains?(other: unknown): boolean;
+  setAttribute?(name: string, value: string): void;
+  draggable?: boolean;
   tagName?: string;
   isContentEditable?: boolean;
 }
@@ -150,13 +229,21 @@ interface FileSystemHandleLike {
 interface DragEventLike {
   preventDefault(): void;
   stopPropagation(): void;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  relatedTarget?: unknown;
   dataTransfer?: {
     types?: ArrayLike<string>;
     items?: ArrayLike<DataTransferItemLike>;
     files?: ArrayLike<BrowserFileLike>;
     dropEffect?: string;
+    effectAllowed?: string;
+    setData?(format: string, data: string): void;
+    getData?(format: string): string;
   } | null;
-  target?: unknown;
+  target?: EventTargetLike | null;
 }
 
 interface ClipboardEventLike {
@@ -509,8 +596,68 @@ function isEditableElement(target: EventTargetLike | null | undefined): boolean 
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
 }
 
+const INTERNAL_DRAG_MIME = "application/x-fileport-entries";
+
+function hasInternalDragType(dt: DragEventLike["dataTransfer"]): boolean {
+  if (!dt?.types) return false;
+  for (let i = 0; i < dt.types.length; i += 1) {
+    if (dt.types[i] === INTERNAL_DRAG_MIME) return true;
+  }
+  return false;
+}
+
+function readInternalDragPayloadFromEvent(ev: DragEventLike): InternalDragPayload | null {
+  const active = getActiveInternalDrag();
+  if (active) return active;
+  if (typeof ev.dataTransfer?.getData === "function") {
+    try {
+      const raw = ev.dataTransfer.getData(INTERNAL_DRAG_MIME);
+      if (raw) {
+        const parsed = JSON.parse(raw) as InternalDragPayload;
+        if (parsed && typeof parsed.sourceHostId === "string" && Array.isArray(parsed.entries)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore malformed external drag data
+    }
+  }
+  return null;
+}
+
+function normalizeComparablePath(raw: string): string {
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  const stripped = trimmed.replace(/\/+$/, "");
+  return stripped.length > 0 ? stripped : "/";
+}
+
+/**
+ * Pure guard deciding whether `payload` can meaningfully and safely drop into `(targetHostId, targetDirPath)`:
+ * - Rejects dropping onto the exact same parent directory on the same host (no-op)
+ * - Rejects dropping a folder onto itself or any of its descendants on the same host
+ * - Always permits cross-host and cross-workspace drops!
+ */
+export function canDropInternalPayload(
+  payload: InternalDragPayload,
+  targetHostId: string,
+  targetDirPath: string,
+): boolean {
+  if (!payload || payload.entries.length === 0) return false;
+  if (payload.sourceHostId !== targetHostId) return true;
+  const normTarget = normalizeComparablePath(targetDirPath);
+  const normSrcParent = normalizeComparablePath(payload.sourceParentPath);
+  if (normSrcParent === normTarget) return false;
+  for (const entry of payload.entries) {
+    const normEntry = normalizeComparablePath(entry.displayPath);
+    if (normTarget === normEntry) return false;
+    if (normTarget.startsWith(`${normEntry}/`)) return false;
+  }
+  return true;
+}
+
 function hasDesktopFiles(dt: DragEventLike["dataTransfer"]): boolean {
   if (!dt) return false;
+  if (hasInternalDragType(dt)) return false;
   if (dt.types) {
     for (let i = 0; i < dt.types.length; i += 1) {
       if (dt.types[i] === "Files") return true;
@@ -654,7 +801,9 @@ export async function resolveCapturedDropItems(captured: CapturedDropItem[]): Pr
 }
 
 /**
- * Attaches drag-and-drop and focused clipboard-paste file listeners to a React Native Web View ref.
+ * Attaches drag-and-drop (BOTH external OS desktop files AND internal FilePort tree drags,
+ * including cross-workspace and cross-host drags!) and focused clipboard-paste listeners to a
+ * React Native Web View ref.
  * Captures BOTH the hovered folder target (`getDropTarget()`) AND all fallback item representations
  * SYNCHRONOUSLY inside `onDrop` BEFORE clearing drag/hover state so row-to-folder drops ALWAYS land
  * inside the hovered directory!
@@ -665,6 +814,13 @@ export function attachDropAndPasteTarget<T = unknown>(
     getDropTarget?: () => T | null;
     onDragActiveChange(active: boolean): void;
     onDropItems(result: DropCollectionResult & { target: T | null }): void;
+    onInternalDrop?(info: {
+      payload: InternalDragPayload;
+      target: T | null;
+      copyRequested: boolean;
+      moveRequested: boolean;
+    }): void;
+    canAcceptInternalRootDrop?(payload: InternalDragPayload, target: T | null): boolean;
   },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
@@ -673,8 +829,15 @@ export function attachDropAndPasteTarget<T = unknown>(
   const el = node as EventTargetLike;
   let dragDepth = 0;
 
+  const isInternalEvent = (ev: DragEventLike): boolean =>
+    Boolean(getActiveInternalDrag() || hasInternalDragType(ev.dataTransfer));
+
   const onDragEnter = (raw: unknown) => {
     const ev = raw as DragEventLike;
+    if (isInternalEvent(ev)) {
+      ev.preventDefault();
+      return;
+    }
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     dragDepth += 1;
@@ -683,6 +846,17 @@ export function attachDropAndPasteTarget<T = unknown>(
 
   const onDragOver = (raw: unknown) => {
     const ev = raw as DragEventLike;
+    if (isInternalEvent(ev)) {
+      const payload = getActiveInternalDrag();
+      const target = callbacks.getDropTarget ? callbacks.getDropTarget() : null;
+      if (!payload || !callbacks.canAcceptInternalRootDrop || callbacks.canAcceptInternalRootDrop(payload, target)) {
+        ev.preventDefault();
+        if (ev.dataTransfer) {
+          ev.dataTransfer.dropEffect = ev.altKey || ev.ctrlKey ? "copy" : "move";
+        }
+      }
+      return;
+    }
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
@@ -691,6 +865,8 @@ export function attachDropAndPasteTarget<T = unknown>(
 
   const onDragLeave = (raw: unknown) => {
     const ev = raw as DragEventLike;
+    if (ev.relatedTarget && el.contains?.(ev.relatedTarget)) return;
+    if (isInternalEvent(ev)) return;
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) callbacks.onDragActiveChange(false);
@@ -698,6 +874,22 @@ export function attachDropAndPasteTarget<T = unknown>(
 
   const onDrop = (raw: unknown) => {
     const ev = raw as DragEventLike;
+    const internalPayload = readInternalDragPayloadFromEvent(ev);
+    if (internalPayload) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const capturedTarget = callbacks.getDropTarget ? callbacks.getDropTarget() : null;
+      setActiveInternalDrag(null);
+      dragDepth = 0;
+      callbacks.onDragActiveChange(false);
+      callbacks.onInternalDrop?.({
+        payload: internalPayload,
+        target: capturedTarget,
+        copyRequested: Boolean(ev.altKey || ev.ctrlKey),
+        moveRequested: Boolean(ev.shiftKey),
+      });
+      return;
+    }
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -781,39 +973,105 @@ export function attachDropAndPasteTarget<T = unknown>(
 }
 
 /**
- * Attaches contextmenu (right-click) with pointer coordinates, hover state, and drag-hover interception
+ * Attaches contextmenu (right-click) with pointer coordinates, hover state, draggable tree source,
+ * and folder drag-hover interception (for both external desktop files AND internal FilePort drags)
  * to a React Native Web row node.
  */
 export function attachRowWebHandlers(
   node: unknown,
   handlers: {
-    onContextMenu(coords: { x: number; y: number }): void;
+    onContextMenu?(coords: { x: number; y: number }): void;
     onDragHoverChange?(hovered: boolean): void;
     onHoverChange?(hovered: boolean): void;
+    getDragPayload?(): InternalDragPayload | null;
+    onDragStateChange?(dragging: boolean): void;
+    canAcceptInternalDrop?(payload: InternalDragPayload): boolean;
   },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
     return () => {};
   }
   const el = node as EventTargetLike;
+
+  const isDraggable = Boolean(handlers.getDragPayload);
+  if (isDraggable) {
+    try {
+      el.draggable = true;
+      el.setAttribute?.("draggable", "true");
+    } catch {
+      // Ignore read-only mock nodes
+    }
+  }
+
   const onCtx = (raw: unknown) => {
+    if (!handlers.onContextMenu) return;
     const ev = raw as MouseEventLike;
     ev.preventDefault();
     ev.stopPropagation();
     handlers.onContextMenu({ x: ev.clientX, y: ev.clientY });
   };
+
+  const onDragStart = (raw: unknown) => {
+    const ev = raw as DragEventLike;
+    if (isEditableElement(ev.target)) {
+      ev.preventDefault();
+      return;
+    }
+    const payload = handlers.getDragPayload?.();
+    if (!payload || payload.entries.length === 0) {
+      ev.preventDefault();
+      return;
+    }
+    setActiveInternalDrag(payload);
+    if (ev.dataTransfer) {
+      ev.dataTransfer.effectAllowed = "copyMove";
+      try {
+        ev.dataTransfer.setData?.(INTERNAL_DRAG_MIME, JSON.stringify(payload));
+        ev.dataTransfer.setData?.("text/plain", payload.entries.map((e) => e.displayPath).join("\n"));
+      } catch {
+        // Ignore restricted dataTransfer implementations
+      }
+    }
+    handlers.onDragStateChange?.(true);
+  };
+
+  const onDragEnd = () => {
+    setActiveInternalDrag(null);
+    handlers.onDragStateChange?.(false);
+  };
+
   const onDragOver = (raw: unknown) => {
     const ev = raw as DragEventLike;
+    const activeInternal = getActiveInternalDrag();
+    if (activeInternal || hasInternalDragType(ev.dataTransfer)) {
+      if (activeInternal && handlers.canAcceptInternalDrop && !handlers.canAcceptInternalDrop(activeInternal)) {
+        return;
+      }
+      ev.preventDefault();
+      handlers.onDragHoverChange?.(true);
+      return;
+    }
     if (!hasDesktopFiles(ev.dataTransfer)) return;
+    ev.preventDefault();
     handlers.onDragHoverChange?.(true);
   };
-  const onDragLeave = () => {
+
+  const onDragLeave = (raw: unknown) => {
+    const ev = raw as DragEventLike;
+    if (ev.relatedTarget && el.contains?.(ev.relatedTarget)) return;
     handlers.onDragHoverChange?.(false);
   };
+
   const onEnter = () => handlers.onHoverChange?.(true);
   const onLeave = () => handlers.onHoverChange?.(false);
 
-  el.addEventListener("contextmenu", onCtx);
+  if (handlers.onContextMenu) {
+    el.addEventListener("contextmenu", onCtx);
+  }
+  if (isDraggable) {
+    el.addEventListener("dragstart", onDragStart);
+    el.addEventListener("dragend", onDragEnd);
+  }
   if (handlers.onDragHoverChange) {
     el.addEventListener("dragover", onDragOver);
     el.addEventListener("dragleave", onDragLeave);
@@ -823,7 +1081,13 @@ export function attachRowWebHandlers(
     el.addEventListener("pointerleave", onLeave);
   }
   return () => {
-    el.removeEventListener("contextmenu", onCtx);
+    if (handlers.onContextMenu) {
+      el.removeEventListener("contextmenu", onCtx);
+    }
+    if (isDraggable) {
+      el.removeEventListener("dragstart", onDragStart);
+      el.removeEventListener("dragend", onDragEnd);
+    }
     if (handlers.onDragHoverChange) {
       el.removeEventListener("dragover", onDragOver);
       el.removeEventListener("dragleave", onDragLeave);
@@ -1084,22 +1348,120 @@ export async function openDownloadWriter(input: {
 interface DesktopBridgeRegistry {
   bridges: Map<string, RegisteredDesktopHostBridge>;
   mappingListeners: Set<() => void>;
+  clipboardListeners: Set<() => void>;
+  fsMutatedListeners: Set<(hostId: string) => void>;
+  clipboard: SharedFileClipboardState | null;
+  clipboardLoaded: boolean;
+  activeInternalDrag: InternalDragPayload | null;
 }
 
 const DESKTOP_BRIDGE_SYMBOL = "__filePortDesktopBridgeV2__";
+const SHARED_CLIPBOARD_STORAGE_KEY = "clipboard:v1";
+const HOST_META_STORAGE_KEY = "host-meta:v1";
 
 function getDesktopBridgeRegistry(): DesktopBridgeRegistry {
   const g = globalThis as Record<string, unknown>;
   const existing = g[DESKTOP_BRIDGE_SYMBOL] as Partial<DesktopBridgeRegistry> | undefined;
   if (existing && existing.bridges instanceof Map) {
-    if (!(existing.mappingListeners instanceof Set)) {
-      existing.mappingListeners = new Set();
-    }
+    if (!(existing.mappingListeners instanceof Set)) existing.mappingListeners = new Set();
+    if (!(existing.clipboardListeners instanceof Set)) existing.clipboardListeners = new Set();
+    if (!(existing.fsMutatedListeners instanceof Set)) existing.fsMutatedListeners = new Set();
+    if (existing.clipboard === undefined) existing.clipboard = null;
+    if (existing.clipboardLoaded === undefined) existing.clipboardLoaded = false;
+    if (existing.activeInternalDrag === undefined) existing.activeInternalDrag = null;
     return existing as DesktopBridgeRegistry;
   }
-  const created: DesktopBridgeRegistry = { bridges: new Map(), mappingListeners: new Set() };
+  const created: DesktopBridgeRegistry = {
+    bridges: new Map(),
+    mappingListeners: new Set(),
+    clipboardListeners: new Set(),
+    fsMutatedListeners: new Set(),
+    clipboard: null,
+    clipboardLoaded: false,
+    activeInternalDrag: null,
+  };
   g[DESKTOP_BRIDGE_SYMBOL] = created;
   return created;
+}
+
+export function getActiveInternalDrag(): InternalDragPayload | null {
+  return getDesktopBridgeRegistry().activeInternalDrag;
+}
+
+export function setActiveInternalDrag(payload: InternalDragPayload | null): void {
+  getDesktopBridgeRegistry().activeInternalDrag = payload;
+}
+
+export function getSharedFileClipboard(): SharedFileClipboardState | null {
+  const registry = getDesktopBridgeRegistry();
+  if (!registry.clipboardLoaded) {
+    registry.clipboardLoaded = true;
+    const stored = readStoredJson<SharedFileClipboardState>(SHARED_CLIPBOARD_STORAGE_KEY);
+    if (
+      stored &&
+      (stored.mode === "copy" || stored.mode === "cut") &&
+      typeof stored.hostId === "string" &&
+      Array.isArray(stored.entries) &&
+      stored.entries.length > 0
+    ) {
+      registry.clipboard = stored;
+    }
+  }
+  return registry.clipboard;
+}
+
+export function setSharedFileClipboard(next: SharedFileClipboardState | null): void {
+  const registry = getDesktopBridgeRegistry();
+  registry.clipboardLoaded = true;
+  registry.clipboard = next && next.entries.length > 0 ? next : null;
+  if (registry.clipboard) {
+    writeStoredJson(SHARED_CLIPBOARD_STORAGE_KEY, registry.clipboard);
+  } else {
+    removeStoredKey(SHARED_CLIPBOARD_STORAGE_KEY);
+  }
+  for (const listener of [...registry.clipboardListeners]) {
+    try {
+      listener();
+    } catch {
+      // Ignore individual subscriber errors
+    }
+  }
+}
+
+export function subscribeSharedFileClipboard(listener: () => void): () => void {
+  const registry = getDesktopBridgeRegistry();
+  registry.clipboardListeners.add(listener);
+  return () => {
+    registry.clipboardListeners.delete(listener);
+  };
+}
+
+export function notifyWorkspaceFsMutated(hostId: string): void {
+  const listeners = [...getDesktopBridgeRegistry().fsMutatedListeners];
+  for (const listener of listeners) {
+    try {
+      listener(hostId);
+    } catch {
+      // Ignore individual subscriber errors
+    }
+  }
+}
+
+export function subscribeWorkspaceFsMutated(listener: (hostId: string) => void): () => void {
+  const registry = getDesktopBridgeRegistry();
+  registry.fsMutatedListeners.add(listener);
+  return () => {
+    registry.fsMutatedListeners.delete(listener);
+  };
+}
+
+export function findDesktopHostBridgeById(hostId: string): RegisteredDesktopHostBridge | null {
+  for (const b of listDesktopHostBridges()) {
+    if (b.hostId === hostId || b.cachedInfo?.selfServerId === hostId) {
+      return b;
+    }
+  }
+  return null;
 }
 
 export function notifyDesktopMappingsChanged(): void {
@@ -1127,14 +1489,30 @@ interface StoredClientMappingsBlob {
   version: number;
   mappings: MountMapping[];
   unsyncedIds?: string[];
+  suppressedAutoKeys?: string[];
 }
 
-let memoryClientMappingsFallback: StoredClientMappingsBlob = { version: 0, mappings: [], unsyncedIds: [] };
+let memoryClientMappingsFallback: StoredClientMappingsBlob = {
+  version: 0,
+  mappings: [],
+  unsyncedIds: [],
+  suppressedAutoKeys: [],
+};
+let memoryHostMetaFallback: Record<string, CachedHostCapabilitiesMeta> = {};
 
 function normalizeMappingRemotePrefix(prefix: string): string {
   const trimmed = prefix.trim().replaceAll("\\", "/");
   const stripped = trimmed.replace(/\/+$/, "");
   return stripped.length > 0 ? stripped : "/";
+}
+
+export function makeAutoMountSuppressKey(
+  remoteHostId: string,
+  mountIdentity: string | null | undefined,
+  localPrefix: string,
+): string {
+  const idPart = mountIdentity?.trim() || localPrefix.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  return `${remoteHostId}::${idPart}`;
 }
 
 function readRawClientMappingsBlob(): StoredClientMappingsBlob {
@@ -1145,6 +1523,9 @@ function readRawClientMappingsBlob(): StoredClientMappingsBlob {
       mappings: stored.mappings,
       unsyncedIds: Array.isArray(stored.unsyncedIds)
         ? stored.unsyncedIds.filter((id): id is string => typeof id === "string")
+        : [],
+      suppressedAutoKeys: Array.isArray(stored.suppressedAutoKeys)
+        ? stored.suppressedAutoKeys.filter((k): k is string => typeof k === "string")
         : [],
     };
     memoryClientMappingsFallback = normalized;
@@ -1158,14 +1539,66 @@ function writeRawClientMappingsBlob(blob: StoredClientMappingsBlob): void {
     version: blob.version,
     mappings: blob.mappings,
     unsyncedIds: blob.unsyncedIds ?? [],
+    suppressedAutoKeys: blob.suppressedAutoKeys ?? [],
   };
   memoryClientMappingsFallback = normalized;
   writeStoredJson(LOCAL_MAPPINGS_STORAGE_KEY, normalized);
 }
 
+export function isAutoMountSuppressed(
+  remoteHostId: string,
+  mountIdentity: string | null | undefined,
+  localPrefix: string,
+): boolean {
+  const suppressed = new Set(readRawClientMappingsBlob().suppressedAutoKeys ?? []);
+  if (suppressed.size === 0) return false;
+  if (suppressed.has(makeAutoMountSuppressKey(remoteHostId, mountIdentity, localPrefix))) return true;
+  return suppressed.has(makeAutoMountSuppressKey(remoteHostId, null, localPrefix));
+}
+
+export function suppressAutoMountKey(key: string): void {
+  const store = readRawClientMappingsBlob();
+  const next = new Set(store.suppressedAutoKeys ?? []);
+  next.add(key);
+  writeRawClientMappingsBlob({ ...store, suppressedAutoKeys: [...next] });
+}
+
+export function clearSuppressedAutoMountsForHost(remoteHostId?: string): void {
+  const store = readRawClientMappingsBlob();
+  const current = store.suppressedAutoKeys ?? [];
+  const next = remoteHostId ? current.filter((k) => !k.startsWith(`${remoteHostId}::`)) : [];
+  if (next.length !== current.length) {
+    writeRawClientMappingsBlob({ ...store, suppressedAutoKeys: next });
+  }
+}
+
+export function rememberHostCapabilitiesMeta(meta: CachedHostCapabilitiesMeta): void {
+  const stored = readStoredJson<Record<string, CachedHostCapabilitiesMeta>>(HOST_META_STORAGE_KEY);
+  const current = stored && typeof stored === "object" ? { ...stored } : { ...memoryHostMetaFallback };
+  const prev = current[meta.hostId];
+  current[meta.hostId] = {
+    ...meta,
+    workspaceRootPath: meta.workspaceRootPath ?? prev?.workspaceRootPath ?? null,
+  };
+  memoryHostMetaFallback = current;
+  writeStoredJson(HOST_META_STORAGE_KEY, current);
+}
+
+export function readHostCapabilitiesMeta(hostId: string): CachedHostCapabilitiesMeta | null {
+  const stored = readStoredJson<Record<string, CachedHostCapabilitiesMeta>>(HOST_META_STORAGE_KEY);
+  if (stored && typeof stored === "object") {
+    memoryHostMetaFallback = stored;
+  }
+  return memoryHostMetaFallback[hostId] ?? null;
+}
+
 export function clearClientMappingsStore(): void {
-  memoryClientMappingsFallback = { version: 0, mappings: [], unsyncedIds: [] };
+  memoryClientMappingsFallback = { version: 0, mappings: [], unsyncedIds: [], suppressedAutoKeys: [] };
+  memoryHostMetaFallback = {};
   removeStoredKey(LOCAL_MAPPINGS_STORAGE_KEY);
+  removeStoredKey(HOST_META_STORAGE_KEY);
+  setSharedFileClipboard(null);
+  setActiveInternalDrag(null);
 }
 
 export function readClientMappingsStore(): {
@@ -1228,10 +1661,18 @@ export function saveClientMappingLocal(
   } else {
     unsynced.delete(effectiveMapping.id);
   }
+  const suppressed = new Set(store.suppressedAutoKeys ?? []);
+  if (!effectiveMapping.id.startsWith("map-auto-")) {
+    suppressed.delete(
+      makeAutoMountSuppressKey(effectiveMapping.remoteHostId, effectiveMapping.mountIdentity, effectiveMapping.localPrefix),
+    );
+    suppressed.delete(makeAutoMountSuppressKey(effectiveMapping.remoteHostId, null, effectiveMapping.localPrefix));
+  }
   const nextStore: StoredClientMappingsBlob = {
     version: store.version + 1,
     mappings: nextMappings,
     unsyncedIds: [...unsynced],
+    suppressedAutoKeys: [...suppressed],
   };
   writeRawClientMappingsBlob(nextStore);
   notifyDesktopMappingsChanged();
@@ -1261,12 +1702,19 @@ export function removeClientMappingLocal(
       error: "Local mount mapping revision conflict",
     };
   }
+  const removed = store.mappings.find((m) => m.id === mappingId);
   const nextMappings = store.mappings.filter((m) => m.id !== mappingId);
   const nextUnsynced = (store.unsyncedIds ?? []).filter((id) => id !== mappingId);
+  const suppressed = new Set(store.suppressedAutoKeys ?? []);
+  if (removed) {
+    suppressed.add(makeAutoMountSuppressKey(removed.remoteHostId, removed.mountIdentity, removed.localPrefix));
+    suppressed.add(makeAutoMountSuppressKey(removed.remoteHostId, null, removed.localPrefix));
+  }
   const nextStore: StoredClientMappingsBlob = {
     version: store.version + 1,
     mappings: nextMappings,
     unsyncedIds: nextUnsynced,
+    suppressedAutoKeys: [...suppressed],
   };
   writeRawClientMappingsBlob(nextStore);
   notifyDesktopMappingsChanged();
@@ -1291,6 +1739,7 @@ export function takeUnsyncedClientMappingsForDesktop(desktopHostId: string): Mou
     version: store.version,
     mappings: store.mappings,
     unsyncedIds: remainingUnsynced,
+    suppressedAutoKeys: store.suppressedAutoKeys ?? [],
   });
   return pending;
 }
@@ -1307,6 +1756,7 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
     version: store.version + 1,
     mappings: nextMappings,
     unsyncedIds: nextUnsynced,
+    suppressedAutoKeys: store.suppressedAutoKeys ?? [],
   });
 }
 

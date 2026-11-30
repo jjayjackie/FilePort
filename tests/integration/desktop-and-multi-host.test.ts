@@ -1202,3 +1202,67 @@ test("executeAction fast single-pass reveal skips terminal detection and double 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("DesktopActionResolver auto-resolves SMB home share with zero manual mapping", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-smb-auto-")));
+  const dataDir = join(root, "data");
+  const mountRoot = join(root, "smb-alice");
+  const repoDir = join(mountRoot, "Downloads", "File");
+  const readmePath = join(repoDir, "README.md");
+  await mkdir(repoDir, { recursive: true });
+  await writeFile(readmePath, "# hello smb\n", "utf8");
+
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  const executed: ExecCommand[] = [];
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async (cmd) => {
+        executed.push(cmd);
+      },
+    },
+    mountDiscoverer: async () => [
+      {
+        mountId: "smb-home-1",
+        liveInstanceId: "smb-live-1",
+        protocol: "smb",
+        localMountpoint: mountRoot,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/alice",
+        mountRoot: "/",
+        requiresExplicitMapping: true,
+        label: "SMB · 192.168.137.12:/alice",
+      },
+    ],
+  });
+
+  try {
+    await svc.init();
+    const res = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_smb",
+      remoteHostName: "alice-imac.local",
+      remoteHomePath: "/Users/alice",
+      sshTargetHint: "ssh://alice@192.168.137.12:22 (daemon port 6767)",
+      remotePath: "/Users/alice/Downloads/File/README.md",
+      remoteParentDir: "/Users/alice/Downloads/File",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(res.status, "launched");
+    assert.equal(executed.length, 1);
+    assert.ok(
+      executed[0].args.some((a) => a.includes("README.md")),
+      `Expected revealed path to include README.md, got: ${JSON.stringify(executed[0].args)}`,
+    );
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});

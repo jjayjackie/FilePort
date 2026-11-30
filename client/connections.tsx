@@ -19,11 +19,13 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
+  desktopInfo,
   mappingList,
   mappingRemove,
   mappingSave,
   mountsDiscover,
 } from "../shared/contracts";
+import { inferBestRemotePrefixForMount, parseSshTargetHint } from "../shared/mount-parsers";
 import {
   deviceSettingsDefinition,
   hostSettingsDefinition,
@@ -34,10 +36,15 @@ import {
   type RemoteShellFlavor,
 } from "../shared/schemas";
 import { randomUuidClient } from "./crypto";
-import { resolveUnifiedDesktopBridge } from "./local-desktop";
+import { autoMaterializeMountMappings, resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
 import { Badge, Banner, Button, Divider, useText } from "./ui";
-import { subscribeDesktopMappingsChanged, type RegisteredDesktopHostBridge } from "./web";
+import {
+  readHostCapabilitiesMeta,
+  rememberHostCapabilitiesMeta,
+  subscribeDesktopMappingsChanged,
+  type RegisteredDesktopHostBridge,
+} from "./web";
 
 function normalizeLocalPrefixForMatch(value: string): string {
   const trimmed = value.trim().replaceAll("\\", "/");
@@ -76,6 +83,10 @@ export function QuickMountBindModal({
   remoteHostLabel,
   remotePrefix,
   remoteFlavor,
+  remoteHomePath,
+  workspaceRootPath,
+  remoteHostName,
+  sshTargetHint,
   hasPendingAction = true,
   onBound,
   onClose,
@@ -87,6 +98,10 @@ export function QuickMountBindModal({
   remoteHostLabel: string;
   remotePrefix: string;
   remoteFlavor: PlatformFlavor;
+  remoteHomePath?: string | null;
+  workspaceRootPath?: string | null;
+  remoteHostName?: string | null;
+  sshTargetHint?: string;
   hasPendingAction?: boolean;
   onBound(): void;
   onClose(): void;
@@ -106,11 +121,26 @@ export function QuickMountBindModal({
   const [saving, setSaving] = useState(false);
   const initializedForOpenRef = useRef(false);
 
+  const parsedSshHint = parseSshTargetHint(sshTargetHint);
+
   const loadModalState = useCallback(
     async (forceMountScan: boolean, prefillFromExisting: boolean) => {
       if (!desktopBridge) return;
       setLoading(true);
       try {
+        if (prefillFromExisting) {
+          await autoMaterializeMountMappings({
+            bridge: desktopBridge,
+            remoteHostId,
+            remoteHostLabel,
+            remoteHomePath,
+            workspaceRootPath,
+            sampleRemotePath: remotePrefix,
+            remoteHostName,
+            sshTargetHint,
+            remoteFlavor,
+          }).catch(() => null);
+        }
         const [mountsRes, mapRes] = await Promise.all([
           desktopBridge.discoverMounts(forceMountScan).catch(() => ({ mounts: [] as DiscoveredMount[] })),
           desktopBridge.listMappings().catch(() => ({ revision: "rev-0-empty", mappings: [] as MountMapping[] })),
@@ -127,6 +157,19 @@ export function QuickMountBindModal({
             setSelectedMount(
               mountsRes.mounts.find((m) => m.mountId === first.mountIdentity) ?? null,
             );
+          } else if (mountsRes.mounts.length === 1 && mountsRes.mounts[0].localMountpoint) {
+            const single = mountsRes.mounts[0];
+            const inferred = inferBestRemotePrefixForMount(single, {
+              remotePath: remotePrefix,
+              workspaceRootPath,
+              remoteHomePath,
+              sshUser: parseSshTargetHint(sshTargetHint)?.user ?? single.remoteUser,
+              remoteFlavor,
+            });
+            setEditingMappingId(null);
+            setSelectedMount(single);
+            setLocalPrefix(single.localMountpoint);
+            setPrefixInput(inferred ?? remotePrefix ?? "/");
           } else {
             setEditingMappingId(null);
             setPrefixInput(remotePrefix || "/");
@@ -138,7 +181,17 @@ export function QuickMountBindModal({
         setLoading(false);
       }
     },
-    [desktopBridge, remoteHostId, remotePrefix],
+    [
+      desktopBridge,
+      remoteFlavor,
+      remoteHomePath,
+      remoteHostId,
+      remoteHostLabel,
+      remoteHostName,
+      remotePrefix,
+      sshTargetHint,
+      workspaceRootPath,
+    ],
   );
 
   useEffect(() => {
@@ -239,7 +292,11 @@ export function QuickMountBindModal({
     <Modal title={t("connections.quickBindTitle")} open={open} onOpenChange={(next) => !next && onClose()}>
       <Modal.Content>
         <View style={{ gap: 10 }}>
-          <Text style={tx.muted}>{t("connections.quickBindHint", { host: remoteHostLabel })}</Text>
+          <Text style={tx.muted}>
+            {t(hostMappings.length > 0 ? "connections.quickBindMatchedHint" : "connections.quickBindHint", {
+              host: remoteHostLabel,
+            })}
+          </Text>
           {desktopLabel ? (
             <View style={{ flexDirection: "row" }}>
               <Badge theme={theme} label={t("connections.activeDesktopHost", { host: desktopLabel })} />
@@ -264,13 +321,18 @@ export function QuickMountBindModal({
                     backgroundColor: c.surface1,
                   }}
                 >
-                  <View style={{ flex: 1, gap: 2 }}>
+                  <View style={{ flex: 1, gap: 3 }}>
                     <Text numberOfLines={1} style={tx.mono}>
                       {m.remotePrefix} → {m.localPrefix}
                     </Text>
-                    <Text numberOfLines={1} style={tx.muted}>
-                      {m.protocol.toUpperCase()}
-                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text numberOfLines={1} style={tx.muted}>
+                        {m.protocol.toUpperCase()}
+                      </Text>
+                      {m.id.startsWith("map-auto-") ? (
+                        <Badge theme={theme} label={t("connections.autoBadge")} />
+                      ) : null}
+                    </View>
                   </View>
                   <View style={{ flexDirection: "row", gap: 6 }}>
                     <Button
@@ -305,44 +367,60 @@ export function QuickMountBindModal({
           ) : mounts.length > 0 ? (
             <View style={{ gap: 6 }}>
               <Text style={tx.microLabel}>{t("connections.mountsSection")}</Text>
-              {mounts.map((m) => (
-                <View
-                  key={m.mountId}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    padding: 8,
-                    borderWidth: 1,
-                    borderColor: selectedMount?.mountId === m.mountId ? c.accent : c.border,
-                    borderRadius: 5,
-                    backgroundColor: c.surface1,
-                  }}
-                >
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text numberOfLines={1} style={tx.mono}>
-                      {m.localMountpoint ?? m.remoteUri ?? m.mountId}
-                    </Text>
-                    <Text numberOfLines={1} style={tx.muted}>
-                      {m.protocol.toUpperCase()}
-                      {m.remoteHost ? ` · ${m.remoteHost}` : ""}
-                      {m.remotePrefix ? `:${m.remotePrefix}` : ""}
-                    </Text>
-                  </View>
-                  <Button
-                    theme={theme}
-                    label={t("connections.bindMount")}
-                    compact
-                    variant={selectedMount?.mountId === m.mountId ? "primary" : "secondary"}
-                    onPress={() => {
-                      setSelectedMount(m);
-                      if (m.localMountpoint) setLocalPrefix(m.localMountpoint);
-                      if (m.remotePrefix) setPrefixInput(m.remotePrefix);
+              {mounts.map((m) => {
+                const inferred = inferBestRemotePrefixForMount(m, {
+                  remotePath: remotePrefix,
+                  workspaceRootPath,
+                  remoteHomePath,
+                  sshUser: parsedSshHint?.user ?? m.remoteUser,
+                  remoteFlavor,
+                });
+                const isAlreadyBound = hostMappings.some(
+                  (hm) =>
+                    hm.mountIdentity === m.mountId ||
+                    (m.localMountpoint &&
+                      normalizeLocalPrefixForMatch(hm.localPrefix) === normalizeLocalPrefixForMatch(m.localMountpoint)),
+                );
+                return (
+                  <View
+                    key={m.mountId}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: 8,
+                      borderWidth: 1,
+                      borderColor: selectedMount?.mountId === m.mountId ? c.accent : c.border,
+                      borderRadius: 5,
+                      backgroundColor: c.surface1,
                     }}
-                  />
-                </View>
-              ))}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text numberOfLines={1} style={tx.mono}>
+                        {m.localMountpoint ?? m.remoteUri ?? m.mountId}
+                      </Text>
+                      <Text numberOfLines={1} style={tx.muted}>
+                        {m.protocol.toUpperCase()}
+                        {m.remoteHost ? ` · ${m.remoteHost}` : ""}
+                        {m.remotePrefix ? `:${m.remotePrefix}` : ""}
+                        {inferred && inferred !== m.remotePrefix ? ` → ${inferred}` : ""}
+                      </Text>
+                    </View>
+                    <Button
+                      theme={theme}
+                      label={isAlreadyBound ? t("connections.boundBadge") : t("connections.bindMount")}
+                      compact
+                      variant={selectedMount?.mountId === m.mountId ? "primary" : "secondary"}
+                      onPress={() => {
+                        setSelectedMount(m);
+                        if (m.localMountpoint) setLocalPrefix(m.localMountpoint);
+                        setPrefixInput(inferred ?? m.remotePrefix ?? remotePrefix ?? "/");
+                      }}
+                    />
+                  </View>
+                );
+              })}
             </View>
           ) : (
             <Text style={tx.muted}>{t("connections.noMounts")}</Text>
@@ -413,6 +491,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const devicePrefs = useSettings(deviceSettingsDefinition);
   const hosts = useHosts();
 
+  const callDesktopInfo = useRpc(desktopInfo);
   const callMountsDiscover = useRpc(mountsDiscover);
   const callMappingList = useRpc(mappingList);
   const callMappingSave = useRpc(mappingSave);
@@ -453,12 +532,25 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
     async (forceRefresh = false) => {
       setMountBusy(true);
       try {
-        const resolved = await resolveUnifiedDesktopBridge({
-          currentHostId: host.id,
-          hosts,
-          preferredDesktopHostId: persistedDesktopHostId,
-          forceRefresh,
-        });
+        const [selfInfo, resolved] = await Promise.all([
+          callDesktopInfo({}).catch(() => null),
+          resolveUnifiedDesktopBridge({
+            currentHostId: host.id,
+            hosts,
+            preferredDesktopHostId: persistedDesktopHostId,
+            forceRefresh,
+          }),
+        ]);
+        if (selfInfo) {
+          rememberHostCapabilitiesMeta({
+            hostId: host.id,
+            label: host.label,
+            homePath: selfInfo.capabilities.homePath,
+            hostname: selfInfo.capabilities.hostname,
+            os: selfInfo.capabilities.os,
+            pathFlavor: selfInfo.capabilities.pathFlavor,
+          });
+        }
         activeBridgeRef.current = resolved?.bridge ?? null;
         if (resolved?.bridge) {
           const desktopName =
@@ -470,6 +562,33 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           if (!resolved.isLocalSelf) {
             setRemoteHostId((prev) => prev || host.id);
             setRemoteHostLabel((prev) => prev || host.label);
+            await autoMaterializeMountMappings({
+              bridge: resolved.bridge,
+              remoteHostId: host.id,
+              remoteHostLabel: host.label,
+              remoteHomePath: selfInfo?.capabilities.homePath ?? null,
+              remoteHostName: selfInfo?.capabilities.hostname ?? null,
+              sshTargetHint: resolved.sshTargetHint,
+              remoteFlavor: selfInfo?.capabilities.pathFlavor ?? "posix",
+              clearSuppressed: forceRefresh,
+            }).catch(() => null);
+          } else {
+            const connected = resolved.bridge.cachedInfo?.connectedHosts ?? [];
+            for (const conn of connected) {
+              if (conn.serverId === host.id) continue;
+              const meta = readHostCapabilitiesMeta(conn.serverId);
+              await autoMaterializeMountMappings({
+                bridge: resolved.bridge,
+                remoteHostId: conn.serverId,
+                remoteHostLabel: conn.label ?? meta?.label ?? conn.serverId,
+                remoteHomePath: meta?.homePath ?? null,
+                workspaceRootPath: meta?.workspaceRootPath ?? null,
+                remoteHostName: meta?.hostname ?? null,
+                sshTargetHint: conn.targetDescription,
+                remoteFlavor: meta?.pathFlavor ?? "posix",
+                clearSuppressed: forceRefresh,
+              }).catch(() => null);
+            }
           }
           const [mRes, mapRes] = await Promise.all([
             resolved.bridge.discoverMounts(forceRefresh),
@@ -494,7 +613,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
         setMountBusy(false);
       }
     },
-    [callMappingList, callMountsDiscover, host.id, host.label, hosts, persistedDesktopHostId],
+    [callDesktopInfo, callMappingList, callMountsDiscover, host.id, host.label, hosts, persistedDesktopHostId],
   );
 
   useEffect(() => {
@@ -823,49 +942,79 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             {mounts.length > 0 ? (
               <View style={{ gap: 6 }}>
                 <Text style={tx.microLabel}>{t("connections.mountsSection")}</Text>
-                {mounts.map((m) => (
-                  <View
-                    key={m.mountId}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      padding: 8,
-                      borderWidth: 1,
-                      borderColor: c.border,
-                      borderRadius: 5,
-                      backgroundColor: c.surface0,
-                    }}
-                  >
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text numberOfLines={1} style={tx.mono}>
-                        {m.localMountpoint ?? m.remoteUri ?? m.mountId}
-                      </Text>
-                      <Text numberOfLines={1} style={tx.muted}>
-                        {m.protocol.toUpperCase()}
-                        {m.remoteHost ? ` · ${m.remoteHost}` : ""}
-                        {m.remotePrefix ? `:${m.remotePrefix}` : ""}
-                      </Text>
-                    </View>
-                    <Button
-                      theme={theme}
-                      label={t("connections.bindMount")}
-                      compact
-                      onPress={() => {
-                        setEditingMappingId(null);
-                        setLocalPrefix(m.localMountpoint ?? "");
-                        setRemotePrefix(m.remotePrefix ?? "/");
-                        setProtocol(m.protocol);
-                        setMountIdentity(m.mountId);
-                        setSshHost(m.remoteHost ?? "");
-                        setSshUser(m.remoteUser ?? "");
-                        const isSsh = m.protocol === "sshfs" || m.protocol === "sftp" || m.protocol === "fuse-t";
-                        setSshPort(isSsh && m.remotePort ? String(m.remotePort) : "");
+                {mounts.map((m) => {
+                  const connectedHosts = activeBridgeRef.current?.cachedInfo?.connectedHosts ?? [];
+                  const matchedConn = m.remoteHost
+                    ? connectedHosts.find((ch) => {
+                        const hint = parseSshTargetHint(ch.targetDescription);
+                        return hint?.host.toLowerCase() === m.remoteHost?.toLowerCase();
+                      })
+                    : undefined;
+                  const targetHostIdForInfer = matchedConn?.serverId ?? (remoteHostId || host.id);
+                  const targetMeta = readHostCapabilitiesMeta(targetHostIdForInfer);
+                  const parsedConnHint = matchedConn ? parseSshTargetHint(matchedConn.targetDescription) : null;
+                  const inferred = inferBestRemotePrefixForMount(m, {
+                    remoteHomePath: targetMeta?.homePath ?? null,
+                    workspaceRootPath: targetMeta?.workspaceRootPath ?? null,
+                    sshUser: parsedConnHint?.user ?? m.remoteUser,
+                    remoteFlavor: targetMeta?.pathFlavor ?? "posix",
+                  });
+                  const isBound = mappings.some(
+                    (mp) =>
+                      mp.mountIdentity === m.mountId ||
+                      (m.localMountpoint &&
+                        normalizeLocalPrefixForMatch(mp.localPrefix) === normalizeLocalPrefixForMatch(m.localMountpoint)),
+                  );
+                  return (
+                    <View
+                      key={m.mountId}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: 8,
+                        borderWidth: 1,
+                        borderColor: c.border,
+                        borderRadius: 5,
+                        backgroundColor: c.surface0,
                       }}
-                    />
-                  </View>
-                ))}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text numberOfLines={1} style={tx.mono}>
+                          {m.localMountpoint ?? m.remoteUri ?? m.mountId}
+                        </Text>
+                        <Text numberOfLines={1} style={tx.muted}>
+                          {m.protocol.toUpperCase()}
+                          {m.remoteHost ? ` · ${m.remoteHost}` : ""}
+                          {m.remotePrefix ? `:${m.remotePrefix}` : ""}
+                          {inferred && inferred !== m.remotePrefix ? ` → ${inferred}` : ""}
+                        </Text>
+                      </View>
+                      <Button
+                        theme={theme}
+                        label={isBound ? t("connections.boundBadge") : t("connections.bindMount")}
+                        compact
+                        onPress={() => {
+                          setEditingMappingId(null);
+                          if (matchedConn) {
+                            setRemoteHostId(matchedConn.serverId);
+                            const hostSummary = hosts.find((h) => h.serverId === matchedConn.serverId);
+                            setRemoteHostLabel(hostSummary?.label ?? matchedConn.label ?? matchedConn.serverId);
+                          }
+                          setLocalPrefix(m.localMountpoint ?? "");
+                          setRemotePrefix(inferred ?? m.remotePrefix ?? "/");
+                          setProtocol(m.protocol);
+                          setMountIdentity(m.mountId);
+                          setSshHost(m.remoteHost ?? "");
+                          setSshUser(m.remoteUser ?? parsedConnHint?.user ?? "");
+                          const isSsh = m.protocol === "sshfs" || m.protocol === "sftp" || m.protocol === "fuse-t";
+                          setSshPort(isSsh && m.remotePort ? String(m.remotePort) : "");
+                        }}
+                      />
+                    </View>
+                  );
+                })}
               </View>
             ) : null}
 
@@ -892,6 +1041,9 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                         <Text style={[tx.body, { fontWeight: "600" }]}>{m.remoteHostLabel}</Text>
                         <Badge theme={theme} label={m.protocol.toUpperCase()} />
+                        {m.id.startsWith("map-auto-") ? (
+                          <Badge theme={theme} label={t("connections.autoBadge")} />
+                        ) : null}
                       </View>
                       <Text numberOfLines={1} style={tx.monoMuted}>
                         {m.remotePrefix} → {m.localPrefix}

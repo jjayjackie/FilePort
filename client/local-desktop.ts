@@ -23,6 +23,7 @@ import {
 } from "../shared/frames";
 import {
   expandCandidateSshHosts,
+  inferMountRemotePrefixes,
   joinPathForFlavor,
   parseDarwinMountOutput,
   parseGioMountList,
@@ -46,9 +47,12 @@ import type {
 } from "../shared/schemas";
 import {
   clearClientMappingsStore,
+  clearSuppressedAutoMountsForHost,
   detectClientWindowsLike,
+  isAutoMountSuppressed,
   listDesktopHostBridges,
   readClientMappingsStore,
+  readHostCapabilitiesMeta,
   removeClientMappingLocal,
   saveClientMappingLocal,
   type DesktopExecuteRequest,
@@ -891,20 +895,17 @@ function createZeroInstallBridge(
     if (candidateHosts.size > 0) {
       for (const mount of fullState.mounts) {
         if (!mount.remoteHost || !candidateHosts.has(mount.remoteHost.toLowerCase())) continue;
-        const prefixes: string[] = [];
-        const addPrefix = (p?: string | null) => {
-          const clean = p?.trim();
-          if (clean && isAbsolutePathForFlavor(clean, remoteFlavor) && !prefixes.includes(clean)) {
-            prefixes.push(clean);
-          }
-        };
-        addPrefix(mount.remotePrefix);
-        if (!mount.remotePrefix) {
-          addPrefix(req.remoteHomePath);
-          addPrefix("/");
-        }
-        for (const prefix of prefixes) {
-          const m = matchRemotePrefix(prefix, remotePath, remoteFlavor, fullState.pathFlavor);
+        const inferred = inferMountRemotePrefixes(mount, {
+          remotePath,
+          remoteHomePath: req.remoteHomePath,
+          sshUser: parsedHint?.user ?? mount.remoteUser,
+          remoteFlavor,
+        });
+        const prefixesToTry = inferred.filter(
+          (cand) => cand.confidence === "exact" || !mount.remotePrefix,
+        );
+        for (const cand of prefixesToTry) {
+          const m = matchRemotePrefix(cand.remotePrefix, remotePath, remoteFlavor, fullState.pathFlavor);
           if (!m.matched) continue;
           if (mount.localMountpoint) {
             const localPath = joinPathForFlavor(mount.localMountpoint, m.relativeSegments, fullState.pathFlavor);
@@ -1364,4 +1365,227 @@ export async function resolveUnifiedDesktopBridge(input: {
   }
 
   return null;
+}
+
+function normalizeLocalPrefixKey(raw: string): string {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (/^[a-zA-Z]:$/.test(cleaned)) return `${cleaned.toLowerCase()}/`;
+  if (/^[a-zA-Z]:\//.test(cleaned)) return cleaned.toLowerCase();
+  return cleaned.length > 0 ? cleaned : "/";
+}
+
+function stripMdnsSuffix(host: string): string {
+  return host.replace(/\.(local|lan)$/i, "");
+}
+
+async function probeFirstExistingPrefixOnDaemon(
+  state: ZeroInstallLocalState,
+  candidates: ReadonlyArray<{ remotePrefix: string; localTestPath: string }>,
+): Promise<string | null> {
+  if (candidates.length === 0) return null;
+  let api: ReturnType<typeof getPaseoClient>;
+  try {
+    api = getPaseoClient(state.localServerId);
+  } catch {
+    return null;
+  }
+
+  let command: string;
+  let args: string[];
+  if (state.os === "win32") {
+    const jsonB64 = encodeUtf8Base64(JSON.stringify(candidates.map((c) => c.localTestPath.replaceAll("/", "\\"))));
+    const script =
+      `$paths = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${jsonB64}')) | ConvertFrom-Json; ` +
+      "$hit = -1; " +
+      "for ($i = 0; $i -lt $paths.Count; $i++) { if (Test-Path -LiteralPath $paths[$i]) { $hit = $i; break } }; " +
+      "if ($hit -ge 0) { Write-Output ('===FP_MATCH_IDX=' + $hit + '===') } else { Write-Output '===FP_MATCH_NONE===' }; " +
+      "Start-Sleep -Milliseconds 400";
+    command = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(script)];
+  } else {
+    command = "/bin/sh";
+    args = [
+      "-c",
+      'i=0; for p in "$@"; do if [ -e "$p" ]; then printf "===FP_MATCH_IDX=%s===\\n" "$i"; sleep 1; exit 0; fi; i=$((i+1)); done; echo "===FP_MATCH_NONE==="; sleep 1',
+      "fp",
+      ...candidates.map((c) => c.localTestPath),
+    ];
+  }
+
+  let handle: Awaited<ReturnType<typeof api.terminals.create>>;
+  try {
+    handle = await api.terminals.create({
+      workspaceId: state.workspaceId,
+      cwd: state.cwd,
+      name: "FilePort AutoMap",
+      command,
+      args,
+      size: { rows: 16, cols: 240 },
+    });
+  } catch {
+    return null;
+  }
+
+  try {
+    const deadline = Date.now() + PATH_VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const cap = await handle.capture({ stripAnsi: true }).catch(() => null);
+      if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
+        const joined = cap.lines.join("\n");
+        const matchIdx = /===FP_MATCH_IDX=(\d+)===/.exec(joined);
+        if (matchIdx) {
+          const idx = Number.parseInt(matchIdx[1], 10);
+          return candidates[idx]?.remotePrefix ?? null;
+        }
+        if (joined.includes("===FP_MATCH_NONE===")) {
+          return null;
+        }
+      }
+      await delayMs(PATH_VERIFY_POLL_MS);
+    }
+    return null;
+  } finally {
+    void handle.kill().catch(() => {});
+  }
+}
+
+/**
+ * Automatically infers and materializes local mount mappings (e.g. SMB `192.168.137.12:/victel` ->
+ * `/Users/victel -> Z:\` or home-relative SSHFS) into Saved Mount Mappings so the user never has
+ * to fill in remote/local paths manually — while honoring explicit removals until `clearSuppressed: true`.
+ */
+export async function autoMaterializeMountMappings(input: {
+  bridge: RegisteredDesktopHostBridge;
+  remoteHostId: string;
+  remoteHostLabel: string;
+  remoteHomePath?: string | null;
+  workspaceRootPath?: string | null;
+  sampleRemotePath?: string | null;
+  remoteHostName?: string | null;
+  sshTargetHint?: string | null;
+  remoteFlavor?: PlatformFlavor;
+  clearSuppressed?: boolean;
+}): Promise<{ revision: string; mappings: MountMapping[]; addedCount: number }> {
+  if (input.clearSuppressed) {
+    clearSuppressedAutoMountsForHost(input.remoteHostId);
+  }
+
+  const cachedMeta = readHostCapabilitiesMeta(input.remoteHostId);
+  const remoteHomePath = input.remoteHomePath ?? cachedMeta?.homePath ?? null;
+  const workspaceRootPath = input.workspaceRootPath ?? cachedMeta?.workspaceRootPath ?? null;
+  const sampleRemotePath = input.sampleRemotePath ?? workspaceRootPath;
+  const remoteHostName = input.remoteHostName ?? cachedMeta?.hostname ?? null;
+  const remoteFlavor: PlatformFlavor = input.remoteFlavor ?? cachedMeta?.pathFlavor ?? "posix";
+
+  const [mountsRes, mapRes] = await Promise.all([
+    input.bridge.discoverMounts(Boolean(input.clearSuppressed)).catch(() => ({ mounts: [] as DiscoveredMount[] })),
+    input.bridge.listMappings().catch(() => ({ revision: "rev-0-empty", mappings: [] as MountMapping[] })),
+  ]);
+
+  let revision = mapRes.revision;
+  let mappings = mapRes.mappings;
+  let addedCount = 0;
+
+  if (mountsRes.mounts.length === 0) {
+    return { revision, mappings, addedCount };
+  }
+
+  const zeroState = input.bridge.hostId ? stateByLocalServerId.get(input.bridge.hostId) ?? null : null;
+  const sshAliases = zeroState?.sshAliases ?? [];
+  const connectedEntry = input.bridge.cachedInfo?.connectedHosts.find((h) => h.serverId === input.remoteHostId);
+  const parsedHint = parseSshTargetHint(input.sshTargetHint ?? connectedEntry?.targetDescription);
+
+  const seedHosts: Array<string | null | undefined> = [parsedHint?.host, remoteHostName];
+  if (remoteHostName) {
+    seedHosts.push(stripMdnsSuffix(remoteHostName));
+  }
+  if (isSafeSshHost(input.remoteHostLabel)) {
+    seedHosts.push(input.remoteHostLabel, stripMdnsSuffix(input.remoteHostLabel));
+  }
+  const candidateHosts = expandCandidateSshHosts(seedHosts, sshAliases);
+
+  const localFlavor: PlatformFlavor =
+    input.bridge.cachedInfo?.capabilities.pathFlavor ?? (zeroState?.pathFlavor ?? "posix");
+
+  const hostMatches = (mountHost: string | null): boolean => {
+    if (!mountHost) return false;
+    const lower = mountHost.trim().toLowerCase();
+    return candidateHosts.has(lower) || candidateHosts.has(stripMdnsSuffix(lower));
+  };
+
+  for (const mount of mountsRes.mounts) {
+    if (!mount.localMountpoint) continue;
+    if (!hostMatches(mount.remoteHost)) continue;
+
+    const normMountLocal = normalizeLocalPrefixKey(mount.localMountpoint);
+    const alreadyMapped = mappings.some(
+      (m) =>
+        m.remoteHostId === input.remoteHostId &&
+        (m.mountIdentity === mount.mountId || normalizeLocalPrefixKey(m.localPrefix) === normMountLocal),
+    );
+    if (alreadyMapped) continue;
+
+    if (isAutoMountSuppressed(input.remoteHostId, mount.mountId, mount.localMountpoint)) {
+      continue;
+    }
+
+    const candidates = inferMountRemotePrefixes(mount, {
+      remotePath: sampleRemotePath,
+      workspaceRootPath,
+      remoteHomePath,
+      sshUser: parsedHint?.user ?? mount.remoteUser,
+      remoteFlavor,
+    });
+
+    let chosenPrefix: string | null = candidates.find((c) => c.confidence === "exact")?.remotePrefix ?? null;
+
+    if (!chosenPrefix && zeroState && sampleRemotePath && isAbsolutePathForFlavor(sampleRemotePath, remoteFlavor)) {
+      const probeItems: Array<{ remotePrefix: string; localTestPath: string }> = [];
+      for (const cand of candidates) {
+        if (cand.confidence !== "fallback") continue;
+        const m = matchRemotePrefix(cand.remotePrefix, sampleRemotePath, remoteFlavor, localFlavor);
+        if (!m.matched || m.relativeSegments.length === 0) continue;
+        probeItems.push({
+          remotePrefix: cand.remotePrefix,
+          localTestPath: joinPathForFlavor(mount.localMountpoint, m.relativeSegments, localFlavor),
+        });
+      }
+      if (probeItems.length > 0) {
+        chosenPrefix = await probeFirstExistingPrefixOnDaemon(zeroState, probeItems);
+      }
+    }
+
+    if (!chosenPrefix) continue;
+
+    const isSshProto =
+      mount.protocol === "sshfs" || mount.protocol === "sftp" || mount.protocol === "fuse-t";
+    const autoMapping: MountMapping = {
+      id: `map-auto-${mount.mountId.slice(0, 12)}`,
+      desktopHostId: input.bridge.hostId ?? input.bridge.cachedInfo?.selfServerId ?? "local",
+      remoteHostId: input.remoteHostId,
+      remoteHostLabel: input.remoteHostLabel,
+      remotePrefix: chosenPrefix,
+      remoteFlavor,
+      remoteShellFlavor: remoteFlavor === "posix" ? "posix" : "unknown",
+      localPrefix: mount.localMountpoint,
+      protocol: mount.protocol,
+      mountIdentity: mount.mountId,
+      sshHost: mount.remoteHost ?? parsedHint?.host ?? null,
+      sshUser: mount.remoteUser ?? parsedHint?.user ?? null,
+      sshPort: isSshProto ? (mount.remotePort ?? parsedHint?.port ?? 22) : null,
+      enabled: true,
+    };
+
+    const saved = await input.bridge.saveMapping(revision, autoMapping).catch(() => null);
+    if (saved && saved.status === "saved") {
+      revision = saved.revision;
+      mappings = saved.mappings;
+      addedCount += 1;
+    } else if (saved && saved.status === "conflict") {
+      revision = saved.revision;
+      mappings = saved.mappings;
+    }
+  }
+
+  return { revision, mappings, addedCount };
 }

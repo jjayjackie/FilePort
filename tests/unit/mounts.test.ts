@@ -4,6 +4,7 @@ import { parseDarwinMountOutput } from "../../server/desktop/mounts/darwin";
 import { parseGioMountList, parseLinuxMountInfo, unescapeMountInfoField } from "../../server/desktop/mounts/linux";
 import { parseSshfsWinUnc, parseWindowsNetUseOutput, parseWindowsSmbMappingsJson } from "../../server/desktop/mounts/win32";
 import { parseSshConfigAliases, parseSshTargetHint } from "../../server/desktop/resolve";
+import { inferBestRemotePrefixForMount, inferMountRemotePrefixes } from "../../shared/mount-parsers";
 
 test("Linux /proc/self/mountinfo parser parses mountRoot, escaped spaces, IPv6 SSHFS, and strips credentials", () => {
   assert.equal(unescapeMountInfoField("/mnt/my\\040build\\040box"), "/mnt/my build box");
@@ -252,4 +253,79 @@ Host gpu-node
   });
   assert.equal(parseSshTargetHint("http://127.0.0.1:6767"), null);
   assert.equal(parseSshTargetHint("ssh://-oProxyCommand=bad"), null);
+});
+
+test("inferMountRemotePrefixes and inferBestRemotePrefixForMount infer SMB home/subfolder shares, SSHFS-Win home subpaths, and preserve strict root-relative SSHFS", () => {
+  // 1. SMB home share (`\\192.168.137.12\victel`) -> `/Users/victel` (exact!)
+  const smbHomeMounts = parseWindowsSmbMappingsJson(
+    JSON.stringify([
+      { LocalPath: "Z:", RemotePath: "\\\\192.168.137.12\\victel", Status: "OK" },
+    ]),
+  );
+  assert.equal(smbHomeMounts.length, 1);
+  const homeCandidates = inferMountRemotePrefixes(smbHomeMounts[0], {
+    remoteHomePath: "/Users/victel",
+    workspaceRootPath: "/Users/victel/Downloads/File",
+    remotePath: "/Users/victel/Downloads/File/README.md",
+    sshUser: "victel",
+    remoteFlavor: "posix",
+  });
+  assert.equal(homeCandidates[0]?.remotePrefix, "/Users/victel");
+  assert.equal(homeCandidates[0]?.confidence, "exact");
+  assert.equal(
+    inferBestRemotePrefixForMount(smbHomeMounts[0], {
+      remoteHomePath: "/Users/victel",
+      workspaceRootPath: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+    }),
+    "/Users/victel",
+  );
+
+  // 2. SMB subfolder share (`\\192.168.137.12\Downloads`) matching workspace ancestor -> `/Users/victel/Downloads`
+  const smbDownloads = parseWindowsSmbMappingsJson(
+    JSON.stringify([
+      { LocalPath: "Y:", RemotePath: "\\\\192.168.137.12\\Downloads", Status: "OK" },
+    ]),
+  );
+  assert.equal(
+    inferBestRemotePrefixForMount(smbDownloads[0], {
+      remoteHomePath: "/Users/victel",
+      workspaceRootPath: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+    }),
+    "/Users/victel/Downloads",
+  );
+
+  // 3. SSHFS-Win home-relative subpath (`\\sshfs\alice@host\projects`) -> `/home/alice/projects`
+  const sshfsHomeSub = parseWindowsNetUseOutput(`
+Status       Local     Remote                                Network
+-------------------------------------------------------------------------------
+OK           Q:        \\\\sshfs\\alice@dev.local\\projects  WinFsp.Np
+`);
+  assert.equal(sshfsHomeSub.length, 1);
+  assert.equal(sshfsHomeSub[0].requiresExplicitMapping, true);
+  assert.equal(sshfsHomeSub[0].mountRoot, "projects");
+  assert.equal(
+    inferBestRemotePrefixForMount(sshfsHomeSub[0], {
+      remoteHomePath: "/home/alice",
+      remoteFlavor: "posix",
+    }),
+    "/home/alice/projects",
+  );
+
+  // 4. Root-relative SSHFS (`\\sshfs.r\alice@host\srv\projects`) MUST stay strictly `["/srv/projects"]`
+  const sshfsRoot = parseWindowsNetUseOutput(`
+Status       Local     Remote                                      Network
+-------------------------------------------------------------------------------
+OK           R:        \\\\sshfs.r\\alice@dev.local\\srv\\projects WinFsp.Np
+`);
+  assert.equal(sshfsRoot.length, 1);
+  assert.deepEqual(
+    inferMountRemotePrefixes(sshfsRoot[0], {
+      remoteHomePath: "/home/alice",
+      workspaceRootPath: "/home/alice/other",
+      remoteFlavor: "posix",
+    }).map((c) => c.remotePrefix),
+    ["/srv/projects"],
+  );
 });

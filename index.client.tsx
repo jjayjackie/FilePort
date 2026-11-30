@@ -10,9 +10,11 @@ import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
 import { disposeHostTransferQueue } from "./client/transfers";
 import {
+  makeAutoMountSuppressKey,
   mirrorDaemonMappingsToClient,
   notifyDesktopMappingsChanged,
   registerDesktopHostBridge,
+  suppressAutoMountKey,
   takeUnsyncedClientMappingsForDesktop,
   type DesktopInfoSnapshot,
   type RegisteredDesktopHostBridge,
@@ -20,10 +22,20 @@ import {
 import {
   desktopExecute,
   desktopInfo,
+  dirList,
+  dirResolvePath,
+  downloadClose,
+  downloadPrepare,
+  downloadRead,
+  downloadRead64,
+  jobStatus,
   mappingList,
   mappingRemove,
   mappingSave,
   mountsDiscover,
+  opStatus,
+  sessionOpen,
+  trashPut,
 } from "./shared/contracts";
 
 const PANEL_ID = "browser";
@@ -46,6 +58,62 @@ export default function contribute(client: PluginClientContext) {
   const bridge: RegisteredDesktopHostBridge = {
     key: bridgeKey,
     cachedInfo: null,
+    workspaceRpc: {
+      async sessionOpen(workspaceId) {
+        const res = await client.rpc(sessionOpen, { workspaceId, protocol: 1 });
+        return {
+          session: res.session,
+          initialDir: { dir: res.initialDir.dir, displayPath: res.initialDir.displayPath },
+        };
+      },
+      async dirResolvePath(session, path) {
+        const res = await client.rpc(dirResolvePath, { session, path });
+        return {
+          status: res.status,
+          directory: res.directory ? { dir: res.directory.dir, displayPath: res.directory.displayPath } : undefined,
+        };
+      },
+      async dirList(session, dir, cursor) {
+        const res = await client.rpc(dirList, {
+          session,
+          dir,
+          cursor,
+          limit: 200,
+          hidden: true,
+          sort: "name",
+          direction: "asc",
+        });
+        return { items: res.items, nextCursor: res.nextCursor };
+      },
+      downloadPrepare(input) {
+        return client.rpc(downloadPrepare, input);
+      },
+      async jobStatus(session, jobId) {
+        const res = await client.rpc(jobStatus, { session, jobId, limit: 1 });
+        return {
+          status: res.status,
+          preparedDownload: res.preparedDownload,
+          error: res.error,
+        };
+      },
+      downloadRead(transfer, offset, length) {
+        return client.rpc(downloadRead, { transfer, offset, length });
+      },
+      downloadRead64(transfer, offset, length) {
+        return client.rpc(downloadRead64, { transfer, offset, length });
+      },
+      async downloadClose(transfer) {
+        await client.rpc(downloadClose, { transfer });
+      },
+      async trashPut(session, entries, op) {
+        const res = await client.rpc(trashPut, { session, entries, op });
+        return { pending: res.pending, conflicts: res.conflicts };
+      },
+      async opStatus(session, op) {
+        const res = await client.rpc(opStatus, { session, op });
+        return { found: res.found, receipt: res.receipt ? { status: res.receipt.status } : undefined };
+      },
+    },
     async refreshInfo(): Promise<DesktopInfoSnapshot | null> {
       try {
         const info = await client.rpc(desktopInfo, {});
@@ -114,8 +182,16 @@ export default function contribute(client: PluginClientContext) {
       return res;
     },
     async removeMapping(expectedRevision, mappingId) {
+      const before = await client.rpc(mappingList, {}).catch(() => null);
+      const removed = before?.mappings.find((m) => m.id === mappingId);
       const res = await client.rpc(mappingRemove, { expectedRevision, mappingId });
       if (res.status === "saved") {
+        if (removed) {
+          suppressAutoMountKey(
+            makeAutoMountSuppressKey(removed.remoteHostId, removed.mountIdentity, removed.localPrefix),
+          );
+          suppressAutoMountKey(makeAutoMountSuppressKey(removed.remoteHostId, null, removed.localPrefix));
+        }
         const selfId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
         if (selfId) mirrorDaemonMappingsToClient(selfId, res.mappings);
         notifyDesktopMappingsChanged();

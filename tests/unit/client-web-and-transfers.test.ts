@@ -15,7 +15,7 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * with a lightweight `react-native` (`Platform.OS = "web"`) shim so we test the EXACT client code
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
-async function loadClientModules(options: { paseoClients?: Map<string, unknown> } = {}) {
+async function loadClientModules(options: { paseoClients?: Map<string, unknown>; withLocalStorage?: boolean } = {}) {
   const [webBuild, transfersBuild, actionsBuild, editorBuild, localDesktopBuild, parsersBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
@@ -103,6 +103,7 @@ async function loadClientModules(options: { paseoClients?: Map<string, unknown> 
     }),
   ]);
 
+  const storageMap = new Map<string, string>();
   const sharedGlobal: Record<string, unknown> = {
     Uint8Array,
     Uint32Array,
@@ -118,6 +119,19 @@ async function loadClientModules(options: { paseoClients?: Map<string, unknown> 
     setTimeout,
     clearTimeout,
     crypto: globalThis.crypto,
+    ...(options.withLocalStorage
+      ? {
+          localStorage: {
+            getItem: (k: string) => storageMap.get(k) ?? null,
+            setItem: (k: string, v: string) => {
+              storageMap.set(k, String(v));
+            },
+            removeItem: (k: string) => {
+              storageMap.delete(k);
+            },
+          },
+        }
+      : {}),
   };
   sharedGlobal.globalThis = sharedGlobal;
 
@@ -1775,4 +1789,520 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
     unsub();
     unregRemoteMac();
   }
+});
+
+test("autoMaterializeMountMappings auto-saves SMB /Users/victel -> Z:\\, reveals immediately, and respects user deletion until rescan", async () => {
+  const winCalls: Array<{ command?: string; args?: string[]; name?: string }> = [];
+  const mockClients = new Map<string, unknown>([
+    [
+      "srv_win_auto",
+      {
+        hosts: {
+          list: async () => ({
+            self: { serverId: "srv_win_auto", label: "DESKTOP-KIEL7HL" },
+            hosts: [
+              {
+                serverId: "srv_imac_auto",
+                label: "victel的iMac",
+                targetDescription: "ssh://victel@192.168.137.12:22 (daemon port 6767)",
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "wks_win_auto",
+                name: "FilePort Desktop Bridge",
+                title: "FilePort Desktop Bridge",
+                workspaceDirectory: "C:\\Windows",
+              },
+            ],
+          }),
+          create: async () => ({ id: "wks_win_auto", directory: "C:\\Windows" }),
+        },
+        terminals: {
+          create: async (opts: { command?: string; args?: string[]; name?: string }) => {
+            winCalls.push(opts);
+            const isProbe = opts.name === "FilePort Probe";
+            const isVerify = opts.name === "FilePort Verify";
+            return {
+              id: `term-auto-${winCalls.length}`,
+              capture: async () => ({
+                lines: isProbe
+                  ? [
+                      "WIN32",
+                      "HOME=C:\\Users\\victel",
+                      "===FP_SMB===",
+                      '[{"LocalPath":"Z:","RemotePath":"\\\\\\\\192.168.137.12\\\\victel","Status":"OK"}]',
+                      "===FP_NET===",
+                      "===FP_SSH===",
+                      "===FP_END===",
+                    ]
+                  : isVerify
+                    ? ["===FP_PATH_OK==="]
+                    : [],
+                totalLines: 7,
+              }),
+              kill: async () => {},
+            };
+          },
+        },
+      },
+    ],
+  ]);
+
+  const { localDesktop } = await loadClientModules({ paseoClients: mockClients, withLocalStorage: true });
+  localDesktop.clearZeroInstallDesktopCache();
+
+  const resolved = await localDesktop.resolveUnifiedDesktopBridge({
+    currentHostId: "srv_imac_auto",
+    hosts: [
+      { serverId: "srv_win_auto", label: "DESKTOP-KIEL7HL", status: "online" },
+      { serverId: "srv_imac_auto", label: "victel的iMac", status: "online" },
+    ],
+  });
+  assert.ok(resolved);
+  assert.equal(resolved.isLocalSelf, false);
+
+  // 1. Auto-materialize creates `/Users/victel -> Z:\` with zero user typing!
+  const mat1 = await localDesktop.autoMaterializeMountMappings({
+    bridge: resolved.bridge,
+    remoteHostId: "srv_imac_auto",
+    remoteHostLabel: "victel的iMac",
+    remoteHomePath: "/Users/victel",
+    workspaceRootPath: "/Users/victel/Downloads/File",
+    sampleRemotePath: "/Users/victel/Downloads/File/README.md",
+    remoteHostName: "victel-imac.local",
+    sshTargetHint: resolved.sshTargetHint,
+    remoteFlavor: "posix",
+  });
+  assert.equal(mat1.addedCount, 1);
+  assert.equal(mat1.mappings.length, 1);
+  assert.equal(mat1.mappings[0].remotePrefix, "/Users/victel");
+  assert.equal(mat1.mappings[0].localPrefix, "Z:\\");
+  assert.equal(mat1.mappings[0].protocol, "smb");
+
+  // 2. Immediate zero-click reveal resolves to `Z:\Downloads\File\README.md`!
+  const rev = await resolved.bridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_imac_auto",
+    remoteHostName: "victel-imac.local",
+    remoteHomePath: "/Users/victel",
+    sshTargetHint: resolved.sshTargetHint,
+    remotePath: "/Users/victel/Downloads/File/README.md",
+    remoteParentDir: "/Users/victel/Downloads/File",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "reveal",
+  });
+  assert.equal(rev.status, "launched");
+  assert.equal(winCalls.at(-1)?.command, "C:\\Windows\\explorer.exe");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(winCalls.at(-1)?.args)),
+    ["/select,Z:\\Downloads\\File\\README.md"],
+  );
+
+  // 3. Explicit user deletion suppresses passive auto-recreation...
+  const delRes = await resolved.bridge.removeMapping(mat1.revision, mat1.mappings[0].id);
+  assert.equal(delRes.status, "saved");
+  assert.equal(delRes.mappings.length, 0);
+
+  const matSuppressed = await localDesktop.autoMaterializeMountMappings({
+    bridge: resolved.bridge,
+    remoteHostId: "srv_imac_auto",
+    remoteHostLabel: "victel的iMac",
+    remoteHomePath: "/Users/victel",
+    sshTargetHint: resolved.sshTargetHint,
+    remoteFlavor: "posix",
+  });
+  assert.equal(matSuppressed.addedCount, 0);
+  assert.equal(matSuppressed.mappings.length, 0);
+
+  // 4. ...until the user explicitly triggers "Scan mounts" (`clearSuppressed: true`)!
+  const matRescan = await localDesktop.autoMaterializeMountMappings({
+    bridge: resolved.bridge,
+    remoteHostId: "srv_imac_auto",
+    remoteHostLabel: "victel的iMac",
+    remoteHomePath: "/Users/victel",
+    sshTargetHint: resolved.sshTargetHint,
+    remoteFlavor: "posix",
+    clearSuppressed: true,
+  });
+  assert.equal(matRescan.addedCount, 1);
+  assert.equal(matRescan.mappings.length, 1);
+  assert.equal(matRescan.mappings[0].remotePrefix, "/Users/victel");
+  assert.equal(matRescan.mappings[0].localPrefix, "Z:\\");
+});
+
+test("Shared cross-workspace clipboard and executeCrossHostEntryTransfer stream files and nested folders with SHA-256 verification and cut trashPut", async () => {
+  const { web, transfers } = await loadClientModules({ withLocalStorage: true });
+
+  // 1. Shared clipboard persists across panels & notifies subscribers
+  let clipEvents = 0;
+  const unsubClip = web.subscribeSharedFileClipboard(() => {
+    clipEvents += 1;
+  });
+
+  const makeEntry = (id: string, name: string, kind: "file" | "directory", size: number, displayPath: string): FileEntry => ({
+    id,
+    name,
+    kind,
+    revision: `rev-${name}`,
+    size,
+    modifiedAt: new Date().toISOString(),
+    permissions: kind === "directory" ? "0755" : "0644",
+    hidden: false,
+    readable: true,
+    writable: true,
+    displayPath,
+  });
+
+  const fileA = makeEntry("1".repeat(64), "alpha.txt", "file", 11, "/wsA/alpha.txt");
+  const folderSub = makeEntry("2".repeat(64), "bundle", "directory", 0, "/wsA/bundle");
+  const nestedFile = makeEntry("3".repeat(64), "inner.bin", "file", 14, "/wsA/bundle/inner.bin");
+
+  web.setSharedFileClipboard({
+    mode: "cut",
+    hostId: "host_A",
+    hostLabel: "Host A",
+    sourceWorkspaceId: "wks_A",
+    sourceSession: "a".repeat(64),
+    sourceParentPath: "/wsA",
+    entries: [fileA, folderSub],
+    copiedAtMs: Date.now(),
+  });
+  assert.equal(clipEvents, 1);
+  assert.equal(web.getSharedFileClipboard()?.hostId, "host_A");
+  assert.equal(web.getSharedFileClipboard()?.entries.length, 2);
+  unsubClip();
+
+  // 2. Cross-host streaming cut of [alpha.txt, bundle/inner.bin] from Host A -> Host B
+  const srcBytesById = new Map<string, Uint8Array>([
+    [fileA.id, new TextEncoder().encode("hello-alpha")],
+    [nestedFile.id, new TextEncoder().encode("nested-payload")],
+  ]);
+  const preparedByTransfer = new Map<string, Uint8Array>();
+  const closedTransfers: string[] = [];
+  const trashedEntries: Array<{ entry: string; expectedRev: string }> = [];
+
+  const sourceRpc = {
+    sessionOpen: async () => ({ session: "a".repeat(64), initialDir: { dir: "0".repeat(64), displayPath: "/wsA" } }),
+    dirResolvePath: async (_sess: string, path: string) => ({
+      status: "ok" as const,
+      directory: { dir: "0".repeat(64), displayPath: path },
+    }),
+    dirList: async (_sess: string, dir: string) => {
+      if (dir === folderSub.id) return { items: [nestedFile], nextCursor: null };
+      return { items: [fileA, folderSub], nextCursor: null };
+    },
+    downloadPrepare: async (inp: { entry: string }) => {
+      const bytes = srcBytesById.get(inp.entry);
+      if (!bytes) throw new Error("Missing mock source file");
+      const transferId = createHash("sha256").update(inp.entry).digest("hex");
+      preparedByTransfer.set(transferId, bytes);
+      return { jobId: `job-${transferId.slice(0, 16)}` };
+    },
+    jobStatus: async (_sess: string, jobId: string) => {
+      const prefix = jobId.slice(4);
+      const hit = [...preparedByTransfer.entries()].find(([tid]) => tid.startsWith(prefix))!;
+      return {
+        status: "completed" as const,
+        preparedDownload: {
+          transfer: hit[0],
+          fileName: "streamed",
+          mimeType: "application/octet-stream",
+          totalSize: hit[1].byteLength,
+          sha256: createHash("sha256").update(hit[1]).digest("hex"),
+        },
+      };
+    },
+    downloadRead: async (transfer: string, offset: number, length: number) => {
+      const data = preparedByTransfer.get(transfer)!;
+      return data.subarray(offset, Math.min(data.byteLength, offset + length));
+    },
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+    downloadClose: async (transfer: string) => {
+      closedTransfers.push(transfer);
+    },
+    trashPut: async (_sess: string, entries: Array<{ entry: string; expectedRev: string }>) => {
+      trashedEntries.push(...entries);
+      return { conflicts: [] };
+    },
+    opStatus: async () => ({ found: false }),
+  };
+
+  const createdDirs: string[] = [];
+  const uploadsByTransfer = new Map<string, { name: string; parent: string; chunks: Uint8Array[] }>();
+  const committedFiles = new Map<string, { text: string; sha256: string }>();
+
+  const destRpc: TransferRpcBindings = {
+    wireEcho: async (b) => b,
+    entryCreate: async ({ name }) => {
+      createdDirs.push(name);
+      return {
+        op: randomUUID(),
+        status: "committed",
+        entry: makeEntry("d".repeat(64), name, "directory", 0, `/wsB/${name}`),
+        committedAt: new Date().toISOString(),
+      };
+    },
+    uploadBegin: async ({ parent, name, op }) => {
+      const transfer = createHash("sha256").update(`${parent}/${name}/${op}`).digest("hex");
+      uploadsByTransfer.set(transfer, { name, parent, chunks: [] });
+      return { status: "ready", transfer, nextOffset: 0 };
+    },
+    uploadPut: async (frame) => {
+      const tid = Buffer.from(frame.subarray(1, 33)).toString("hex");
+      const payload = new Uint8Array(frame.subarray(41));
+      const slot = uploadsByTransfer.get(tid)!;
+      slot.chunks.push(payload);
+      const total = slot.chunks.reduce((sum, c) => sum + c.byteLength, 0);
+      return { nextOffset: total };
+    },
+    uploadPut64: async () => ({ nextOffset: 0 }),
+    uploadFinish: async ({ transfer, sha256, op }) => {
+      const slot = uploadsByTransfer.get(transfer)!;
+      const merged = Buffer.concat(slot.chunks.map((c) => Buffer.from(c)));
+      const actualSha = createHash("sha256").update(merged).digest("hex");
+      assert.equal(sha256, actualSha, `SHA-256 mismatch for ${slot.name}`);
+      committedFiles.set(`${slot.parent}/${slot.name}`, { text: merged.toString("utf8"), sha256 });
+      return { op, status: "committed", committedAt: new Date().toISOString() };
+    },
+    transferStatus: async ({ transfer }) => ({
+      transfer,
+      direction: "upload",
+      phase: "committed",
+      acknowledgedOffset: 0,
+      totalSize: 0,
+      expiresAt: new Date().toISOString(),
+    }),
+    transferAbort: async ({ transfer }) => ({
+      transfer,
+      direction: "upload",
+      phase: "aborted",
+      acknowledgedOffset: 0,
+      totalSize: 0,
+      expiresAt: new Date().toISOString(),
+    }),
+    downloadPrepare: async () => ({ jobId: "9".repeat(64) }),
+    downloadRead: async () => new Uint8Array(0),
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+    downloadClose: async () => ({ closed: true }),
+    jobStatus: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "completed",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    jobCancel: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "cancelled",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    opStatus: async () => ({ found: false }),
+  };
+
+  const destQueue = new transfers.TransferQueue();
+  try {
+    const res = await transfers.executeCrossHostEntryTransfer({
+      sourceRpc,
+      payload: {
+        sourceWorkspaceId: "wks_A",
+        sourceSession: "a".repeat(64),
+        sourceParentPath: "/wsA",
+        entries: [fileA, folderSub],
+      },
+      mode: "cut",
+      destQueue,
+      destRpc,
+      destSession: "b".repeat(64),
+      destDirCap: "e".repeat(64),
+      destDisplayPath: "/wsB",
+    });
+
+    assert.equal(res.allCommitted, true);
+    assert.equal(res.skippedCount, 0);
+    assert.equal(res.transferredCount, 2);
+    assert.equal(res.sourceCleaned, true);
+    assert.deepEqual(createdDirs, ["bundle"]);
+    assert.equal(committedFiles.get(`${"e".repeat(64)}/alpha.txt`)?.text, "hello-alpha");
+    assert.equal(committedFiles.get(`${"d".repeat(64)}/inner.bin`)?.text, "nested-payload");
+    assert.equal(closedTransfers.length, 2, "Every remote stream handle must close after transfer");
+    assert.deepEqual(
+      trashedEntries.map((t) => t.entry),
+      [fileA.id, folderSub.id],
+    );
+  } finally {
+    destQueue.dispose();
+  }
+});
+
+test("Internal tree drag-and-drop, child relatedTarget dragleave guard, and canDropInternalPayload self/descendant/same-parent guards", async () => {
+  const { web } = await loadClientModules({ withLocalStorage: true });
+
+  const makeEl = () => {
+    const handlers: Record<string, Array<(ev: unknown) => void>> = {};
+    const children = new Set<unknown>();
+    return {
+      handlers,
+      children,
+      draggable: false,
+      setAttribute: () => {},
+      contains: (other: unknown) => children.has(other),
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        (handlers[type] ??= []).push(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        handlers[type] = (handlers[type] ?? []).filter((f) => f !== fn);
+      },
+    };
+  };
+
+  const srcEntry: FileEntry = {
+    id: "1".repeat(64),
+    name: "src-folder",
+    kind: "directory",
+    revision: "1:1:1",
+    size: 0,
+    modifiedAt: new Date().toISOString(),
+    permissions: "0755",
+    hidden: false,
+    readable: true,
+    writable: true,
+    displayPath: "/ws/src-folder",
+  };
+  const payload = {
+    sourceHostId: "host_1",
+    sourceHostLabel: "Host 1",
+    sourceWorkspaceId: "wks_1",
+    sourceSession: "s".repeat(64),
+    sourceParentPath: "/ws",
+    entries: [srcEntry],
+  };
+
+  // 1. Pure drop guard checks
+  assert.equal(web.canDropInternalPayload(payload, "host_1", "/ws"), false, "Same parent is a no-op");
+  assert.equal(web.canDropInternalPayload(payload, "host_1", "/ws/src-folder"), false, "Cannot drop folder onto itself");
+  assert.equal(web.canDropInternalPayload(payload, "host_1", "/ws/src-folder/nested"), false, "Cannot drop folder into descendant");
+  assert.equal(web.canDropInternalPayload(payload, "host_1", "/ws/other-dir"), true, "Different folder on same host allowed");
+  assert.equal(web.canDropInternalPayload(payload, "host_2", "/ws"), true, "Cross-host drop always allowed");
+
+  // 2. End-to-end row dragstart -> folder dragover -> child dragleave (no flicker!) -> container onInternalDrop
+  const containerEl = makeEl();
+  const srcRowEl = makeEl();
+  const destFolderEl = makeEl();
+  const childLabelEl = { tagName: "SPAN" };
+  destFolderEl.children.add(childLabelEl);
+
+  let draggingState = false;
+  let hoveredFolder: { id: string; displayPath: string } | null = null;
+  let externalOverlayActive = false;
+  const receivedInternalDrop: {
+    current: {
+      payload: { entries: FileEntry[] };
+      target: { id: string; displayPath: string } | null;
+      copyRequested: boolean;
+      moveRequested: boolean;
+    } | null;
+  } = { current: null };
+
+  const detachContainer = web.attachDropAndPasteTarget<{ id: string; displayPath: string }>(containerEl, {
+    getDropTarget: () => hoveredFolder,
+    onDragActiveChange: (active) => {
+      externalOverlayActive = active;
+    },
+    onDropItems: () => {
+      throw new Error("Internal drag MUST NOT trigger external onDropItems");
+    },
+    canAcceptInternalRootDrop: (p, target) =>
+      web.canDropInternalPayload(p, "host_1", target?.displayPath ?? "/ws"),
+    onInternalDrop: (info) => {
+      receivedInternalDrop.current = info;
+    },
+  });
+
+  const detachSrcRow = web.attachRowWebHandlers(srcRowEl, {
+    getDragPayload: () => payload,
+    onDragStateChange: (d) => {
+      draggingState = d;
+    },
+  });
+
+  const detachDestRow = web.attachRowWebHandlers(destFolderEl, {
+    onDragHoverChange: (h) => {
+      hoveredFolder = h ? { id: "dest-cap", displayPath: "/ws/dest" } : null;
+    },
+    canAcceptInternalDrop: (p) => web.canDropInternalPayload(p, "host_1", "/ws/dest"),
+  });
+
+  assert.equal(srcRowEl.draggable, true);
+
+  const dtStore = new Map<string, string>();
+  const sharedDt = {
+    types: ["application/x-fileport-entries"],
+    effectAllowed: "",
+    dropEffect: "",
+    setData: (k: string, v: string) => dtStore.set(k, v),
+    getData: (k: string) => dtStore.get(k) ?? "",
+  };
+
+  for (const fn of srcRowEl.handlers.dragstart ?? []) {
+    fn({ preventDefault() {}, stopPropagation() {}, dataTransfer: sharedDt });
+  }
+  assert.equal(draggingState, true);
+  assert.ok(web.getActiveInternalDrag());
+
+  // Hover destination folder
+  let dragOverPrevented = false;
+  for (const fn of destFolderEl.handlers.dragover ?? []) {
+    fn({
+      preventDefault() {
+        dragOverPrevented = true;
+      },
+      stopPropagation() {},
+      dataTransfer: sharedDt,
+    });
+  }
+  assert.equal(dragOverPrevented, true);
+  assert.deepEqual(hoveredFolder, { id: "dest-cap", displayPath: "/ws/dest" });
+  assert.equal(externalOverlayActive, false, "Internal drag must keep tree visible without external upload overlay");
+
+  // Moving pointer onto a child element fires dragleave with relatedTarget inside destFolderEl -> MUST NOT clear hover!
+  for (const fn of destFolderEl.handlers.dragleave ?? []) {
+    fn({ relatedTarget: childLabelEl, dataTransfer: sharedDt });
+  }
+  assert.deepEqual(hoveredFolder, { id: "dest-cap", displayPath: "/ws/dest" }, "Child relatedTarget must not clear hover");
+
+  // Drop onto container with Alt held -> copyRequested: true!
+  for (const fn of containerEl.handlers.drop ?? []) {
+    fn({
+      preventDefault() {},
+      stopPropagation() {},
+      altKey: true,
+      ctrlKey: false,
+      shiftKey: false,
+      dataTransfer: sharedDt,
+    });
+  }
+  assert.ok(receivedInternalDrop.current);
+  assert.equal(receivedInternalDrop.current.target?.id, "dest-cap");
+  assert.equal(receivedInternalDrop.current.payload.entries[0].id, srcEntry.id);
+  assert.equal(receivedInternalDrop.current.copyRequested, true);
+  assert.equal(web.getActiveInternalDrag(), null);
+
+  for (const fn of srcRowEl.handlers.dragend ?? []) fn({});
+  assert.equal(draggingState, false);
+
+  detachDestRow();
+  detachSrcRow();
+  detachContainer();
 });

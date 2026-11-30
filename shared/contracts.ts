@@ -288,6 +288,7 @@ export const entryCopy = defineRpc({
   name: "entry.copy",
   input: z.strictObject({
     session: CapSchema,
+    sourceSession: CapSchema.optional(),
     entries: z.array(CapSchema).min(1).max(200),
     destination: CapSchema,
     policy: ConflictPolicySchema.default("fail"),
@@ -302,6 +303,7 @@ export const entryMove = defineRpc({
   name: "entry.move",
   input: z.strictObject({
     session: CapSchema,
+    sourceSession: CapSchema.optional(),
     entries: z.array(CapSchema).min(1).max(200),
     destination: CapSchema,
     policy: ConflictPolicySchema.default("fail"),

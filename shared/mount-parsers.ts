@@ -3,7 +3,7 @@
  * (`server/desktop/`) and the zero-install local desktop client bridge (`client/local-desktop.ts`).
  * Zero `node:*`, DOM, React, or Paseo server/client runtime dependencies.
  */
-import { isSafeSshHost, normalizePrefixPath } from "./frames";
+import { isAbsolutePathForFlavor, isSafeSshHost, normalizePrefixPath } from "./frames";
 import type { DiscoveredMount, MountProtocol, PlatformFlavor } from "./schemas";
 
 const SHA256_K = new Uint32Array([
@@ -654,6 +654,7 @@ export function parseSshfsWinUnc(remotePath: string): {
   remoteUser: string | null;
   remotePort: number | null;
   remotePrefix: string | null;
+  homeSubpath?: string | null;
   requiresExplicitMapping: boolean;
   note: string | null;
 } {
@@ -678,6 +679,7 @@ export function parseSshfsWinUnc(remotePath: string): {
         remoteUser: user,
         remotePort: port,
         remotePrefix: null,
+        homeSubpath: sshfsMatch[3] ? `/${sshfsMatch[3].replaceAll("\\", "/")}` : null,
         requiresExplicitMapping: true,
         note: `Home-relative SSHFS-Win share (${provider}) requires confirming the absolute remote prefix`,
       };
@@ -758,7 +760,7 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
       remoteUser: info.remoteUser,
       remotePort: info.remotePort,
       remotePrefix: info.remotePrefix,
-      mountRoot: null,
+      mountRoot: info.homeSubpath ?? null,
       fsType: info.protocol === "sshfs" ? "sshfs-win" : "smb",
       requiresExplicitMapping: info.requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -820,7 +822,7 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
       remoteUser: info.remoteUser,
       remotePort: info.remotePort,
       remotePrefix: info.remotePrefix,
-      mountRoot: null,
+      mountRoot: info.homeSubpath ?? null,
       fsType: info.protocol === "sshfs" ? "sshfs-win" : "smb",
       requiresExplicitMapping: info.requiresExplicitMapping,
       supportsPosixCwd: true,
@@ -929,4 +931,198 @@ export function expandCandidateSshHosts(
     }
   }
   return candidateHosts;
+}
+
+export interface MountPrefixInferenceContext {
+  remotePath?: string | null;
+  workspaceRootPath?: string | null;
+  remoteHomePath?: string | null;
+  sshUser?: string | null;
+  remoteFlavor?: PlatformFlavor;
+}
+
+export interface InferredPrefixCandidate {
+  remotePrefix: string;
+  confidence: "exact" | "fallback";
+}
+
+function normPosixPath(raw: string): string {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
+  const stripped = cleaned.replace(/\/+$/, "");
+  return stripped.length > 0 ? stripped : "/";
+}
+
+function splitPosixSegments(raw: string): string[] {
+  return normPosixPath(raw).split("/").filter(Boolean);
+}
+
+function joinPosixParts(base: string, extra: readonly string[]): string {
+  const baseParts = splitPosixSegments(base);
+  const combined = [...baseParts, ...extra.filter(Boolean)];
+  return combined.length > 0 ? `/${combined.join("/")}` : "/";
+}
+
+function posixAncestorsOutermostFirst(pathStr: string): string[] {
+  const segs = splitPosixSegments(pathStr);
+  const out: string[] = [];
+  for (let i = 1; i <= segs.length; i += 1) {
+    out.push(`/${segs.slice(0, i).join("/")}`);
+  }
+  return out;
+}
+
+function posixPrefixEncloses(prefix: string, target: string): boolean {
+  const p = normPosixPath(prefix);
+  const t = normPosixPath(target);
+  if (p === "/") return t.startsWith("/");
+  return t === p || t.startsWith(`${p}/`);
+}
+
+/**
+ * Infers remote filesystem prefix candidates for a discovered local mount:
+ * - Preserves strict authoritative exports (`sshfs`, `sftp`, `nfs`) without over-matching sibling paths.
+ * - Maps SMB share names (e.g. `\\192.168.137.12\victel` -> `/Users/victel`, or `\Downloads` -> `/Users/victel/Downloads`)
+ *   and home-relative SSHFS-Win subpaths (`\\sshfs\alice@host\projects` -> `/home/alice/projects`)
+ *   to exact remote POSIX paths automatically with zero manual user input!
+ */
+export function inferMountRemotePrefixes(
+  mount: DiscoveredMount,
+  ctx: MountPrefixInferenceContext,
+): InferredPrefixCandidate[] {
+  const flavor: PlatformFlavor = ctx.remoteFlavor ?? "posix";
+  const refPath = ctx.workspaceRootPath?.trim() || ctx.remotePath?.trim() || null;
+
+  const isLoopbackHost = Boolean(
+    mount.remoteHost && /^(localhost|127\.0\.0\.1|::1)$/i.test(mount.remoteHost.trim()),
+  );
+
+  // Rule A: Authoritative non-SMB export (root-relative SSHFS / SFTP / non-loopback NFS)
+  if (
+    mount.protocol !== "smb" &&
+    mount.remotePrefix &&
+    isAbsolutePathForFlavor(mount.remotePrefix, flavor) &&
+    (!mount.requiresExplicitMapping || (mount.protocol === "nfs" && !isLoopbackHost))
+  ) {
+    return [
+      {
+        remotePrefix: flavor === "posix" ? normPosixPath(mount.remotePrefix) : mount.remotePrefix.trim(),
+        confidence: "exact",
+      },
+    ];
+  }
+
+  const byKey = new Map<string, InferredPrefixCandidate>();
+  const add = (rawPrefix: string | null | undefined, confidence: "exact" | "fallback") => {
+    const trimmed = rawPrefix?.trim();
+    if (!trimmed || !isAbsolutePathForFlavor(trimmed, flavor)) return;
+    const normalized = flavor === "posix" ? normPosixPath(trimmed) : trimmed;
+    const existing = byKey.get(normalized);
+    if (!existing || (existing.confidence === "fallback" && confidence === "exact")) {
+      byKey.set(normalized, { remotePrefix: normalized, confidence });
+    }
+  };
+
+  const homePath =
+    ctx.remoteHomePath && isAbsolutePathForFlavor(ctx.remoteHomePath, flavor)
+      ? flavor === "posix"
+        ? normPosixPath(ctx.remoteHomePath)
+        : ctx.remoteHomePath.trim()
+      : null;
+
+  if (mount.protocol === "smb" && flavor === "posix") {
+    const shareParts = splitPosixSegments(mount.remotePrefix ?? "");
+    const shareName = shareParts[0] ?? "";
+    const subParts = shareParts.slice(1);
+
+    // 1. Ancestor suffix match against workspaceRootPath and remotePath
+    if (shareParts.length > 0) {
+      for (const probeRef of [ctx.workspaceRootPath, ctx.remotePath]) {
+        if (!probeRef || !isAbsolutePathForFlavor(probeRef, "posix")) continue;
+        const ancestors = posixAncestorsOutermostFirst(probeRef);
+        for (const anc of ancestors) {
+          const ancParts = splitPosixSegments(anc);
+          if (ancParts.length < shareParts.length) continue;
+          const tail = ancParts.slice(ancParts.length - shareParts.length);
+          const matchesTail = tail.every((seg, idx) => seg.toLowerCase() === shareParts[idx].toLowerCase());
+          if (matchesTail) {
+            add(anc, "exact");
+          }
+        }
+      }
+    }
+
+    // 2. Home share match (macOS File Sharing & Samba [homes]: \\host\victel -> /Users/victel)
+    if (homePath && shareName) {
+      const homeParts = splitPosixSegments(homePath);
+      const homeBase = homeParts[homeParts.length - 1] ?? "";
+      const sshUser = ctx.sshUser?.trim() || mount.remoteUser?.trim() || "";
+      if (
+        (homeBase && shareName.toLowerCase() === homeBase.toLowerCase()) ||
+        (sshUser && shareName.toLowerCase() === sshUser.toLowerCase())
+      ) {
+        add(joinPosixParts(homePath, subParts), "exact");
+      }
+    }
+
+    // 3. macOS startup volume default SMB share name ("Macintosh HD")
+    if (shareName.toLowerCase() === "macintosh hd") {
+      add(joinPosixParts("/", subParts), "exact");
+    }
+
+    // 4. Fallbacks (verified against local mount before launch/materialization)
+    add(mount.remotePrefix, "fallback");
+    add(homePath, "fallback");
+    if (refPath && isAbsolutePathForFlavor(refPath, "posix")) {
+      const refNorm = normPosixPath(refPath);
+      for (const anc of posixAncestorsOutermostFirst(refNorm)) {
+        if (anc !== refNorm) add(anc, "fallback");
+      }
+      add(refNorm, "fallback");
+    }
+    add("/", "fallback");
+  } else {
+    // Rule C: Home-relative SSHFS / SFTP / Fuse-T or non-authoritative mount
+    if (homePath && !mount.remotePrefix && flavor === "posix") {
+      const homeSub =
+        mount.mountRoot && mount.mountRoot !== "/" ? splitPosixSegments(mount.mountRoot) : [];
+      add(joinPosixParts(homePath, homeSub), "exact");
+    }
+    add(mount.remotePrefix, "fallback");
+    add(homePath, "fallback");
+    if (flavor === "posix" && refPath && isAbsolutePathForFlavor(refPath, "posix")) {
+      const refNorm = normPosixPath(refPath);
+      for (const anc of posixAncestorsOutermostFirst(refNorm)) {
+        if (anc !== refNorm) add(anc, "fallback");
+      }
+      add(refNorm, "fallback");
+    }
+    add(flavor === "posix" ? "/" : null, "fallback");
+  }
+
+  const list = [...byKey.values()];
+  list.sort((a, b) => {
+    if (a.confidence !== b.confidence) {
+      return a.confidence === "exact" ? -1 : 1;
+    }
+    if (flavor === "posix" && refPath && isAbsolutePathForFlavor(refPath, "posix")) {
+      const aEnc = posixPrefixEncloses(a.remotePrefix, refPath);
+      const bEnc = posixPrefixEncloses(b.remotePrefix, refPath);
+      if (aEnc !== bEnc) return aEnc ? -1 : 1;
+    }
+    if (a.confidence === "exact") {
+      return b.remotePrefix.length - a.remotePrefix.length;
+    }
+    return 0;
+  });
+  return list;
+}
+
+/** Returns the single highest-confidence auto-inferred remote prefix for a mount, or null if ambiguous/unknown. */
+export function inferBestRemotePrefixForMount(
+  mount: DiscoveredMount,
+  ctx: MountPrefixInferenceContext,
+): string | null {
+  const candidates = inferMountRemotePrefixes(mount, ctx);
+  const exact = candidates.find((c) => c.confidence === "exact");
+  return exact ? exact.remotePrefix : null;
 }

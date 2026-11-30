@@ -28,6 +28,7 @@ import { randomUuidClient, Sha256Hasher } from "./crypto";
 import {
   openDownloadWriter,
   type BrowserFileLike,
+  type CrossHostWorkspaceRpc,
   type DownloadWriter,
   type DroppedUploadItem,
   type PreAcquiredSaveTarget,
@@ -1190,4 +1191,311 @@ export function useTransferQueue(hostId: string): {
   const queue = getHostTransferQueue(hostId);
   const items = useSyncExternalStore(queue.subscribe, queue.getSnapshot, queue.getSnapshot);
   return { queue, items };
+}
+
+const TERMINAL_TRANSFER_PHASES = new Set<TransferPhase>([
+  "committed",
+  "skipped",
+  "aborted",
+  "failed",
+  "expired",
+  "indeterminate",
+]);
+
+/**
+ * Streaming `BrowserFileLike` backed by a remote FilePort host's chunked download RPCs,
+ * enabling constant-memory cross-host file/folder copy, cut, paste, and drag-and-drop
+ * directly through the destination host's `TransferQueue` with SHA-256 verification.
+ */
+export class RemoteEntryBrowserFile implements BrowserFileLike {
+  readonly name: string;
+  readonly size: number;
+  private transferId: string | null = null;
+  private transferSize: number;
+  private closed = false;
+  private preferBase64 = false;
+
+  constructor(
+    private readonly rpc: CrossHostWorkspaceRpc,
+    private readonly session: string,
+    private readonly entry: FileEntry,
+  ) {
+    this.name = entry.name;
+    this.size = entry.size;
+    this.transferSize = entry.size;
+  }
+
+  private async ensurePrepared(): Promise<string> {
+    if (this.transferId) return this.transferId;
+    const { jobId } = await this.rpc.downloadPrepare({
+      session: this.session,
+      entry: this.entry.id,
+      expectedRev: this.entry.revision,
+      format: "file",
+      op: randomUuidClient(),
+    });
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const st = await this.rpc.jobStatus(this.session, jobId);
+      if (st.status === "completed" && st.preparedDownload) {
+        this.transferId = st.preparedDownload.transfer;
+        this.transferSize = st.preparedDownload.totalSize;
+        return this.transferId;
+      }
+      if (st.status === "failed" || st.status === "cancelled") {
+        throw new Error(st.error ?? `Cross-host transfer preparation ${st.status}`);
+      }
+      await new Promise<void>((r) => {
+        setTimeout(() => r(), 100);
+      });
+    }
+    throw new Error("Timed out preparing cross-host file transfer");
+  }
+
+  private async closeIfOpen(): Promise<void> {
+    if (this.closed || !this.transferId) return;
+    this.closed = true;
+    const id = this.transferId;
+    this.transferId = null;
+    await this.rpc.downloadClose(id).catch(() => {});
+  }
+
+  slice(start = 0, end = this.size): { arrayBuffer(): Promise<ArrayBuffer> } {
+    const clampedStart = Math.max(0, start);
+    const clampedEnd = Math.min(this.size, Math.max(clampedStart, end));
+    return {
+      arrayBuffer: async () => {
+        if (clampedEnd <= clampedStart) {
+          return new ArrayBuffer(0);
+        }
+        const totalWanted = clampedEnd - clampedStart;
+        const out = new Uint8Array(totalWanted);
+        try {
+          const transferId = await this.ensurePrepared();
+          let cursor = clampedStart;
+          let written = 0;
+          while (cursor < clampedEnd) {
+            const remaining = clampedEnd - cursor;
+            let chunk: Uint8Array;
+            if (!this.preferBase64) {
+              try {
+                const len = Math.min(BINARY_CHUNK_BYTES, remaining);
+                chunk = await this.rpc.downloadRead(transferId, cursor, len);
+              } catch {
+                this.preferBase64 = true;
+                const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+                const res = await this.rpc.downloadRead64(transferId, cursor, len);
+                chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
+              }
+            } else {
+              const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+              const res = await this.rpc.downloadRead64(transferId, cursor, len);
+              chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
+            }
+            if (chunk.byteLength === 0) break;
+            const take = Math.min(chunk.byteLength, totalWanted - written);
+            out.set(chunk.subarray(0, take), written);
+            written += take;
+            cursor += take;
+          }
+          if (clampedEnd >= this.transferSize) {
+            await this.closeIfOpen();
+          }
+          return out.buffer.slice(0, written);
+        } catch (error) {
+          await this.closeIfOpen();
+          throw error;
+        }
+      },
+    };
+  }
+}
+
+async function listAllEntriesOnSource(
+  rpc: CrossHostWorkspaceRpc,
+  session: string,
+  dirCap: string,
+): Promise<FileEntry[]> {
+  const all: FileEntry[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 40; page += 1) {
+    const res = await rpc.dirList(session, dirCap, cursor);
+    all.push(...res.items);
+    if (!res.nextCursor) break;
+    cursor = res.nextCursor;
+  }
+  return all;
+}
+
+/**
+ * Streams files and recursive directory trees from `sourceRpc` (Workspace A on Host A)
+ * directly into `destQueue` / `destRpc` (Workspace B on Host B).
+ * For `mode === "cut"`, moves source entries into Host A's Trash ONLY after every single
+ * item in the transfer batch commits with zero failures or skipped entries.
+ */
+export async function executeCrossHostEntryTransfer(input: {
+  sourceRpc: CrossHostWorkspaceRpc;
+  payload: {
+    sourceWorkspaceId: string;
+    sourceSession: string;
+    sourceParentPath: string;
+    entries: FileEntry[];
+  };
+  mode: "copy" | "cut";
+  destQueue: TransferQueue;
+  destRpc: TransferRpcBindings;
+  destSession: string;
+  destDirCap: string;
+  destDisplayPath: string;
+  onDestMutated?: () => void;
+  maxEntries?: number;
+}): Promise<{
+  transferredCount: number;
+  skippedCount: number;
+  allCommitted: boolean;
+  sourceCleaned: boolean;
+}> {
+  const maxEntries = input.maxEntries ?? 2000;
+  let activeSourceSession = input.payload.sourceSession;
+  let resolvedEntries = input.payload.entries;
+
+  // Verify source session is still live; if expired, reopen sourceWorkspaceId and re-acquire fresh handles!
+  const probe = await input.sourceRpc
+    .dirResolvePath(activeSourceSession, input.payload.sourceParentPath)
+    .catch(() => null);
+  if (!probe || probe.status !== "ok") {
+    const reopened = await input.sourceRpc.sessionOpen(input.payload.sourceWorkspaceId);
+    activeSourceSession = reopened.session;
+    const parentResolved = await input.sourceRpc.dirResolvePath(
+      activeSourceSession,
+      input.payload.sourceParentPath,
+    );
+    if (parentResolved.status !== "ok" || !parentResolved.directory) {
+      throw new Error("Source workspace directory is no longer accessible for cross-host transfer");
+    }
+    const freshList = await listAllEntriesOnSource(
+      input.sourceRpc,
+      activeSourceSession,
+      parentResolved.directory.dir,
+    );
+    const rematched: FileEntry[] = [];
+    for (const orig of input.payload.entries) {
+      const hit = freshList.find(
+        (item) => item.displayPath === orig.displayPath || item.name === orig.name,
+      );
+      if (hit) rematched.push(hit);
+    }
+    if (rematched.length === 0) {
+      throw new Error("Source entries no longer exist in the origin workspace");
+    }
+    resolvedEntries = rematched;
+  }
+
+  const dropped: DroppedUploadItem[] = [];
+  let skippedCount = 0;
+
+  const walkEntry = async (entry: FileEntry, prefix: string[]): Promise<void> => {
+    if (dropped.length >= maxEntries) {
+      skippedCount += 1;
+      return;
+    }
+    const rel = [...prefix, entry.name];
+    if (entry.kind === "file") {
+      dropped.push({
+        kind: "file",
+        relativeSegments: rel,
+        file: new RemoteEntryBrowserFile(input.sourceRpc, activeSourceSession, entry),
+      });
+      return;
+    }
+    if (entry.kind === "directory") {
+      dropped.push({ kind: "directory", relativeSegments: rel });
+      const children = await listAllEntriesOnSource(input.sourceRpc, activeSourceSession, entry.id);
+      for (const child of children) {
+        await walkEntry(child, rel);
+      }
+      return;
+    }
+    // Symlinks / special files cannot be faithfully streamed across hosts
+    skippedCount += 1;
+  };
+
+  for (const entry of resolvedEntries) {
+    await walkEntry(entry, []);
+  }
+
+  if (dropped.length === 0) {
+    return { transferredCount: 0, skippedCount, allCommitted: false, sourceCleaned: false };
+  }
+
+  const beforeIds = new Set(input.destQueue.getSnapshot().map((it) => it.id));
+  await input.destQueue.enqueueDroppedItems({
+    rpc: input.destRpc,
+    session: input.destSession,
+    targetDirCap: input.destDirCap,
+    targetDisplayPath: input.destDisplayPath,
+    dropped,
+    onDirectoryMutated: input.onDestMutated,
+  });
+
+  const batchIds = input.destQueue
+    .getSnapshot()
+    .filter((it) => !beforeIds.has(it.id))
+    .map((it) => it.id);
+
+  // Wait for every enqueued item in this cross-host batch to reach a terminal state
+  const waitBatchSettled = (): Promise<readonly TransferItemState[]> =>
+    new Promise((resolveWait) => {
+      const check = () => {
+        const snap = input.destQueue.getSnapshot();
+        const mine = snap.filter((it) => batchIds.includes(it.id));
+        if (mine.length === 0 || mine.every((it) => TERMINAL_TRANSFER_PHASES.has(it.phase))) {
+          unsub();
+          resolveWait(mine);
+          return true;
+        }
+        return false;
+      };
+      const unsub = input.destQueue.subscribe(() => {
+        check();
+      });
+      check();
+    });
+
+  const settledItems = await waitBatchSettled();
+  const committedCount = settledItems.filter((it) => it.phase === "committed").length;
+  const allCommitted =
+    settledItems.length > 0 &&
+    settledItems.every((it) => it.phase === "committed") &&
+    skippedCount === 0;
+
+  let sourceCleaned = false;
+  if (input.mode === "cut" && allCommitted) {
+    const opId = randomUuidClient();
+    const trashRes = await input.sourceRpc.trashPut(
+      activeSourceSession,
+      resolvedEntries.map((e) => ({ entry: e.id, expectedRev: e.revision })),
+      opId,
+    );
+    if (trashRes.pending) {
+      for (let i = 0; i < 60; i += 1) {
+        const st = await input.sourceRpc.opStatus(activeSourceSession, opId).catch(() => null);
+        if (st?.found && st.receipt?.status && st.receipt.status !== "pending") {
+          sourceCleaned = st.receipt.status === "committed";
+          break;
+        }
+        await new Promise<void>((r) => {
+          setTimeout(() => r(), 150);
+        });
+      }
+    } else {
+      sourceCleaned = trashRes.conflicts.length === 0;
+    }
+  }
+
+  return {
+    transferredCount: committedCount,
+    skippedCount,
+    allCommitted,
+    sourceCleaned,
+  };
 }

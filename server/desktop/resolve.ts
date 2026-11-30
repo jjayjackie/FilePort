@@ -33,6 +33,7 @@ import {
 } from "./launch";
 import {
   expandCandidateSshHosts,
+  inferMountRemotePrefixes,
   parseSshConfigAliases,
   parseSshTargetHint,
   sanitizeSftpUri,
@@ -677,26 +678,20 @@ export class DesktopActionResolver {
         (m) => m.remoteHost && candidateHosts.has(m.remoteHost.toLowerCase()),
       );
       for (const mount of hostMounts) {
-        const candidatePrefixes: string[] = [];
-        const pushPrefix = (p?: string | null) => {
-          const clean = p?.trim();
-          if (clean && isAbsolutePathForFlavor(clean, input.remoteFlavor) && !candidatePrefixes.includes(clean)) {
-            candidatePrefixes.push(clean);
-          }
-        };
-        pushPrefix(mount.remotePrefix);
-        if (!mount.remotePrefix) {
-          pushPrefix(input.remoteHomePath);
-          pushPrefix("/");
-        }
+        const inferredCandidates = inferMountRemotePrefixes(mount, {
+          remotePath,
+          remoteHomePath: input.remoteHomePath,
+          sshUser: parsedHint?.user ?? mount.remoteUser,
+          remoteFlavor: input.remoteFlavor,
+        });
 
-        for (const prefix of candidatePrefixes) {
-          const match = matchRemotePrefix(prefix, remotePath, input.remoteFlavor, this.localFlavor());
+        for (const cand of inferredCandidates) {
+          const match = matchRemotePrefix(cand.remotePrefix, remotePath, input.remoteFlavor, this.localFlavor());
           if (!match.matched) continue;
 
           if (mount.localMountpoint) {
             const localPath = join(mount.localMountpoint, ...match.relativeSegments);
-            if (!mount.remotePrefix || mount.requiresExplicitMapping) {
+            if (!mount.remotePrefix || mount.requiresExplicitMapping || cand.confidence === "fallback") {
               const existsCheck = await this.inspectAndContainLocalTarget(localPath, [mount.localMountpoint]);
               if (!existsCheck.ok) continue;
             }

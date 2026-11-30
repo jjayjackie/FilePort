@@ -2042,3 +2042,84 @@ test("direct side editor readEntryText / writeEntryText atomic save and deleteEn
     await fx.cleanup();
   }
 });
+
+test("Same-host cross-workspace entryCopy and entryMove succeed via sourceSession while rejecting cross-workspace caps without sourceSession", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const sA = await fx.service.openSession("wks_demo");
+    const sB = await fx.service.openSession("wks_b");
+
+    await writeFile(join(fx.wsDir, "shared-copy.txt"), "hello-cross-copy", "utf8");
+    await mkdir(join(fx.wsDir, "move-bundle", "deep"), { recursive: true });
+    await writeFile(join(fx.wsDir, "move-bundle", "deep", "note.txt"), "hello-cross-move", "utf8");
+
+    const listA = await fx.service.fs.listDirectory({
+      session: sA.session,
+      dir: sA.initialDir.dir,
+      limit: 100,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+    });
+    const copyEntry = listA.items.find((i) => i.name === "shared-copy.txt")!;
+    const moveDirEntry = listA.items.find((i) => i.name === "move-bundle")!;
+    assert.ok(copyEntry);
+    assert.ok(moveDirEntry);
+
+    const waitJob = async (sess: string, jobId: string) => {
+      for (let i = 0; i < 100; i += 1) {
+        const st = fx.service.jobs.getJobStatus({ session: sess, jobId, limit: 100 });
+        if (st.status !== "running") return st;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error("Timed out waiting for copy/move job");
+    };
+
+    // 1. Cross-workspace cap WITHOUT sourceSession MUST remain rejected (`boundary_denied`)!
+    const deniedJob = await fx.service.jobs.startCopyOrMove({
+      mode: "copy",
+      session: sB.session,
+      entries: [copyEntry.id],
+      destination: sB.initialDir.dir,
+      policy: "keepBoth",
+      op: randomUUID(),
+    });
+    const deniedSt = await waitJob(sB.session, deniedJob.jobId);
+    assert.equal(deniedSt.processedCount, 0);
+    assert.equal(deniedSt.conflicts?.[0]?.code, "boundary_denied");
+
+    // 2. Cross-workspace copy WITH sourceSession succeeds cleanly!
+    const copyJob = await fx.service.jobs.startCopyOrMove({
+      mode: "copy",
+      session: sB.session,
+      sourceSession: sA.session,
+      entries: [copyEntry.id],
+      destination: sB.initialDir.dir,
+      policy: "keepBoth",
+      op: randomUUID(),
+    });
+    const copySt = await waitJob(sB.session, copyJob.jobId);
+    assert.equal(copySt.status, "completed");
+    assert.equal(copySt.processedCount, 1);
+    assert.equal(await readFile(join(fx.wsBDir, "shared-copy.txt"), "utf8"), "hello-cross-copy");
+    assert.equal(await readFile(join(fx.wsDir, "shared-copy.txt"), "utf8"), "hello-cross-copy");
+
+    // 3. Cross-workspace move of nested folder WITH sourceSession moves atomically and removes source!
+    const moveJob = await fx.service.jobs.startCopyOrMove({
+      mode: "move",
+      session: sB.session,
+      sourceSession: sA.session,
+      entries: [moveDirEntry.id],
+      destination: sB.initialDir.dir,
+      policy: "keepBoth",
+      op: randomUUID(),
+    });
+    const moveSt = await waitJob(sB.session, moveJob.jobId);
+    assert.equal(moveSt.status, "completed");
+    assert.equal(moveSt.processedCount, 1);
+    assert.equal(await readFile(join(fx.wsBDir, "move-bundle", "deep", "note.txt"), "utf8"), "hello-cross-move");
+    await assert.rejects(() => lstat(join(fx.wsDir, "move-bundle")), { code: "ENOENT" });
+  } finally {
+    await fx.cleanup();
+  }
+});
