@@ -323,7 +323,10 @@ async function enforceAndVerifyWindowsOwnerOnlyAcl(
 
   // Verify the actual security descriptor OWNER SID — an object owned by another account
   // can still rewrite its own DACL even if its ACE list currently names only the daemon user!
-  if (isDirectory || !newlyCreatedExclusive) {
+  // Only objects created atomically by the current process (`newlyCreatedExclusive === true`,
+  // i.e. `open(..., "wx")` or `mkdir(..., { recursive: false })`) are kernel-guaranteed to be
+  // owned by the current process token and can skip the redundant PowerShell owner query.
+  if (!newlyCreatedExclusive) {
     try {
       const { ownerSid, tokenOwnerSid } = await queryWindowsOwnerAndTokenOwner(systemRoot, canonical, isDirectory);
       assertWindowsOwnerSidMatches(ownerSid, identity.sid, tokenOwnerSid);
@@ -483,7 +486,7 @@ async function enforceAndVerifyPosixOwnerOnly(
  * permissions (`0700` owned by current UID on POSIX; verified SID-only DACL on Windows).
  * Fails closed (`OwnerOnlyPermissionError`) whenever permissions cannot be established and verified.
  */
-export async function ensurePrivateDir(dirPath: string): Promise<void> {
+export async function ensurePrivateDir(dirPath: string, newlyCreatedExclusive = false): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
   const preStat = await lstat(dirPath);
   if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
@@ -492,7 +495,7 @@ export async function ensurePrivateDir(dirPath: string): Promise<void> {
   if (process.platform !== "win32") {
     await enforceAndVerifyPosixOwnerOnly(dirPath, true);
   } else {
-    await enforceAndVerifyWindowsOwnerOnlyAcl(dirPath, true);
+    await enforceAndVerifyWindowsOwnerOnlyAcl(dirPath, true, newlyCreatedExclusive);
   }
 }
 

@@ -1203,16 +1203,33 @@ export class OperationJournal {
 
   /** Upserts a per-item recovery entry inside a batch operation's durable evidence array. */
   async upsertBatchItemEvidence(op: string, item: SingleItemEvidence & { itemKey: string }): Promise<void> {
+    await this.upsertBatchItemsEvidence(op, [item]);
+  }
+
+  /** Atomically upserts multiple per-item recovery entries in a single journal flush. */
+  async upsertBatchItemsEvidence(
+    op: string,
+    items: Array<SingleItemEvidence & { itemKey: string }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
     await this.mutex.run(`op:${op}`, async () => {
       await this.ensureLoaded();
       const existing = this.records.get(op);
       if (!existing || existing.state !== "in_flight") return;
       const prevItems = [...(existing.evidence?.batchItems ?? [])];
-      const idx = prevItems.findIndex((entry) => entry.itemKey === item.itemKey);
-      if (idx >= 0) {
-        prevItems[idx] = { ...prevItems[idx], ...item };
-      } else {
-        prevItems.push(item);
+      const byKey = new Map<string, number>();
+      for (let i = 0; i < prevItems.length; i += 1) {
+        const k = prevItems[i].itemKey;
+        if (k) byKey.set(k, i);
+      }
+      for (const item of items) {
+        const idx = byKey.get(item.itemKey);
+        if (idx !== undefined) {
+          prevItems[idx] = { ...prevItems[idx], ...item };
+        } else {
+          byKey.set(item.itemKey, prevItems.length);
+          prevItems.push(item);
+        }
       }
       const next = validateJournalRecord({
         ...existing,

@@ -432,7 +432,7 @@ export class TrashService {
           const destPath = join(destDir, PAYLOAD_ENTRY_NAME);
           // Exclusively create the private trash item dir so `payload` inside it has zero competitors!
           await mkdir(destDir, { recursive: false, mode: 0o700 });
-          await ensurePrivateDir(destDir);
+          await ensurePrivateDir(destDir, true);
 
           const item: TrashItem = {
             trashId,
@@ -1109,7 +1109,7 @@ export class TrashService {
         "trash.purge",
         opHash,
         {
-          phase: "staging",
+          phase: "cleanup",
           isBatch: true,
           plannedItemCount: boundedIds.length,
           batchItems: [],
@@ -1123,6 +1123,13 @@ export class TrashService {
       let purgedCount = 0;
       let reclaimedBytes = 0;
       let sinceLastIndexPersist = 0;
+      const pendingEvidence: Array<{
+        itemKey: string;
+        phase: "committed";
+        targetPath: string;
+        reclaimedBytes: number;
+        stageDisposable: false;
+      }> = [];
       const trashBase = resolve(this.trashRoot);
 
       try {
@@ -1133,32 +1140,31 @@ export class TrashService {
           if (!this.canSessionPurgeTrash(session, rec)) continue;
           const ownedDir = resolve(this.itemDir(trashId));
           if (dirname(ownedDir) !== trashBase) continue;
-          await this.journal.upsertBatchItemEvidence(input.op, {
-            itemKey: `purge-${trashId}`,
-            phase: "cleanup",
-            targetPath: ownedDir,
-            reclaimedBytes: rec.item.size,
-            stageDisposable: false,
-          });
           await safeRemoveTree(ownedDir);
           this.records.delete(trashId);
           purgedCount += 1;
           reclaimedBytes += rec.item.size;
           sinceLastIndexPersist += 1;
-          if (sinceLastIndexPersist >= 25) {
-            await this.persistIndex();
-            sinceLastIndexPersist = 0;
-          }
-          await this.journal.upsertBatchItemEvidence(input.op, {
+          pendingEvidence.push({
             itemKey: `purge-${trashId}`,
             phase: "committed",
             targetPath: ownedDir,
             reclaimedBytes: rec.item.size,
             stageDisposable: false,
           });
+          if (sinceLastIndexPersist >= 25) {
+            await this.persistIndex();
+            await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence);
+            pendingEvidence.length = 0;
+            sinceLastIndexPersist = 0;
+          }
         }
         if (sinceLastIndexPersist > 0 || purgedCount > 0) {
           await this.persistIndex();
+        }
+        if (pendingEvidence.length > 0) {
+          await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence);
+          pendingEvidence.length = 0;
         }
         const remainingCount = [...this.records.values()].filter((rec) =>
           this.canSessionPurgeTrash(session, rec),
@@ -1189,6 +1195,9 @@ export class TrashService {
       } catch (error) {
         if (purgedCount > 0) {
           await this.persistIndex().catch(() => {});
+        }
+        if (pendingEvidence.length > 0) {
+          await this.journal.upsertBatchItemsEvidence(input.op, pendingEvidence).catch(() => {});
         }
         await this.journal
           .recordSettled(

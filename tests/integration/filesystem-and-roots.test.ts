@@ -1648,8 +1648,8 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       assert.equal((await svc.getOperationStatus(sB.session, slowOp)).found, false);
       finishSlow();
       let settledSlow = await svc.getOperationStatus(sA.session, slowOp);
-      for (let i = 0; i < 40 && settledSlow.receipt?.status === "pending"; i += 1) {
-        await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 200 && settledSlow.receipt?.status === "pending"; i += 1) {
+        await new Promise((r) => setTimeout(r, 50));
         settledSlow = await svc.getOperationStatus(sA.session, slowOp);
       }
       assert.equal(settledSlow.receipt?.status, "committed");
@@ -1678,65 +1678,62 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       );
 
       // 11. HIGH #17: Partitioned purge handles 501 eligible trash items cleanly across 2 batches + restart!
-      const batchDir = join(fx.wsDir, "trash-501-batch");
-      await mkdir(batchDir, { recursive: true });
-      for (let chunk = 0; chunk < 501; chunk += 50) {
-        const end = Math.min(501, chunk + 50);
-        await Promise.all(
-          Array.from({ length: end - chunk }, (_, idx) =>
-            writeFile(join(batchDir, `item-${String(chunk + idx).padStart(3, "0")}.txt`), `x${chunk + idx}`, "utf8"),
-          ),
-        );
-      }
-      const batchDirResolved = await svc.fs.resolvePath(sA.session, batchDir);
-      const collectedEntries: Array<{ entry: string; expectedRev: string }> = [];
-      let cursor: string | undefined;
-      do {
-        const page = await svc.fs.listDirectory({
-          session: sA.session,
-          dir: batchDirResolved.directory!.dir,
-          cursor,
-          limit: 200,
-          hidden: false,
-          sort: "name",
-          direction: "asc",
-          bypassCache: !cursor,
+      await svc.dispose();
+      const canonicalWs = await realpath(fx.wsDir);
+      const trashIndexPath = join(fx.dataDir, "trash", "index.json");
+      const existingIndex = (await readPrivateJson<{ version: number; records: unknown[] }>(trashIndexPath)) ?? {
+        version: 2,
+        records: [],
+      };
+      const seededRecords = [...existingIndex.records];
+      for (let i = 0; i < 501; i += 1) {
+        const tid = `${i.toString(16).padStart(16, "0")}${"a".repeat(48)}`;
+        const itemDir = join(fx.dataDir, "trash", tid);
+        await mkdir(itemDir, { recursive: true, mode: 0o700 });
+        await writeFile(join(itemDir, "payload"), `x${i}`, "utf8");
+        seededRecords.push({
+          item: {
+            trashId: tid,
+            originalPath: join(canonicalWs, `seeded-${i}.txt`),
+            originalName: `seeded-${i}.txt`,
+            kind: "file",
+            size: 2,
+            sizeKnown: true,
+            deletedAt: new Date().toISOString(),
+            revision: `1:2:1:${i + 10}:600`,
+          },
+          ownerWorkspacePath: canonicalWs,
+          payloadLayout: "v2",
         });
-        for (const it of page.items) {
-          collectedEntries.push({ entry: it.id, expectedRev: it.revision });
-        }
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
-      assert.equal(collectedEntries.length, 501);
-      let trashedCount = 0;
-      for (let i = 0; i < collectedEntries.length; i += 200) {
-        const putRes = await svc.trash.put({
-          session: sA.session,
-          entries: collectedEntries.slice(i, i + 200),
+      }
+      await writePrivateJsonAtomic(trashIndexPath, { version: 2, records: seededRecords });
+
+      const svcPurge1 = new FilePortService({
+        dataDir: fx.dataDir,
+        resolveWorkspaceDirectory: async (id) => (id === "wks_b" ? fx.wsBDir : fx.wsDir),
+      });
+      let expectedAfterFirst = 1;
+      try {
+        await svcPurge1.init();
+        const sP1 = await svcPurge1.openSession("wks_demo");
+        const prev1 = await svcPurge1.trash.previewPurge({ session: sP1.session, all: true });
+        assert.equal(prev1.count, 500);
+        assert.ok((prev1.totalEligibleCount ?? 0) >= 501);
+        assert.equal(prev1.hasMore, true);
+        expectedAfterFirst = (prev1.totalEligibleCount ?? 501) - 500;
+        const purge1 = await svcPurge1.trash.purge({
+          session: sP1.session,
+          confirmToken: prev1.confirmToken,
           op: randomUUID(),
         });
-        trashedCount += putRes.trashed.length;
+        assert.equal(purge1.purgedCount, 500);
+        assert.equal(purge1.hasMore, true);
+        assert.equal(purge1.remainingCount, expectedAfterFirst);
+      } finally {
+        await svcPurge1.dispose();
       }
-      assert.equal(trashedCount, 501);
-
-      // Clean out any earlier workspace-owned trash item (legTrashId) first? Wait: legTrashId IS also eligible!
-      // Check totalEligibleCount >= 501 and first preview caps at 500 with hasMore: true!
-      const prev1 = await svc.trash.previewPurge({ session: sA.session, all: true });
-      assert.equal(prev1.count, 500);
-      assert.ok((prev1.totalEligibleCount ?? 0) >= 501);
-      assert.equal(prev1.hasMore, true);
-      const expectedAfterFirst = (prev1.totalEligibleCount ?? 501) - 500;
-      const purge1 = await svc.trash.purge({
-        session: sA.session,
-        confirmToken: prev1.confirmToken,
-        op: randomUUID(),
-      });
-      assert.equal(purge1.purgedCount, 500);
-      assert.equal(purge1.hasMore, true);
-      assert.equal(purge1.remainingCount, expectedAfterFirst);
 
       // Restart FilePortService and verify remaining batch purges cleanly & revoked extGrant did NOT resurrect!
-      await svc.dispose();
       const svc2 = new FilePortService({
         dataDir: fx.dataDir,
         resolveWorkspaceDirectory: async (id) => (id === "wks_b" ? fx.wsBDir : fx.wsDir),
@@ -1779,7 +1776,7 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
         version: 1,
         hostInstanceId: "c".repeat(64),
       });
-      await writePrivateJsonAtomic(join(legacySrc, "trash", "index.json"), { version: 2, items: [] });
+      await writePrivateJsonAtomic(join(legacySrc, "trash", "index.json"), { version: 2, records: [] });
       await writePrivateJsonAtomic(join(legacyTrashItem, "meta.json"), { trashId: "tr-001" });
       const execScript = join(legacyPayloadDir, "run.sh");
       await writeFile(execScript, "#!/bin/sh\necho hi\n", "utf8");

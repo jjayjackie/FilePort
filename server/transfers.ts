@@ -1044,7 +1044,7 @@ export class TransferManager {
         // staged upload bytes even momentarily!
         localTmpDir = join(lease.parentDir, `${STAGING_PREFIX}dir-${process.pid}-${randomCap().slice(0, 10)}`);
         await mkdir(localTmpDir, { recursive: false, mode: 0o700 });
-        await ensurePrivateDir(localTmpDir);
+        await ensurePrivateDir(localTmpDir, true);
         const dirStat = await lstat(localTmpDir, { bigint: true });
         localTmpDirId = { dev: dirStat.dev, ino: dirStat.ino };
         lease.localTempDir = localTmpDir;
