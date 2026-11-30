@@ -1,4 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { constants, lstat, mkdir, open, readdir, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
