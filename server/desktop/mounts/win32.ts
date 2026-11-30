@@ -17,7 +17,11 @@ export async function discoverWindowsMounts(): Promise<DiscoveredMount[]> {
   const psExe = join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const netExe = join(sysRoot, "System32", "net.exe");
 
-  const psScript = "Get-SmbMapping | Select-Object LocalPath,RemotePath,Status | ConvertTo-Json -Compress";
+  const psScript =
+    "$items = @(); " +
+    "try { $items += @(Get-SmbMapping | Select-Object LocalPath,RemotePath,Status) } catch {}; " +
+    "try { $items += @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.DisplayRoot } | Select-Object @{N='LocalPath';E={$_.Name + ':'}},@{N='RemotePath';E={$_.DisplayRoot}},@{N='Status';E={'OK'}}) } catch {}; " +
+    "if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress }";
   const psOut = await execFileAsync(psExe, ["-NoProfile", "-NonInteractive", "-Command", psScript], {
     cwd: sysRoot,
     timeout: 2500,

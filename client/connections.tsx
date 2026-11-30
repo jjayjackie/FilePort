@@ -34,13 +34,39 @@ import {
   type RemoteShellFlavor,
 } from "../shared/schemas";
 import { randomUuidClient } from "./crypto";
+import { resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
 import { Badge, Banner, Button, Divider, useText } from "./ui";
-import type { RegisteredDesktopHostBridge } from "./web";
+import { subscribeDesktopMappingsChanged, type RegisteredDesktopHostBridge } from "./web";
+
+function normalizeLocalPrefixForMatch(value: string): string {
+  const trimmed = value.trim().replaceAll("\\", "/");
+  const stripped = trimmed.replace(/\/+$/, "");
+  if (/^[a-zA-Z]:$/.test(stripped)) return `${stripped.toLowerCase()}/`;
+  if (/^[a-zA-Z]:\//.test(stripped)) return stripped.toLowerCase();
+  return stripped.length > 0 ? stripped : "/";
+}
+
+function findCoveringDiscoveredMount(localPrefix: string, mounts: DiscoveredMount[]): DiscoveredMount | null {
+  const normTarget = normalizeLocalPrefixForMatch(localPrefix);
+  if (!normTarget) return null;
+  let best: { mount: DiscoveredMount; len: number } | null = null;
+  for (const m of mounts) {
+    if (!m.localMountpoint) continue;
+    const normMount = normalizeLocalPrefixForMatch(m.localMountpoint);
+    const mountBase = normMount.endsWith("/") ? normMount : `${normMount}/`;
+    const matches = normTarget === normMount || normTarget.startsWith(mountBase);
+    if (matches && (!best || normMount.length > best.len)) {
+      best = { mount: m, len: normMount.length };
+    }
+  }
+  return best?.mount ?? null;
+}
 
 /**
- * Compact inline quick-bind modal shown inside FilePort Explorer ONLY when the user clicks
- * "Show in File Explorer" on an SSH host that has no matching local mount yet (never navigates away!).
+ * Compact inline quick-bind modal shown inside FilePort Explorer when an SSH host has no
+ * matching local mount, when a saved mapping points to an offline/missing folder, or when
+ * the user clicks "Configure Local Mount…" from the sidebar to edit/remove a saved mapping.
  */
 export function QuickMountBindModal({
   theme,
@@ -50,6 +76,7 @@ export function QuickMountBindModal({
   remoteHostLabel,
   remotePrefix,
   remoteFlavor,
+  hasPendingAction = true,
   onBound,
   onClose,
 }: {
@@ -60,6 +87,7 @@ export function QuickMountBindModal({
   remoteHostLabel: string;
   remotePrefix: string;
   remoteFlavor: PlatformFlavor;
+  hasPendingAction?: boolean;
   onBound(): void;
   onClose(): void;
 }) {
@@ -69,63 +97,106 @@ export function QuickMountBindModal({
   const c = theme.colors;
 
   const [mounts, setMounts] = useState<DiscoveredMount[]>([]);
+  const [hostMappings, setHostMappings] = useState<MountMapping[]>([]);
+  const [mappingsRevision, setMappingsRevision] = useState("rev-0-empty");
+  const [editingMappingId, setEditingMappingId] = useState<string | null>(null);
   const [localPrefix, setLocalPrefix] = useState("");
   const [prefixInput, setPrefixInput] = useState(remotePrefix || "/");
   const [selectedMount, setSelectedMount] = useState<DiscoveredMount | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const initializedForOpenRef = useRef(false);
+
+  const loadModalState = useCallback(
+    async (forceMountScan: boolean, prefillFromExisting: boolean) => {
+      if (!desktopBridge) return;
+      setLoading(true);
+      try {
+        const [mountsRes, mapRes] = await Promise.all([
+          desktopBridge.discoverMounts(forceMountScan).catch(() => ({ mounts: [] as DiscoveredMount[] })),
+          desktopBridge.listMappings().catch(() => ({ revision: "rev-0-empty", mappings: [] as MountMapping[] })),
+        ]);
+        const forHost = mapRes.mappings.filter((m) => m.remoteHostId === remoteHostId);
+        setMounts(mountsRes.mounts);
+        setHostMappings(forHost);
+        setMappingsRevision(mapRes.revision);
+        if (prefillFromExisting) {
+          if (forHost.length > 0) {
+            const first = forHost[0];
+            setEditingMappingId(first.id);
+            setPrefixInput(first.remotePrefix);
+            setLocalPrefix(first.localPrefix);
+            setSelectedMount(
+              mountsRes.mounts.find((m) => m.mountId === first.mountIdentity) ?? null,
+            );
+          } else {
+            setEditingMappingId(null);
+            setPrefixInput(remotePrefix || "/");
+            setLocalPrefix("");
+            setSelectedMount(null);
+          }
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [desktopBridge, remoteHostId, remotePrefix],
+  );
 
   useEffect(() => {
-    setPrefixInput(remotePrefix || "/");
-    setLocalPrefix("");
-    setSelectedMount(null);
-  }, [open, remotePrefix]);
+    if (!open) {
+      initializedForOpenRef.current = false;
+      return;
+    }
+    if (!desktopBridge) return;
+    const shouldPrefill = !initializedForOpenRef.current;
+    initializedForOpenRef.current = true;
+    void loadModalState(true, shouldPrefill);
+  }, [desktopBridge, loadModalState, open]);
 
   useEffect(() => {
     if (!open || !desktopBridge) return;
-    let active = true;
-    setLoading(true);
-    void desktopBridge
-      .discoverMounts(true)
-      .then((res) => {
-        if (active) setMounts(res.mounts);
-      })
-      .catch(() => {
-        if (active) setMounts([]);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [desktopBridge, open]);
+    return subscribeDesktopMappingsChanged(() => {
+      void loadModalState(false, false);
+    });
+  }, [desktopBridge, loadModalState, open]);
 
   const handleSave = async () => {
     if (!desktopBridge || !localPrefix.trim() || !prefixInput.trim()) return;
     setSaving(true);
     try {
       const current = await desktopBridge.listMappings();
-      const proto: MountProtocol = selectedMount?.protocol ?? "sshfs";
+      const trimmedPrefix = prefixInput.trim();
+      const trimmedLocal = localPrefix.trim();
+      const effectiveMount = selectedMount ?? findCoveringDiscoveredMount(trimmedLocal, mounts);
+      const matchedExisting = editingMappingId
+        ? current.mappings.find((m) => m.id === editingMappingId)
+        : current.mappings.find(
+            (m) => m.remoteHostId === remoteHostId && m.remotePrefix.trim() === trimmedPrefix,
+          );
+      const proto: MountProtocol = effectiveMount?.protocol ?? matchedExisting?.protocol ?? "sshfs";
       const isSshProto = proto === "sshfs" || proto === "sftp" || proto === "fuse-t";
       const mapping: MountMapping = {
-        id: `map-${randomUuidClient().slice(0, 12)}`,
+        id: matchedExisting?.id ?? `map-${randomUuidClient().slice(0, 12)}`,
         desktopHostId: desktopBridge.hostId ?? desktopBridge.cachedInfo?.selfServerId ?? "local",
         remoteHostId,
         remoteHostLabel,
-        remotePrefix: prefixInput.trim(),
+        remotePrefix: trimmedPrefix,
         remoteFlavor,
-        remoteShellFlavor: remoteFlavor === "posix" ? "posix" : "unknown",
-        localPrefix: localPrefix.trim(),
+        remoteShellFlavor:
+          matchedExisting?.remoteShellFlavor ?? (remoteFlavor === "posix" ? "posix" : "unknown"),
+        localPrefix: trimmedLocal,
         protocol: proto,
-        mountIdentity: selectedMount?.mountId ?? null,
-        sshHost: selectedMount?.remoteHost ?? null,
-        sshUser: selectedMount?.remoteUser ?? null,
-        sshPort: isSshProto ? (selectedMount?.remotePort ?? 22) : null,
+        mountIdentity: effectiveMount?.mountId ?? matchedExisting?.mountIdentity ?? null,
+        sshHost: effectiveMount?.remoteHost ?? matchedExisting?.sshHost ?? null,
+        sshUser: effectiveMount?.remoteUser ?? matchedExisting?.sshUser ?? null,
+        sshPort: isSshProto ? (effectiveMount?.remotePort ?? matchedExisting?.sshPort ?? 22) : null,
         enabled: true,
       };
       const res = await desktopBridge.saveMapping(current.revision, mapping);
       if (res.status === "saved") {
+        setHostMappings(res.mappings.filter((m) => m.remoteHostId === remoteHostId));
+        setMappingsRevision(res.revision);
         toast.show(t("settings.saved"), { variant: "success" });
         onBound();
       } else {
@@ -138,11 +209,101 @@ export function QuickMountBindModal({
     }
   };
 
+  const handleRemove = async (mappingId: string) => {
+    if (!desktopBridge) return;
+    setSaving(true);
+    try {
+      const current = await desktopBridge.listMappings();
+      const res = await desktopBridge.removeMapping(current.revision, mappingId);
+      if (res.status === "saved") {
+        const nextForHost = res.mappings.filter((m) => m.remoteHostId === remoteHostId);
+        setHostMappings(nextForHost);
+        setMappingsRevision(res.revision);
+        if (editingMappingId === mappingId) {
+          setEditingMappingId(null);
+          setPrefixInput(remotePrefix || "/");
+          setLocalPrefix("");
+          setSelectedMount(null);
+        }
+        toast.show(t("settings.saved"), { variant: "success" });
+      } else {
+        toast.error(res.error ?? t("common.revisionConflict"));
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const desktopLabel =
+    desktopBridge?.label ?? desktopBridge?.cachedInfo?.capabilities.hostname ?? desktopBridge?.hostId ?? null;
+
   return (
     <Modal title={t("connections.quickBindTitle")} open={open} onOpenChange={(next) => !next && onClose()}>
       <Modal.Content>
         <View style={{ gap: 10 }}>
           <Text style={tx.muted}>{t("connections.quickBindHint", { host: remoteHostLabel })}</Text>
+          {desktopLabel ? (
+            <View style={{ flexDirection: "row" }}>
+              <Badge theme={theme} label={t("connections.activeDesktopHost", { host: desktopLabel })} />
+            </View>
+          ) : null}
+
+          {hostMappings.length > 0 ? (
+            <View style={{ gap: 6 }}>
+              <Text style={tx.microLabel}>{t("connections.savedMappingsSection")}</Text>
+              {hostMappings.map((m) => (
+                <View
+                  key={m.id}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: 8,
+                    borderWidth: 1,
+                    borderColor: editingMappingId === m.id ? c.accent : c.border,
+                    borderRadius: 5,
+                    backgroundColor: c.surface1,
+                  }}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text numberOfLines={1} style={tx.mono}>
+                      {m.remotePrefix} → {m.localPrefix}
+                    </Text>
+                    <Text numberOfLines={1} style={tx.muted}>
+                      {m.protocol.toUpperCase()}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    <Button
+                      theme={theme}
+                      label={t("connections.editMapping")}
+                      compact
+                      variant={editingMappingId === m.id ? "primary" : "secondary"}
+                      onPress={() => {
+                        setEditingMappingId(m.id);
+                        setPrefixInput(m.remotePrefix);
+                        setLocalPrefix(m.localPrefix);
+                        setSelectedMount(mounts.find((d) => d.mountId === m.mountIdentity) ?? null);
+                      }}
+                    />
+                    <Button
+                      theme={theme}
+                      label={t("connections.removeMapping")}
+                      compact
+                      variant="danger"
+                      disabled={saving}
+                      onPress={() => void handleRemove(m.id)}
+                    />
+                  </View>
+                </View>
+              ))}
+              <Divider theme={theme} />
+            </View>
+          ) : null}
+
           {loading ? (
             <Text style={tx.muted}>{t("common.loading")}</Text>
           ) : mounts.length > 0 ? (
@@ -229,7 +390,7 @@ export function QuickMountBindModal({
             <Button theme={theme} label={t("dialogs.cancel")} variant="ghost" onPress={onClose} />
             <Button
               theme={theme}
-              label={t("connections.saveAndOpen")}
+              label={hasPendingAction ? t("connections.saveAndOpen") : t("connections.saveMapping")}
               variant="primary"
               busy={saving}
               disabled={!localPrefix.trim() || !prefixInput.trim()}
@@ -270,6 +431,8 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [mappings, setMappings] = useState<MountMapping[]>([]);
   const [mappingsRevision, setMappingsRevision] = useState("rev-0-empty");
   const [mountBusy, setMountBusy] = useState(false);
+  const activeBridgeRef = useRef<RegisteredDesktopHostBridge | null>(null);
+  const [activeDesktopLabel, setActiveDesktopLabel] = useState<string | null>(null);
 
   const [editingMappingId, setEditingMappingId] = useState<string | null>(null);
   const [remoteHostId, setRemoteHostId] = useState("");
@@ -294,24 +457,58 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
     async (forceRefresh = false) => {
       setMountBusy(true);
       try {
-        const [mRes, mapRes] = await Promise.all([
-          callMountsDiscover({ forceRefresh }),
-          callMappingList({}),
-        ]);
-        setMounts(mRes.mounts);
-        setMappings(mapRes.mappings);
-        setMappingsRevision(mapRes.revision);
+        const resolved = await resolveUnifiedDesktopBridge({
+          currentHostId: host.id,
+          hosts,
+          preferredDesktopHostId: persistedDesktopHostId,
+          forceRefresh,
+        });
+        activeBridgeRef.current = resolved?.bridge ?? null;
+        if (resolved?.bridge) {
+          const desktopName =
+            resolved.bridge.label ??
+            resolved.bridge.cachedInfo?.capabilities.hostname ??
+            resolved.bridge.hostId ??
+            host.label;
+          setActiveDesktopLabel(desktopName);
+          if (!resolved.isLocalSelf) {
+            setRemoteHostId((prev) => prev || host.id);
+            setRemoteHostLabel((prev) => prev || host.label);
+          }
+          const [mRes, mapRes] = await Promise.all([
+            resolved.bridge.discoverMounts(forceRefresh),
+            resolved.bridge.listMappings(),
+          ]);
+          setMounts(mRes.mounts);
+          setMappings(mapRes.mappings);
+          setMappingsRevision(mapRes.revision);
+        } else {
+          setActiveDesktopLabel(host.label);
+          const [mRes, mapRes] = await Promise.all([
+            callMountsDiscover({ forceRefresh }),
+            callMappingList({}),
+          ]);
+          setMounts(mRes.mounts);
+          setMappings(mapRes.mappings);
+          setMappingsRevision(mapRes.revision);
+        }
       } catch {
         // Silently degrade if host is headless or mount inspection unsupported.
       } finally {
         setMountBusy(false);
       }
     },
-    [callMappingList, callMountsDiscover],
+    [callMappingList, callMountsDiscover, host.id, host.label, hosts, persistedDesktopHostId],
   );
 
   useEffect(() => {
     void loadMountsAndMappings(false);
+  }, [loadMountsAndMappings]);
+
+  useEffect(() => {
+    return subscribeDesktopMappingsChanged(() => {
+      void loadMountsAndMappings(false);
+    });
   }, [loadMountsAndMappings]);
 
   const resetMappingForm = () => {
@@ -332,28 +529,43 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
     if (!remoteHostId.trim() || !remotePrefix.trim() || !localPrefix.trim()) return;
     setMountBusy(true);
     try {
-      const isSshProto = protocol === "sshfs" || protocol === "sftp" || protocol === "fuse-t";
+      const bridge = activeBridgeRef.current;
+      const trimmedRemoteHostId = remoteHostId.trim();
+      const trimmedRemotePrefix = remotePrefix.trim();
+      const trimmedLocalPrefix = localPrefix.trim();
+      const coveringMount = mountIdentity ? null : findCoveringDiscoveredMount(trimmedLocalPrefix, mounts);
+      const effectiveProto: MountProtocol = coveringMount?.protocol ?? protocol;
+      const isSshProto = effectiveProto === "sshfs" || effectiveProto === "sftp" || effectiveProto === "fuse-t";
       const parsedPort = sshPort.trim() ? Number.parseInt(sshPort.trim(), 10) : null;
+      const existingSame = editingMappingId
+        ? mappings.find((m) => m.id === editingMappingId)
+        : mappings.find(
+            (m) => m.remoteHostId === trimmedRemoteHostId && m.remotePrefix.trim() === trimmedRemotePrefix,
+          );
       const mapping: MountMapping = {
-        id: editingMappingId ?? `map-${randomUuidClient().slice(0, 12)}`,
-        desktopHostId: host.id,
-        remoteHostId: remoteHostId.trim(),
-        remoteHostLabel: remoteHostLabel.trim() || remoteHostId.trim(),
-        remotePrefix: remotePrefix.trim(),
+        id: existingSame?.id ?? `map-${randomUuidClient().slice(0, 12)}`,
+        desktopHostId: bridge?.hostId ?? bridge?.cachedInfo?.selfServerId ?? host.id,
+        remoteHostId: trimmedRemoteHostId,
+        remoteHostLabel: remoteHostLabel.trim() || trimmedRemoteHostId,
+        remotePrefix: trimmedRemotePrefix,
         remoteFlavor: "posix",
         remoteShellFlavor,
-        localPrefix: localPrefix.trim(),
-        protocol,
-        mountIdentity,
-        sshHost: sshHost.trim() || null,
-        sshUser: sshUser.trim() || null,
+        localPrefix: trimmedLocalPrefix,
+        protocol: effectiveProto,
+        mountIdentity: mountIdentity ?? coveringMount?.mountId ?? null,
+        sshHost: sshHost.trim() || coveringMount?.remoteHost || null,
+        sshUser: sshUser.trim() || coveringMount?.remoteUser || null,
         sshPort:
           isSshProto && parsedPort && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
             ? parsedPort
-            : null,
+            : isSshProto
+              ? (coveringMount?.remotePort ?? null)
+              : null,
         enabled: true,
       };
-      const res = await callMappingSave({ expectedRevision: mappingsRevision, mapping });
+      const res = bridge
+        ? await bridge.saveMapping(mappingsRevision, mapping)
+        : await callMappingSave({ expectedRevision: mappingsRevision, mapping });
       setMappings(res.mappings);
       setMappingsRevision(res.revision);
       if (res.status === "saved") {
@@ -372,9 +584,20 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const handleRemoveMapping = async (mappingId: string) => {
     setMountBusy(true);
     try {
-      const res = await callMappingRemove({ expectedRevision: mappingsRevision, mappingId });
+      const bridge = activeBridgeRef.current;
+      const res = bridge
+        ? await bridge.removeMapping(mappingsRevision, mappingId)
+        : await callMappingRemove({ expectedRevision: mappingsRevision, mappingId });
       setMappings(res.mappings);
       setMappingsRevision(res.revision);
+      if (editingMappingId === mappingId) {
+        resetMappingForm();
+      }
+      if (res.status === "saved") {
+        toast.show(t("settings.saved"), { variant: "success" });
+      } else {
+        toast.error(res.error ?? t("common.revisionConflict"));
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -583,7 +806,14 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
         <SettingsCard>
           <View style={{ padding: 12, gap: 10 }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <Text style={[tx.muted, { flex: 1 }]}>{t("connections.subtitle")}</Text>
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={tx.muted}>{t("connections.subtitle")}</Text>
+                {activeDesktopLabel ? (
+                  <View style={{ flexDirection: "row" }}>
+                    <Badge theme={theme} label={t("connections.activeDesktopHost", { host: activeDesktopLabel })} />
+                  </View>
+                ) : null}
+              </View>
               <Button
                 theme={theme}
                 label={t("connections.discoverRefresh")}
@@ -646,6 +876,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             {mappings.length > 0 ? (
               <View style={{ gap: 6 }}>
                 <Divider theme={theme} />
+                <Text style={tx.microLabel}>{t("connections.savedMappingsSection")}</Text>
                 {mappings.map((m) => (
                   <View
                     key={m.id}
@@ -656,7 +887,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                       gap: 8,
                       padding: 8,
                       borderWidth: 1,
-                      borderColor: c.border,
+                      borderColor: editingMappingId === m.id ? c.accent : c.border,
                       borderRadius: 5,
                       backgroundColor: c.surface0,
                     }}
@@ -670,20 +901,43 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                         {m.remotePrefix} → {m.localPrefix}
                       </Text>
                     </View>
-                    <Button
-                      theme={theme}
-                      label={t("connections.removeMapping")}
-                      variant="danger"
-                      compact
-                      onPress={() => void handleRemoveMapping(m.id)}
-                    />
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Button
+                        theme={theme}
+                        label={t("connections.editMapping")}
+                        variant={editingMappingId === m.id ? "primary" : "secondary"}
+                        compact
+                        onPress={() => {
+                          setEditingMappingId(m.id);
+                          setRemoteHostId(m.remoteHostId);
+                          setRemoteHostLabel(m.remoteHostLabel);
+                          setRemotePrefix(m.remotePrefix);
+                          setLocalPrefix(m.localPrefix);
+                          setProtocol(m.protocol);
+                          setMountIdentity(m.mountIdentity);
+                          setSshHost(m.sshHost ?? "");
+                          setSshUser(m.sshUser ?? "");
+                          setSshPort(m.sshPort ? String(m.sshPort) : "");
+                          setRemoteShellFlavor(m.remoteShellFlavor ?? "posix");
+                        }}
+                      />
+                      <Button
+                        theme={theme}
+                        label={t("connections.removeMapping")}
+                        variant="danger"
+                        compact
+                        onPress={() => void handleRemoveMapping(m.id)}
+                      />
+                    </View>
                   </View>
                 ))}
               </View>
             ) : null}
 
             <Divider theme={theme} />
-            <Text style={tx.microLabel}>{t("connections.addMapping")}</Text>
+            <Text style={tx.microLabel}>
+              {editingMappingId ? t("connections.updateMapping") : t("connections.addMapping")}
+            </Text>
             {hosts.length > 0 ? (
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                 {hosts.map((h) => (
@@ -742,7 +996,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             <View style={{ flexDirection: "row", gap: 8 }}>
               <Button
                 theme={theme}
-                label={t("connections.saveMapping")}
+                label={editingMappingId ? t("connections.updateMapping") : t("connections.saveMapping")}
                 icon="Save"
                 variant="primary"
                 compact
@@ -750,6 +1004,15 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                 disabled={!remoteHostId.trim() || !remotePrefix.trim() || !localPrefix.trim()}
                 onPress={() => void handleSaveMapping()}
               />
+              {editingMappingId ? (
+                <Button
+                  theme={theme}
+                  label={t("connections.cancelEdit")}
+                  variant="ghost"
+                  compact
+                  onPress={resetMappingForm}
+                />
+              ) : null}
             </View>
           </View>
         </SettingsCard>

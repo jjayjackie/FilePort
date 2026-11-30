@@ -45,9 +45,12 @@ import type {
   RemoteShellFlavor,
 } from "../shared/schemas";
 import {
+  clearClientMappingsStore,
   detectClientWindowsLike,
-  readStoredJson,
-  writeStoredJson,
+  listDesktopHostBridges,
+  readClientMappingsStore,
+  removeClientMappingLocal,
+  saveClientMappingLocal,
   type DesktopExecuteRequest,
   type DesktopInfoSnapshot,
   type RegisteredDesktopHostBridge,
@@ -57,14 +60,11 @@ const PROBE_TTL_MS = 45_000;
 const PROBE_STALE_REFRESH_MS = 20_000;
 const PROBE_POLL_INTERVAL_MS = 30;
 const PROBE_TIMEOUT_MS = 2_000;
+const PATH_VERIFY_POLL_MS = 20;
+const PATH_VERIFY_TIMEOUT_MS = 900;
+const HOST_CACHE_TTL_MS = 30_000;
 const BRIDGE_WORKSPACE_TITLE = "FilePort Desktop Bridge";
 const BRIDGE_WORKSPACE_IDEMPOTENCY_KEY = "file-port-desktop-bridge-v1";
-const LOCAL_MAPPINGS_STORAGE_KEY = "local-mappings:v1";
-
-interface StoredMappingsBlob {
-  version: number;
-  mappings: MountMapping[];
-}
 
 interface ZeroInstallLocalState {
   localServerId: string;
@@ -77,18 +77,20 @@ interface ZeroInstallLocalState {
   connectedHosts: DesktopInfoSnapshot["connectedHosts"];
   mounts: DiscoveredMount[];
   sshAliases: SshConfigAliasEntry[];
+  verifiedPrefixes: Set<string>;
   scannedAtMs: number;
   bridge: RegisteredDesktopHostBridge;
 }
 
 const stateByLocalServerId = new Map<string, ZeroInstallLocalState>();
 const inFlightByRemoteHost = new Map<string, Promise<RegisteredDesktopHostBridge | null>>();
-let memoryMappingsFallback: StoredMappingsBlob = { version: 0, mappings: [] };
+const nonMatchingHostCache = new Map<string, { connectedServerIds: Set<string>; atMs: number }>();
 
 export function clearZeroInstallDesktopCache(): void {
   stateByLocalServerId.clear();
   inFlightByRemoteHost.clear();
-  memoryMappingsFallback = { version: 0, mappings: [] };
+  nonMatchingHostCache.clear();
+  clearClientMappingsStore();
 }
 
 /** Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` (zero quoting hazards). */
@@ -129,20 +131,6 @@ function encodeUtf8Base64(value: string): string {
     }
   }
   return encodeBase64(new Uint8Array(bytes));
-}
-
-function readLocalMappingsStore(): StoredMappingsBlob {
-  const stored = readStoredJson<StoredMappingsBlob>(LOCAL_MAPPINGS_STORAGE_KEY);
-  if (stored && typeof stored.version === "number" && Array.isArray(stored.mappings)) {
-    memoryMappingsFallback = stored;
-    return stored;
-  }
-  return memoryMappingsFallback;
-}
-
-function writeLocalMappingsStore(blob: StoredMappingsBlob): void {
-  memoryMappingsFallback = blob;
-  writeStoredJson(LOCAL_MAPPINGS_STORAGE_KEY, blob);
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -313,7 +301,10 @@ async function runLocalHostProbe(
 
   const winProbe =
     'Write-Output "WIN32"; Write-Output ("HOME=" + $HOME); Write-Output "===FP_SMB==="; ' +
-    'try { Get-SmbMapping | Select-Object LocalPath,RemotePath,Status | ConvertTo-Json -Compress } catch {}; ' +
+    "$items = @(); " +
+    "try { $items += @(Get-SmbMapping | Select-Object LocalPath,RemotePath,Status) } catch {}; " +
+    "try { $items += @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.DisplayRoot } | Select-Object @{N='LocalPath';E={$_.Name + ':'}},@{N='RemotePath';E={$_.DisplayRoot}},@{N='Status';E={'OK'}}) } catch {}; " +
+    "if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress }; " +
     'Write-Output "===FP_NET==="; try { & "$env:SystemRoot\\System32\\net.exe" use } catch {}; ' +
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
     'Write-Output "===FP_END==="; Start-Sleep -Seconds 2';
@@ -656,6 +647,62 @@ async function spawnOnLocalDaemon(
   return { targetLabel: "Terminal", detail: linuxDir };
 }
 
+async function verifyLocalPrefixOnDaemon(
+  api: ReturnType<typeof getPaseoClient>,
+  state: ZeroInstallLocalState,
+  localPrefix: string,
+): Promise<"ok" | "missing" | "unknown"> {
+  let command: string;
+  let args: string[];
+  if (state.os === "win32") {
+    const pathB64 = encodeUtf8Base64(localPrefix.replaceAll("/", "\\"));
+    const script =
+      `$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}')); ` +
+      "if (Test-Path -LiteralPath $p) { Write-Output '===FP_PATH_OK===' } else { Write-Output '===FP_PATH_MISSING===' }; " +
+      "Start-Sleep -Milliseconds 400";
+    command = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(script)];
+  } else {
+    command = "/bin/sh";
+    args = [
+      "-c",
+      '[ -e "$1" ] && echo "===FP_PATH_OK===" || echo "===FP_PATH_MISSING==="; sleep 1',
+      "fp",
+      localPrefix,
+    ];
+  }
+
+  let handle: Awaited<ReturnType<typeof api.terminals.create>>;
+  try {
+    handle = await api.terminals.create({
+      workspaceId: state.workspaceId,
+      cwd: state.cwd,
+      name: "FilePort Verify",
+      command,
+      args,
+      size: { rows: 16, cols: 240 },
+    });
+  } catch {
+    return "unknown";
+  }
+
+  try {
+    const deadline = Date.now() + PATH_VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const cap = await handle.capture({ stripAnsi: true }).catch(() => null);
+      if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
+        const joined = cap.lines.join("\n");
+        if (joined.includes("===FP_PATH_MISSING===")) return "missing";
+        if (joined.includes("===FP_PATH_OK===")) return "ok";
+      }
+      await delayMs(PATH_VERIFY_POLL_MS);
+    }
+    return "unknown";
+  } finally {
+    void handle.kill().catch(() => {});
+  }
+}
+
 function createZeroInstallBridge(
   state: Omit<ZeroInstallLocalState, "bridge">,
   refreshProbe: () => Promise<void>,
@@ -672,6 +719,7 @@ function createZeroInstallBridge(
     status: "matched" | "ambiguous" | "unbound" | "unavailable";
     localPath: string | null;
     remoteUri: string | null;
+    matchedMapping?: MountMapping;
     sshTarget?: {
       host: string;
       user?: string | null;
@@ -704,7 +752,7 @@ function createZeroInstallBridge(
     );
 
     // 1. Check client-saved custom mappings (`local-mappings:v1`) first (0ms in-memory).
-    const mappings = readLocalMappingsStore().mappings.filter(
+    const mappings = readClientMappingsStore().mappings.filter(
       (m) => m.enabled && m.remoteHostId === remoteHostId,
     );
     const matchedMappings: Array<{ mapping: MountMapping; localPath: string; depth: number }> = [];
@@ -778,6 +826,7 @@ function createZeroInstallBridge(
         status: "matched",
         localPath: chosen.localPath,
         remoteUri: null,
+        matchedMapping: chosen.mapping,
         candidates: [],
         reason: null,
       };
@@ -977,28 +1026,22 @@ function createZeroInstallBridge(
       };
     },
     async listMappings() {
-      const store = readLocalMappingsStore();
-      return { revision: `rev-local-${store.version}`, mappings: store.mappings };
+      const store = readClientMappingsStore();
+      return { revision: store.revision, mappings: store.mappings };
     },
     async saveMapping(expectedRevision, mapping) {
-      const store = readLocalMappingsStore();
-      const currentRev = `rev-local-${store.version}`;
-      if (expectedRevision !== currentRev) {
-        return {
-          status: "conflict",
-          revision: currentRev,
-          mappings: store.mappings,
-          error: "Local mount mapping revision conflict",
-        };
+      const res = saveClientMappingLocal(expectedRevision, mapping, true);
+      if (res.status === "saved") {
+        fullState.verifiedPrefixes.clear();
       }
-      const nextMappings = [...store.mappings.filter((m) => m.id !== mapping.id), mapping];
-      const nextStore: StoredMappingsBlob = { version: store.version + 1, mappings: nextMappings };
-      writeLocalMappingsStore(nextStore);
-      return {
-        status: "saved",
-        revision: `rev-local-${nextStore.version}`,
-        mappings: nextMappings,
-      };
+      return res;
+    },
+    async removeMapping(expectedRevision, mappingId) {
+      const res = removeClientMappingLocal(expectedRevision, mappingId);
+      if (res.status === "saved") {
+        fullState.verifiedPrefixes.clear();
+      }
+      return res;
     },
     async executeDesktop(req: DesktopExecuteRequest): Promise<DesktopExecuteResult> {
       let resolved = resolveCandidatesSync(req);
@@ -1023,6 +1066,28 @@ function createZeroInstallBridge(
       }
 
       const api = getPaseoClient(fullState.localServerId);
+      if (
+        resolved.matchedMapping &&
+        resolved.localPath &&
+        !fullState.verifiedPrefixes.has(resolved.matchedMapping.localPrefix)
+      ) {
+        const verdict = await verifyLocalPrefixOnDaemon(api, fullState, resolved.matchedMapping.localPrefix);
+        if (verdict === "missing") {
+          return {
+            status: "mount_offline",
+            effectiveAction: null,
+            targetLabel: null,
+            resolvedLocalPath: resolved.localPath,
+            detail: null,
+            reason: resolved.matchedMapping.localPrefix,
+            candidates: [],
+          };
+        }
+        if (verdict === "ok") {
+          fullState.verifiedPrefixes.add(resolved.matchedMapping.localPrefix);
+        }
+      }
+
       const isDirectory =
         req.targetKind === "directory" ||
         (req.targetKind === undefined && req.remotePath === req.remoteParentDir);
@@ -1094,6 +1159,17 @@ export async function warmZeroInstallLocalDesktop(input: {
 
   const work = (async (): Promise<RegisteredDesktopHostBridge | null> => {
     for (const candidate of candidates) {
+      if (!input.forceRefresh && !(pref && candidate.serverId === pref)) {
+        const cachedNeg = nonMatchingHostCache.get(candidate.serverId);
+        if (
+          cachedNeg &&
+          Date.now() - cachedNeg.atMs < HOST_CACHE_TTL_MS &&
+          !cachedNeg.connectedServerIds.has(input.currentHostId)
+        ) {
+          continue;
+        }
+      }
+
       let api: ReturnType<typeof getPaseoClient>;
       try {
         api = getPaseoClient(candidate.serverId);
@@ -1107,6 +1183,12 @@ export async function warmZeroInstallLocalDesktop(input: {
         .filter((h): h is typeof h & { serverId: string } => typeof h.serverId === "string" && h.serverId.length > 0)
         .map((h) => ({ serverId: h.serverId, label: h.label, targetDescription: h.targetDescription }));
       const listsRemote = connectedHosts.some((h) => h.serverId === input.currentHostId);
+      if (!listsRemote) {
+        nonMatchingHostCache.set(candidate.serverId, {
+          connectedServerIds: new Set(connectedHosts.map((h) => h.serverId)),
+          atMs: Date.now(),
+        });
+      }
       if (!listsRemote && !(pref && candidate.serverId === pref)) {
         continue;
       }
@@ -1166,6 +1248,7 @@ export async function warmZeroInstallLocalDesktop(input: {
           connectedHosts,
           mounts: probe.mounts,
           sshAliases: probe.sshAliases,
+          verifiedPrefixes: new Set<string>(),
           scannedAtMs: Date.now(),
         },
         refreshProbe,
@@ -1184,4 +1267,101 @@ export async function warmZeroInstallLocalDesktop(input: {
       inFlightByRemoteHost.delete(inflightKey);
     }
   }
+}
+
+/**
+ * Unified desktop bridge resolver shared by Explorer Sidebar (`panel.tsx`) AND Settings (`connections.tsx`):
+ * Ensures both surfaces always resolve, read, and write the EXACT same local desktop host — including
+ * when a Windows/macOS local PC without FilePort installed connects via SSH to a remote macOS/Linux host
+ * that itself happens to have an active GUI session!
+ */
+export async function resolveUnifiedDesktopBridge(input: {
+  currentHostId: string;
+  hosts: readonly PluginHostSummary[];
+  preferredDesktopHostId?: string;
+  forceRefresh?: boolean;
+}): Promise<{
+  bridge: RegisteredDesktopHostBridge;
+  isLocalSelf: boolean;
+  sshTargetHint?: string;
+} | null> {
+  const bridges = listDesktopHostBridges();
+  await Promise.all(
+    bridges.map((b) => (b.cachedInfo ? Promise.resolve(b.cachedInfo) : b.refreshInfo().catch(() => null))),
+  );
+  const guiBridges = bridges.filter((b) => b.cachedInfo?.capabilities.supportsNativeDesktopOpen === true);
+  const isSameHost = (b: RegisteredDesktopHostBridge, targetId: string) =>
+    b.hostId === targetId || b.cachedInfo?.selfServerId === targetId;
+
+  const pref = input.preferredDesktopHostId?.trim();
+  if (pref) {
+    const matchedPref = guiBridges.find((b) => isSameHost(b, pref));
+    if (matchedPref) {
+      const remoteEntry = matchedPref.cachedInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId);
+      return {
+        bridge: matchedPref,
+        isLocalSelf: isSameHost(matchedPref, input.currentHostId),
+        sshTargetHint: remoteEntry?.targetDescription,
+      };
+    }
+    if (pref !== input.currentHostId) {
+      const zeroPref = await warmZeroInstallLocalDesktop({
+        currentHostId: input.currentHostId,
+        hosts: input.hosts,
+        preferredDesktopHostId: pref,
+        forceRefresh: input.forceRefresh,
+      });
+      if (zeroPref) {
+        const remoteEntry = zeroPref.cachedInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId);
+        return {
+          bridge: zeroPref,
+          isLocalSelf: false,
+          sshTargetHint: remoteEntry?.targetDescription,
+        };
+      }
+    }
+  }
+
+  // Priority 1: Another online registered GUI desktop host listing `currentHostId` as a connected remote host
+  for (const b of guiBridges) {
+    if (isSameHost(b, input.currentHostId)) continue;
+    const remoteEntry = b.cachedInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId);
+    if (remoteEntry) {
+      return {
+        bridge: b,
+        isLocalSelf: false,
+        sshTargetHint: remoteEntry.targetDescription,
+      };
+    }
+  }
+
+  // Priority 2: Another online Paseo Desktop daemon (zero local plugin installed) listing `currentHostId` in `hosts.list()`
+  if (input.hosts.some((h) => h.serverId !== input.currentHostId && h.status === "online")) {
+    const zeroBridge = await warmZeroInstallLocalDesktop({
+      currentHostId: input.currentHostId,
+      hosts: input.hosts,
+      forceRefresh: input.forceRefresh,
+    });
+    if (zeroBridge) {
+      const remoteEntry = zeroBridge.cachedInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId);
+      return {
+        bridge: zeroBridge,
+        isLocalSelf: false,
+        sshTargetHint: remoteEntry?.targetDescription,
+      };
+    }
+  }
+
+  // Priority 3: Current host itself when genuinely browsing locally
+  const selfGui = guiBridges.find((b) => isSameHost(b, input.currentHostId));
+  if (selfGui) {
+    return { bridge: selfGui, isLocalSelf: true };
+  }
+
+  // Priority 4: Any other online GUI desktop host registered in this Paseo session
+  if (guiBridges.length > 0) {
+    return { bridge: guiBridges[0], isLocalSelf: false };
+  }
+
+  return null;
 }

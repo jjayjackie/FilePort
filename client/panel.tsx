@@ -64,7 +64,7 @@ import {
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
 import { FileCompareModal } from "./editor";
-import { warmZeroInstallLocalDesktop } from "./local-desktop";
+import { resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
 import { useTransferQueue } from "./transfers";
 import {
@@ -85,7 +85,6 @@ import {
   attachRowWebHandlers,
   attachTreeKeyboardHandler,
   detectClientMacLike,
-  findBestDesktopBridge,
   isWebPlatform,
   pickLocalFiles,
   readStoredJson,
@@ -618,11 +617,12 @@ export function FilePortPanel({
   const hoveredDropDirRef = useRef<DropTargetDir | null>(null);
   const [recentPaths, setRecentPaths] = useState<string[]>([]);
 
-  // Inline quick-bind / disambiguation for unmounted or ambiguous SSH mounts (never switches screens!)
+  // Inline quick-bind / disambiguation for unmounted, offline, or editable SSH mounts (never switches screens!)
+  const [remoteDesktopBridge, setRemoteDesktopBridge] = useState<RegisteredDesktopHostBridge | null>(null);
   const [quickBindState, setQuickBindState] = useState<{
     bridge: RegisteredDesktopHostBridge;
     remotePrefix: string;
-    pending: PendingDesktopRequest;
+    pending: PendingDesktopRequest | null;
   } | null>(null);
   const [ambiguousDesktop, setAmbiguousDesktop] = useState<{
     candidates: DesktopCandidate[];
@@ -1150,29 +1150,52 @@ export function FilePortPanel({
   );
 
   // Background pre-warm: keep local desktop mount table hot BEFORE the user ever right-clicks
-  // (works both when FilePort is installed locally AND zero-install over SSH!).
+  // (works both when FilePort is installed locally AND zero-install over SSH, even when the SSH host has a GUI!).
   useEffect(() => {
     if (!capabilities) return;
     let active = true;
     void (async () => {
-      const best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
+      const best = await resolveUnifiedDesktopBridge({
+        currentHostId: host.id,
+        hosts,
+        preferredDesktopHostId,
+      });
       if (!active) return;
       if (best && !best.isLocalSelf) {
+        setRemoteDesktopBridge(best.bridge);
         void best.bridge.discoverMounts(false).catch(() => {});
-        return;
-      }
-      if (!best && !capabilities.supportsNativeDesktopOpen) {
-        void warmZeroInstallLocalDesktop({
-          currentHostId: host.id,
-          hosts,
-          preferredDesktopHostId,
-        }).catch(() => {});
+      } else {
+        setRemoteDesktopBridge(null);
       }
     })();
     return () => {
       active = false;
     };
   }, [capabilities, host.id, hosts, preferredDesktopHostId]);
+
+  const openConfigureMountModal = useCallback(
+    async (targetDirPath?: string) => {
+      const best =
+        remoteDesktopBridge
+          ? { bridge: remoteDesktopBridge, isLocalSelf: false }
+          : await resolveUnifiedDesktopBridge({
+              currentHostId: host.id,
+              hosts,
+              preferredDesktopHostId,
+            });
+      if (best && !best.isLocalSelf) {
+        setRemoteDesktopBridge(best.bridge);
+        setQuickBindState({
+          bridge: best.bridge,
+          remotePrefix: workspaceRoot?.displayPath ?? targetDirPath ?? currentDir?.displayPath ?? "/",
+          pending: null,
+        });
+      } else {
+        toast.error(t("common.noGuiSession"));
+      }
+    },
+    [currentDir?.displayPath, host.id, hosts, preferredDesktopHostId, remoteDesktopBridge, t, toast, workspaceRoot?.displayPath],
+  );
 
   // Zero-pairing, zero-local-plugin 1-click Desktop Action ("Show in File Explorer/Finder", "Open With...", "Open External Terminal")
   const triggerDesktopAction = useCallback(
@@ -1188,21 +1211,13 @@ export function FilePortPanel({
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
 
       try {
-        let best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
-        if (!best && !capabilities?.supportsNativeDesktopOpen) {
-          const zeroBridge = await warmZeroInstallLocalDesktop({
-            currentHostId: host.id,
-            hosts,
-            preferredDesktopHostId,
-          });
-          if (zeroBridge) {
-            const remoteEntry = zeroBridge.cachedInfo?.connectedHosts.find((h) => h.serverId === host.id);
-            best = {
-              bridge: zeroBridge,
-              isLocalSelf: false,
-              sshTargetHint: remoteEntry?.targetDescription,
-            };
-          }
+        const best = await resolveUnifiedDesktopBridge({
+          currentHostId: host.id,
+          hosts,
+          preferredDesktopHostId,
+        });
+        if (best && !best.isLocalSelf) {
+          setRemoteDesktopBridge(best.bridge);
         }
 
         let result;
@@ -1273,9 +1288,19 @@ export function FilePortPanel({
           return;
         }
 
-        if ((result.status === "unbound" || result.status === "mount_offline") && best && !best.isLocalSelf) {
+        if (
+          (result.status === "unbound" || result.status === "mount_offline" || result.status === "unavailable") &&
+          best &&
+          !best.isLocalSelf
+        ) {
           if (result.status === "mount_offline") {
-            toast.error(t("connections.handoffOffline"));
+            toast.error(
+              result.resolvedLocalPath
+                ? t("connections.pathMissingOffline", { path: result.resolvedLocalPath })
+                : t("connections.handoffOffline"),
+            );
+          } else if (result.status === "unavailable" && result.reason) {
+            toast.error(result.reason);
           }
           setQuickBindState({
             bridge: best.bridge,
@@ -1894,6 +1919,14 @@ export function FilePortPanel({
           parentCap,
         }),
     });
+    if (remoteDesktopBridge) {
+      items.push({
+        id: "configure-local-mount",
+        group: "open",
+        label: t("menu.configureMount"),
+        onPress: () => void openConfigureMountModal(dirPathForTarget),
+      });
+    }
 
     // Group 2: Compare (for files)
     if (target && !isDir) {
@@ -2087,8 +2120,10 @@ export function FilePortPanel({
     host.id,
     isMac,
     loadDirectory,
+    openConfigureMountModal,
     openFileDirectly,
     openPaseoTerminal,
+    remoteDesktopBridge,
     revealLabel,
     sessionId,
     t,
@@ -2167,6 +2202,16 @@ export function FilePortPanel({
         label: t("menu.openIntegratedTerminal"),
         onPress: () => void openPaseoTerminal(currentDir.displayPath),
       },
+      ...(remoteDesktopBridge
+        ? [
+            {
+              id: "tb-configure-mount",
+              group: "desktop",
+              label: t("menu.configureMount"),
+              onPress: () => void openConfigureMountModal(currentDir.displayPath),
+            },
+          ]
+        : []),
       {
         id: "tb-roots",
         group: "other",
@@ -2184,7 +2229,9 @@ export function FilePortPanel({
     currentDir,
     handlePickUpload,
     isMac,
+    openConfigureMountModal,
     openPaseoTerminal,
+    remoteDesktopBridge,
     revealLabel,
     showHidden,
     sortDirection,
@@ -3112,7 +3159,7 @@ export function FilePortPanel({
         onClose={() => setPermanentDeleteTarget(null)}
       />
 
-      {/* Inline quick-bind modal ONLY when an SSH host has no auto-matched local mount */}
+      {/* Inline quick-bind / edit modal for SSH host local mount mappings */}
       <QuickMountBindModal
         theme={theme}
         open={Boolean(quickBindState)}
@@ -3121,6 +3168,7 @@ export function FilePortPanel({
         remoteHostLabel={host.label}
         remotePrefix={quickBindState?.remotePrefix ?? "/"}
         remoteFlavor={capabilities?.pathFlavor ?? "posix"}
+        hasPendingAction={Boolean(quickBindState?.pending)}
         onBound={() => {
           const pending = quickBindState?.pending;
           setQuickBindState(null);

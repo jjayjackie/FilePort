@@ -202,6 +202,23 @@ Disconnected T:        \\\\offline\\share          Microsoft Windows Network
   assert.equal(netUse[2].localMountpoint, "R:\\");
   assert.equal(netUse[2].remoteHost, "files.corp");
   assert.equal(netUse[2].remotePrefix, "/My  Double  Space  Share");
+
+  // WinFsp blank-status lines and Simplified Chinese Windows `net use` statuses (`确定` / `已断开`)
+  const winfspAndZh = parseWindowsNetUseOutput(`
+状态         本地      远程                      网络
+-------------------------------------------------------------------------------
+             Z:        \\\\sshfs.r\\victel@192.168.1.88\\Users\\victel  WinFsp.Np
+确定         W:        \\\\192.168.1.88\\Share     Microsoft Windows Network
+已断开       V:        \\\\192.168.1.88\\Offline   Microsoft Windows Network
+`);
+  assert.equal(winfspAndZh.length, 2);
+  assert.equal(winfspAndZh[0].localMountpoint, "Z:\\");
+  assert.equal(winfspAndZh[0].protocol, "sshfs");
+  assert.equal(winfspAndZh[0].remoteHost, "192.168.1.88");
+  assert.equal(winfspAndZh[0].remotePrefix, "/Users/victel");
+  assert.equal(winfspAndZh[1].localMountpoint, "W:\\");
+  assert.equal(winfspAndZh[1].protocol, "smb");
+  assert.equal(winfspAndZh[1].remoteHost, "192.168.1.88");
 });
 
 test("parseSshConfigAliases and parseSshTargetHint resolve Host aliases and Paseo SSH target descriptions", () => {

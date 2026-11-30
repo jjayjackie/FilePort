@@ -66,6 +66,7 @@
     "showInExplorer": "Reveal in File Explorer",
     "openIntegratedTerminal": "Open in Integrated Terminal",
     "openExternalTerminal": "Open in External Terminal",
+    "configureMount": "Configure Local Mount…",
     "selectForCompare": "Select for Compare",
     "compareWithSelected": "Compare with “{{name}}”",
     "selectedForCompareToast": "Selected {{name}} for compare",
@@ -93,7 +94,8 @@
     "saveFailed": "Could not save file.",
     "viewText": "Text",
     "viewHex": "Hex",
-    "truncatedReadOnly": "File exceeds the 1 MiB inline editor cap; showing read-only preview."
+    "truncatedReadOnly": "File exceeds the 1 MiB inline editor cap; showing read-only preview.",
+    "compareTitle": "Compare: {{left}} ↔ {{right}}"
   },
   "transfer": {
     "dropOverlayTitle": "Drop files or folders to upload",
@@ -182,7 +184,13 @@
     "remotePrefix": "Remote prefix (e.g. /srv/projects)",
     "localPrefix": "Local mount path (e.g. /Volumes/build)",
     "saveMapping": "Save mapping",
+    "updateMapping": "Update mapping",
+    "editMapping": "Edit",
+    "cancelEdit": "Cancel edit",
     "removeMapping": "Remove",
+    "savedMappingsSection": "Saved Mount Mappings",
+    "activeDesktopHost": "Active local desktop: {{host}}",
+    "pathMissingOffline": "Local mapped path does not exist or mount is offline: {{path}}",
     "handoffAmbiguous": "Multiple local mounts matched. Choose one:",
     "handoffOffline": "Mapped mount is currently offline. Refusing to open the empty underlying directory."
   },

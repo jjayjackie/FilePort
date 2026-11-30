@@ -66,6 +66,7 @@
     "showInExplorer": "在文件资源管理器中显示",
     "openIntegratedTerminal": "在集成终端中打开",
     "openExternalTerminal": "在外部终端中打开",
+    "configureMount": "配置本机挂载路径…",
     "selectForCompare": "选择以进行比较",
     "compareWithSelected": "与“{{name}}”进行比较",
     "selectedForCompareToast": "已选择 {{name}} 用于比较",
@@ -93,7 +94,8 @@
     "saveFailed": "无法保存文件。",
     "viewText": "文本",
     "viewHex": "十六进制",
-    "truncatedReadOnly": "文件超过 1 MiB 在线编辑上限，当前以只读预览模式显示。"
+    "truncatedReadOnly": "文件超过 1 MiB 在线编辑上限，当前以只读预览模式显示。",
+    "compareTitle": "文件对比：{{left}} ↔ {{right}}"
   },
   "transfer": {
     "dropOverlayTitle": "松开鼠标即可上传文件或文件夹",
@@ -182,7 +184,13 @@
     "remotePrefix": "远端前缀路径（如 /srv/projects）",
     "localPrefix": "本机挂载路径（如 /Volumes/build）",
     "saveMapping": "保存映射",
+    "updateMapping": "更新映射",
+    "editMapping": "编辑",
+    "cancelEdit": "取消编辑",
     "removeMapping": "删除",
+    "savedMappingsSection": "已保存的本机挂载映射",
+    "activeDesktopHost": "当前本机桌面：{{host}}",
+    "pathMissingOffline": "本机映射路径不存在或挂载已离线：{{path}}",
     "handoffAmbiguous": "匹配到多个本机挂载目录，请选择一个：",
     "handoffOffline": "已映射的挂载点当前处于离线状态，已拒绝打开底层空目录。"
   },

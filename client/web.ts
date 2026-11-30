@@ -94,6 +94,15 @@ export interface RegisteredDesktopHostBridge {
     mappings: MountMapping[];
     error?: string;
   }>;
+  removeMapping(
+    expectedRevision: string,
+    mappingId: string,
+  ): Promise<{
+    status: "saved" | "conflict";
+    revision: string;
+    mappings: MountMapping[];
+    error?: string;
+  }>;
 }
 
 interface RectLike {
@@ -1074,19 +1083,231 @@ export async function openDownloadWriter(input: {
 
 interface DesktopBridgeRegistry {
   bridges: Map<string, RegisteredDesktopHostBridge>;
+  mappingListeners: Set<() => void>;
 }
 
 const DESKTOP_BRIDGE_SYMBOL = "__filePortDesktopBridgeV2__";
 
 function getDesktopBridgeRegistry(): DesktopBridgeRegistry {
   const g = globalThis as Record<string, unknown>;
-  const existing = g[DESKTOP_BRIDGE_SYMBOL] as DesktopBridgeRegistry | undefined;
+  const existing = g[DESKTOP_BRIDGE_SYMBOL] as Partial<DesktopBridgeRegistry> | undefined;
   if (existing && existing.bridges instanceof Map) {
-    return existing;
+    if (!(existing.mappingListeners instanceof Set)) {
+      existing.mappingListeners = new Set();
+    }
+    return existing as DesktopBridgeRegistry;
   }
-  const created: DesktopBridgeRegistry = { bridges: new Map() };
+  const created: DesktopBridgeRegistry = { bridges: new Map(), mappingListeners: new Set() };
   g[DESKTOP_BRIDGE_SYMBOL] = created;
   return created;
+}
+
+export function notifyDesktopMappingsChanged(): void {
+  const listeners = [...getDesktopBridgeRegistry().mappingListeners];
+  for (const listener of listeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore individual subscriber errors so all surfaces stay updated.
+    }
+  }
+}
+
+export function subscribeDesktopMappingsChanged(listener: () => void): () => void {
+  const registry = getDesktopBridgeRegistry();
+  registry.mappingListeners.add(listener);
+  return () => {
+    registry.mappingListeners.delete(listener);
+  };
+}
+
+const LOCAL_MAPPINGS_STORAGE_KEY = "local-mappings:v1";
+
+interface StoredClientMappingsBlob {
+  version: number;
+  mappings: MountMapping[];
+  unsyncedIds?: string[];
+}
+
+let memoryClientMappingsFallback: StoredClientMappingsBlob = { version: 0, mappings: [], unsyncedIds: [] };
+
+function normalizeMappingRemotePrefix(prefix: string): string {
+  const trimmed = prefix.trim().replaceAll("\\", "/");
+  const stripped = trimmed.replace(/\/+$/, "");
+  return stripped.length > 0 ? stripped : "/";
+}
+
+function readRawClientMappingsBlob(): StoredClientMappingsBlob {
+  const stored = readStoredJson<StoredClientMappingsBlob>(LOCAL_MAPPINGS_STORAGE_KEY);
+  if (stored && typeof stored.version === "number" && Array.isArray(stored.mappings)) {
+    const normalized: StoredClientMappingsBlob = {
+      version: stored.version,
+      mappings: stored.mappings,
+      unsyncedIds: Array.isArray(stored.unsyncedIds)
+        ? stored.unsyncedIds.filter((id): id is string => typeof id === "string")
+        : [],
+    };
+    memoryClientMappingsFallback = normalized;
+    return normalized;
+  }
+  return memoryClientMappingsFallback;
+}
+
+function writeRawClientMappingsBlob(blob: StoredClientMappingsBlob): void {
+  const normalized: StoredClientMappingsBlob = {
+    version: blob.version,
+    mappings: blob.mappings,
+    unsyncedIds: blob.unsyncedIds ?? [],
+  };
+  memoryClientMappingsFallback = normalized;
+  writeStoredJson(LOCAL_MAPPINGS_STORAGE_KEY, normalized);
+}
+
+export function clearClientMappingsStore(): void {
+  memoryClientMappingsFallback = { version: 0, mappings: [], unsyncedIds: [] };
+  removeStoredKey(LOCAL_MAPPINGS_STORAGE_KEY);
+}
+
+export function readClientMappingsStore(): {
+  revision: string;
+  version: number;
+  mappings: MountMapping[];
+  unsyncedIds: string[];
+} {
+  const blob = readRawClientMappingsBlob();
+  return {
+    revision: `rev-local-${blob.version}`,
+    version: blob.version,
+    mappings: blob.mappings,
+    unsyncedIds: blob.unsyncedIds ?? [],
+  };
+}
+
+export function saveClientMappingLocal(
+  expectedRevision: string,
+  mapping: MountMapping,
+  markUnsynced = true,
+): {
+  status: "saved" | "conflict";
+  revision: string;
+  mappings: MountMapping[];
+  error?: string;
+} {
+  const store = readRawClientMappingsBlob();
+  const currentRev = `rev-local-${store.version}`;
+  if (expectedRevision !== currentRev) {
+    return {
+      status: "conflict",
+      revision: currentRev,
+      mappings: store.mappings,
+      error: "Local mount mapping revision conflict",
+    };
+  }
+  const targetPrefix = normalizeMappingRemotePrefix(mapping.remotePrefix);
+  const existingMatch = store.mappings.find(
+    (m) =>
+      m.id === mapping.id ||
+      (m.remoteHostId === mapping.remoteHostId &&
+        normalizeMappingRemotePrefix(m.remotePrefix) === targetPrefix),
+  );
+  const effectiveMapping: MountMapping = existingMatch ? { ...mapping, id: existingMatch.id } : mapping;
+  const nextMappings = [
+    ...store.mappings.filter(
+      (m) =>
+        m.id !== effectiveMapping.id &&
+        !(
+          m.remoteHostId === effectiveMapping.remoteHostId &&
+          normalizeMappingRemotePrefix(m.remotePrefix) === targetPrefix
+        ),
+    ),
+    effectiveMapping,
+  ];
+  const unsynced = new Set(store.unsyncedIds ?? []);
+  if (markUnsynced) {
+    unsynced.add(effectiveMapping.id);
+  } else {
+    unsynced.delete(effectiveMapping.id);
+  }
+  const nextStore: StoredClientMappingsBlob = {
+    version: store.version + 1,
+    mappings: nextMappings,
+    unsyncedIds: [...unsynced],
+  };
+  writeRawClientMappingsBlob(nextStore);
+  notifyDesktopMappingsChanged();
+  return {
+    status: "saved",
+    revision: `rev-local-${nextStore.version}`,
+    mappings: nextMappings,
+  };
+}
+
+export function removeClientMappingLocal(
+  expectedRevision: string,
+  mappingId: string,
+): {
+  status: "saved" | "conflict";
+  revision: string;
+  mappings: MountMapping[];
+  error?: string;
+} {
+  const store = readRawClientMappingsBlob();
+  const currentRev = `rev-local-${store.version}`;
+  if (expectedRevision !== currentRev) {
+    return {
+      status: "conflict",
+      revision: currentRev,
+      mappings: store.mappings,
+      error: "Local mount mapping revision conflict",
+    };
+  }
+  const nextMappings = store.mappings.filter((m) => m.id !== mappingId);
+  const nextUnsynced = (store.unsyncedIds ?? []).filter((id) => id !== mappingId);
+  const nextStore: StoredClientMappingsBlob = {
+    version: store.version + 1,
+    mappings: nextMappings,
+    unsyncedIds: nextUnsynced,
+  };
+  writeRawClientMappingsBlob(nextStore);
+  notifyDesktopMappingsChanged();
+  return {
+    status: "saved",
+    revision: `rev-local-${nextStore.version}`,
+    mappings: nextMappings,
+  };
+}
+
+export function takeUnsyncedClientMappingsForDesktop(desktopHostId: string): MountMapping[] {
+  const store = readRawClientMappingsBlob();
+  const unsyncedSet = new Set(store.unsyncedIds ?? []);
+  if (unsyncedSet.size === 0) return [];
+  const pending = store.mappings.filter(
+    (m) => unsyncedSet.has(m.id) && (m.desktopHostId === desktopHostId || m.desktopHostId === "local"),
+  );
+  if (pending.length === 0) return [];
+  const consumedIds = new Set(pending.map((m) => m.id));
+  const remainingUnsynced = (store.unsyncedIds ?? []).filter((id) => !consumedIds.has(id));
+  writeRawClientMappingsBlob({
+    version: store.version,
+    mappings: store.mappings,
+    unsyncedIds: remainingUnsynced,
+  });
+  return pending;
+}
+
+export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappings: MountMapping[]): void {
+  const store = readRawClientMappingsBlob();
+  const otherDesktopMappings = store.mappings.filter(
+    (m) => m.desktopHostId !== desktopHostId && m.desktopHostId !== "local",
+  );
+  const nextMappings = [...otherDesktopMappings, ...daemonMappings];
+  const daemonIds = new Set(daemonMappings.map((m) => m.id));
+  const nextUnsynced = (store.unsyncedIds ?? []).filter((id) => !daemonIds.has(id));
+  writeRawClientMappingsBlob({
+    version: store.version + 1,
+    mappings: nextMappings,
+    unsyncedIds: nextUnsynced,
+  });
 }
 
 export function registerDesktopHostBridge(bridge: RegisteredDesktopHostBridge): () => void {

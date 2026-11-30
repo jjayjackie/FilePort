@@ -778,12 +778,16 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    const lead = /^(OK|Disconnected|Unavailable)\s+(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
-    if (!lead) continue;
-    const status = lead[1];
-    if (status.toLowerCase() !== "ok") continue;
-    const drive = lead[2] ? `${lead[2]}\\` : null;
-    const remainder = lead[3];
+    const statusLead = /^(OK|确定|Disconnected|Unavailable|已断开|不可用)\s+(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
+    const blankStatusLead = statusLead ? null : /^(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
+    if (!statusLead && !blankStatusLead) continue;
+    if (statusLead) {
+      const st = statusLead[1].toLowerCase();
+      if (st !== "ok" && st !== "确定") continue;
+    }
+    const driveRaw = statusLead ? statusLead[2] : blankStatusLead![1];
+    const drive = driveRaw ? `${driveRaw}\\` : null;
+    const remainder = statusLead ? statusLead[3] : blankStatusLead![2];
 
     let remotePath: string | null = null;
     const knownProviderMatch = KNOWN_WINDOWS_NETWORK_PROVIDER_RE.exec(remainder);

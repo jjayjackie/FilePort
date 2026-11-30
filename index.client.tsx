@@ -10,7 +10,10 @@ import { messages } from "./client/messages";
 import { FilePortPanel } from "./client/panel";
 import { disposeHostTransferQueue } from "./client/transfers";
 import {
+  mirrorDaemonMappingsToClient,
+  notifyDesktopMappingsChanged,
   registerDesktopHostBridge,
+  takeUnsyncedClientMappingsForDesktop,
   type DesktopInfoSnapshot,
   type RegisteredDesktopHostBridge,
 } from "./client/web";
@@ -18,6 +21,7 @@ import {
   desktopExecute,
   desktopInfo,
   mappingList,
+  mappingRemove,
   mappingSave,
   mountsDiscover,
 } from "./shared/contracts";
@@ -79,11 +83,44 @@ export default function contribute(client: PluginClientContext) {
     discoverMounts(forceRefresh = false) {
       return client.rpc(mountsDiscover, { forceRefresh });
     },
-    listMappings() {
-      return client.rpc(mappingList, {});
+    async listMappings() {
+      let res = await client.rpc(mappingList, {});
+      const selfId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+      if (selfId) {
+        const pending = takeUnsyncedClientMappingsForDesktop(selfId);
+        for (const item of pending) {
+          if (res.mappings.some((existing) => existing.id === item.id)) continue;
+          const saved = await client
+            .rpc(mappingSave, {
+              expectedRevision: res.revision,
+              mapping: { ...item, desktopHostId: selfId },
+            })
+            .catch(() => null);
+          if (saved && saved.status === "saved") {
+            res = { revision: saved.revision, mappings: saved.mappings };
+          }
+        }
+        mirrorDaemonMappingsToClient(selfId, res.mappings);
+      }
+      return res;
     },
-    saveMapping(expectedRevision, mapping) {
-      return client.rpc(mappingSave, { expectedRevision, mapping });
+    async saveMapping(expectedRevision, mapping) {
+      const res = await client.rpc(mappingSave, { expectedRevision, mapping });
+      if (res.status === "saved") {
+        const selfId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+        if (selfId) mirrorDaemonMappingsToClient(selfId, res.mappings);
+        notifyDesktopMappingsChanged();
+      }
+      return res;
+    },
+    async removeMapping(expectedRevision, mappingId) {
+      const res = await client.rpc(mappingRemove, { expectedRevision, mappingId });
+      if (res.status === "saved") {
+        const selfId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+        if (selfId) mirrorDaemonMappingsToClient(selfId, res.mappings);
+        notifyDesktopMappingsChanged();
+      }
+      return res;
     },
   };
 

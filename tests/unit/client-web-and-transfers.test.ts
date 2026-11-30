@@ -359,6 +359,7 @@ test("floating context menu clamps cleanly, zero-pairing desktop bridge auto-rou
     }),
     listMappings: async () => ({ revision: "rev-0", mappings: [] }),
     saveMapping: async () => ({ status: "saved", revision: "rev-1", mappings: [] }),
+    removeMapping: async () => ({ status: "saved", revision: "rev-2", mappings: [] }),
   });
 
   try {
@@ -1260,9 +1261,10 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
           create: async () => ({ id: "wks_bridge_win", directory: "C:\\Windows" }),
         },
         terminals: {
-          create: async (opts: { command?: string; args?: string[]; cwd?: string }) => {
+          create: async (opts: { command?: string; args?: string[]; cwd?: string; name?: string }) => {
             winTerminalCalls.push(opts);
             const isProbe = opts.command?.toLowerCase().endsWith("powershell.exe") && opts.args?.includes("-Command");
+            const isVerify = opts.name === "FilePort Verify";
             return {
               id: `term-win-${winTerminalCalls.length}`,
               capture: async () => ({
@@ -1278,7 +1280,9 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
                       "===FP_SSH===",
                       "===FP_END===",
                     ]
-                  : [],
+                  : isVerify
+                    ? ["===FP_PATH_OK==="]
+                    : [],
                 totalLines: 8,
               }),
               kill: async () => {
@@ -1535,4 +1539,240 @@ test("consecutive right-click suppresses native menu and retargets cleanly, and 
   assert.deepEqual(clickedHrefs, ["file:///repo/a.ts", "file:///repo/b.ts", "file:///repo/c.ts"]);
   // Verify docMock reference used cleanly
   assert.equal(typeof docMock.addEventListener, "function");
+});
+
+test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs sidebar & settings mappings, rejects missing paths, and supports in-place re-editing and removal", async () => {
+  const winCalls: Array<{ command?: string; args?: string[]; name?: string }> = [];
+  let verifyCount = 0;
+
+  const mockClients = new Map<string, unknown>([
+    [
+      "srv_win_desktop",
+      {
+        hosts: {
+          list: async () => ({
+            self: { serverId: "srv_win_desktop", label: "DESKTOP-KIEL7HL" },
+            hosts: [
+              {
+                serverId: "srv_imac_ssh",
+                label: "victel的iMac",
+                targetDescription: "ssh://victel@192.168.1.88:22 (daemon port 6767)",
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "wks_win_bridge",
+                name: "FilePort Desktop Bridge",
+                title: "FilePort Desktop Bridge",
+                workspaceDirectory: "C:\\Windows",
+              },
+            ],
+          }),
+          create: async () => ({ id: "wks_win_bridge", directory: "C:\\Windows" }),
+        },
+        terminals: {
+          create: async (opts: { command?: string; args?: string[]; name?: string }) => {
+            winCalls.push(opts);
+            const isProbe = opts.name === "FilePort Probe";
+            const isVerify = opts.name === "FilePort Verify";
+            let verifyMarker = "===FP_PATH_MISSING===";
+            if (isVerify) {
+              verifyCount += 1;
+              const encIdx = opts.args?.indexOf("-EncodedCommand") ?? -1;
+              const encScript = encIdx >= 0 && opts.args ? opts.args[encIdx + 1] : "";
+              const decodedPs = encScript ? Buffer.from(encScript, "base64").toString("utf16le") : "";
+              const b64Match = /FromBase64String\('([^']+)'\)/.exec(decodedPs);
+              const targetPath = b64Match ? Buffer.from(b64Match[1], "base64").toString("utf8") : "";
+              if (targetPath === "Z:\\valid_mount") {
+                verifyMarker = "===FP_PATH_OK===";
+              }
+            }
+            return {
+              id: `term-sync-${winCalls.length}`,
+              capture: async () => ({
+                lines: isProbe
+                  ? [
+                      "WIN32",
+                      "HOME=C:\\Users\\victel",
+                      "===FP_SMB===",
+                      "===FP_NET===",
+                      "===FP_SSH===",
+                      "===FP_END===",
+                    ]
+                  : isVerify
+                    ? [verifyMarker]
+                    : [],
+                totalLines: 6,
+              }),
+              kill: async () => {},
+            };
+          },
+        },
+      },
+    ],
+  ]);
+
+  const { web, localDesktop } = await loadClientModules({ paseoClients: mockClients });
+  localDesktop.clearZeroInstallDesktopCache();
+
+  // Remote macOS SSH host ALSO has an active local GUI session (`supportsNativeDesktopOpen: true`)!
+  const unregRemoteMac = web.registerDesktopHostBridge({
+    key: "remote-imac-gui",
+    hostId: "srv_imac_ssh",
+    label: "victel的iMac",
+    cachedInfo: {
+      capabilities: {
+        hostInstanceId: "b".repeat(64),
+        os: "darwin",
+        pathFlavor: "posix",
+        hostname: "victel-imac.local",
+        homePath: "/Users/victel",
+        allowWiderRootGrants: true,
+        supportsNativeDesktopOpen: true,
+        desktopOpenUnavailableReason: null,
+        availableTerminals: ["Terminal"],
+        fileManagerLabel: "finder",
+      },
+      selfServerId: "srv_imac_ssh",
+      connectedHosts: [],
+    },
+    refreshInfo: async () => null,
+    executeDesktop: async () => {
+      throw new Error("Must NOT execute on remote iMac GUI when accessed from DESKTOP-KIEL7HL!");
+    },
+    discoverMounts: async () => ({
+      mounts: [],
+      scannedAt: new Date().toISOString(),
+      capabilities: {
+        hostInstanceId: "b".repeat(64),
+        os: "darwin",
+        pathFlavor: "posix",
+        hostname: "victel-imac.local",
+        homePath: "/Users/victel",
+        allowWiderRootGrants: true,
+        supportsNativeDesktopOpen: true,
+        desktopOpenUnavailableReason: null,
+        availableTerminals: ["Terminal"],
+        fileManagerLabel: "finder",
+      },
+    }),
+    listMappings: async () => ({ revision: "rev-mac-0", mappings: [] }),
+    saveMapping: async () => ({ status: "saved", revision: "rev-mac-1", mappings: [] }),
+    removeMapping: async () => ({ status: "saved", revision: "rev-mac-2", mappings: [] }),
+  });
+
+  let changeEvents = 0;
+  const unsub = web.subscribeDesktopMappingsChanged(() => {
+    changeEvents += 1;
+  });
+
+  try {
+    const hosts = [
+      { serverId: "srv_win_desktop", label: "DESKTOP-KIEL7HL", status: "online" as const },
+      { serverId: "srv_imac_ssh", label: "victel的iMac", status: "online" as const },
+    ];
+
+    // 1. Unified resolver MUST route `srv_imac_ssh` to `srv_win_desktop` (`isLocalSelf: false`)!
+    const resolved = await localDesktop.resolveUnifiedDesktopBridge({
+      currentHostId: "srv_imac_ssh",
+      hosts,
+    });
+    assert.ok(resolved);
+    assert.equal(resolved.isLocalSelf, false);
+    assert.equal(resolved.bridge.hostId, "srv_win_desktop");
+    assert.equal(resolved.sshTargetHint, "ssh://victel@192.168.1.88:22 (daemon port 6767)");
+
+    // 2. Sidebar saves a WRONG local path (`X:\wrong_folder`) -> notifies Settings & syncs listMappings!
+    const list0 = await resolved.bridge.listMappings();
+    const saveWrong = await resolved.bridge.saveMapping(list0.revision, {
+      id: "map-first-wrong",
+      desktopHostId: "srv_win_desktop",
+      remoteHostId: "srv_imac_ssh",
+      remoteHostLabel: "victel的iMac",
+      remotePrefix: "/Users/victel",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: "X:\\wrong_folder",
+      protocol: "sshfs",
+      mountIdentity: null,
+      sshHost: null,
+      sshUser: null,
+      sshPort: 22,
+      enabled: true,
+    });
+    assert.equal(saveWrong.status, "saved");
+    assert.equal(changeEvents, 1);
+
+    const settingsView = await resolved.bridge.listMappings();
+    assert.equal(settingsView.mappings.length, 1);
+    assert.equal(settingsView.mappings[0].localPrefix, "X:\\wrong_folder");
+
+    // 3. Clicking Reveal on the wrong mapping detects `===FP_PATH_MISSING===` and returns `mount_offline` (never opens broken Explorer!)
+    const wrongReveal = await resolved.bridge.executeDesktop({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_ssh",
+      remotePath: "/Users/victel/repo/app.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      targetKind: "file",
+      action: "reveal",
+    });
+    assert.equal(wrongReveal.status, "mount_offline");
+    assert.equal(winCalls.some((c) => c.command === "C:\\Windows\\explorer.exe"), false);
+
+    // 4. User fixes the mapping in place (`Z:\valid_mount`, same remotePrefix) -> overwrites old broken mapping!
+    const saveFixed = await resolved.bridge.saveMapping(settingsView.revision, {
+      ...settingsView.mappings[0],
+      id: "map-new-id-deduped",
+      localPrefix: "Z:\\valid_mount",
+    });
+    assert.equal(saveFixed.status, "saved");
+    assert.equal(saveFixed.mappings.length, 1, "Updating same host+prefix must overwrite instead of duplicating");
+    assert.equal(saveFixed.mappings[0].localPrefix, "Z:\\valid_mount");
+    assert.equal(changeEvents, 2);
+
+    // 5. First reveal verifies `Z:\valid_mount` once and launches Explorer; second reveal uses 0ms cache (0 extra verifies)!
+    const countBeforeFixed = verifyCount;
+    const okReveal1 = await resolved.bridge.executeDesktop({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_ssh",
+      remotePath: "/Users/victel/repo/app.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      targetKind: "file",
+      action: "reveal",
+    });
+    assert.equal(okReveal1.status, "launched");
+    assert.equal(verifyCount, countBeforeFixed + 1);
+    assert.equal(winCalls.at(-1)?.command, "C:\\Windows\\explorer.exe");
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(winCalls.at(-1)?.args)),
+      ["/select,Z:\\valid_mount\\repo\\app.ts"],
+    );
+
+    const okReveal2 = await resolved.bridge.executeDesktop({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_ssh",
+      remotePath: "/Users/victel/repo/index.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      targetKind: "file",
+      action: "reveal",
+    });
+    assert.equal(okReveal2.status, "launched");
+    assert.equal(verifyCount, countBeforeFixed + 1, "Verified local prefix must stay cached with 0 extra probes");
+
+    // 6. Removing mapping deletes it and notifies subscribers
+    const removed = await resolved.bridge.removeMapping(saveFixed.revision, saveFixed.mappings[0].id);
+    assert.equal(removed.status, "saved");
+    assert.equal(removed.mappings.length, 0);
+    assert.equal(changeEvents, 3);
+  } finally {
+    unsub();
+    unregRemoteMac();
+  }
 });
