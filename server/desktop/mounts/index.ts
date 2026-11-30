@@ -66,21 +66,22 @@ export class MountDiscoveryService {
 
     const covering: Array<{ mount: DiscoveredMount; specificity: number }> = [];
     for (const mount of mounts) {
-      if (!mount.localMountpoint) continue;
-      if (!mount.localMountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mount.localMountpoint)) {
+      const mountpoint = mount.localMountpoint;
+      if (!mountpoint) continue;
+      if (!mountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mountpoint)) {
         continue;
       }
       // Never treat a symlink at the mountpoint leaf as a live mount, while normalizing
       // OS ancestor symlinks (macOS `/var` -> `/private/var`, Windows 8.3 short paths) into
       // a single canonical coordinate space for accurate nested-mount specificity ordering.
-      const mountLstat = await lstat(mount.localMountpoint).catch(() => null);
+      const mountLstat = await lstat(mountpoint).catch(() => null);
       if (mountLstat?.isSymbolicLink()) {
         continue;
       }
       const canonicalMountpoint = mountLstat
-        ? await realpath(mount.localMountpoint).catch(() => resolve(mount.localMountpoint))
-        : resolve(mount.localMountpoint);
-      const lexicalMatch = isPathWithin(mount.localMountpoint, normalizedLocal);
+        ? await realpath(mountpoint).catch(() => resolve(mountpoint))
+        : resolve(mountpoint);
+      const lexicalMatch = isPathWithin(mountpoint, normalizedLocal);
       const canonicalMatch = isPathWithin(canonicalMountpoint, canonicalLocal);
       if (lexicalMatch || canonicalMatch) {
         covering.push({
