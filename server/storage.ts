@@ -189,7 +189,7 @@ async function resolveWindowsIdentity(systemRoot: string): Promise<WindowsIdenti
   return parsed;
 }
 
-/** Parses `Get-Acl ... GetOwner(SecurityIdentifier).Value` output into a Windows SID. */
+/** Parses .NET `GetAccessControl(..., Owner).GetOwner(SecurityIdentifier).Value` output into a Windows SID. */
 export function parseWindowsOwnerSid(stdout: string): string | null {
   const line = stdout
     .split(/\r?\n/)
@@ -211,20 +211,31 @@ export function assertWindowsOwnerSidMatches(ownerSid: string | null, expectedSi
   }
 }
 
-async function queryWindowsOwnerSid(systemRoot: string, canonicalPath: string): Promise<string | null> {
+async function queryWindowsOwnerSid(
+  systemRoot: string,
+  canonicalPath: string,
+  isDirectory: boolean,
+): Promise<string | null> {
   const powershellExe = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // Use pure .NET BCL static methods (mscorlib) instead of Get-Acl so Windows PowerShell 5.1
+  // does not depend on Microsoft.PowerShell.Security module autoloading when spawned from pwsh 7.
+  const command = isDirectory
+    ? "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.Directory]::Exists($p)) { exit 2 }; [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value"
+    : "$p = $env:FILEPORT_ACL_TARGET; if (-not [System.IO.File]::Exists($p)) { exit 2 }; [System.IO.File]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value";
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!/^psmodulepath$/i.test(key) && value !== undefined) {
+      childEnv[key] = value;
+    }
+  }
+  childEnv.FILEPORT_ACL_TARGET = canonicalPath;
   const { stdout } = await execFileAsync(
     powershellExe,
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "(Get-Acl -LiteralPath $env:FILEPORT_ACL_TARGET).GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
-    ],
+    ["-NoProfile", "-NonInteractive", "-Command", command],
     {
       cwd: systemRoot,
-      env: { ...process.env, FILEPORT_ACL_TARGET: canonicalPath },
-      timeout: 5000,
+      env: childEnv,
+      timeout: 15000,
       windowsHide: true,
     },
   );
@@ -262,7 +273,7 @@ async function enforceAndVerifyWindowsOwnerOnlyAcl(
   // can still rewrite its own DACL even if its ACE list currently names only the daemon user!
   if (isDirectory || !newlyCreatedExclusive) {
     try {
-      const ownerSid = await queryWindowsOwnerSid(systemRoot, canonical);
+      const ownerSid = await queryWindowsOwnerSid(systemRoot, canonical, isDirectory);
       assertWindowsOwnerSidMatches(ownerSid, identity.sid);
     } catch (error) {
       if (error instanceof OwnerOnlyPermissionError) throw error;
