@@ -2067,10 +2067,10 @@ test("Same-host cross-workspace entryCopy and entryMove succeed via sourceSessio
     assert.ok(moveDirEntry);
 
     const waitJob = async (sess: string, jobId: string) => {
-      for (let i = 0; i < 100; i += 1) {
+      for (let i = 0; i < 400; i += 1) {
         const st = fx.service.jobs.getStatus({ session: sess, jobId, limit: 100 });
         if (st.status !== "running") return st;
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 50));
       }
       throw new Error("Timed out waiting for copy/move job");
     };

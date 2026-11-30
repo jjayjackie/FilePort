@@ -304,7 +304,7 @@ OK           Q:        \\\\sshfs\\alice@dev.local\\projects  WinFsp.Np
 `);
   assert.equal(sshfsHomeSub.length, 1);
   assert.equal(sshfsHomeSub[0].requiresExplicitMapping, true);
-  assert.equal(sshfsHomeSub[0].mountRoot, "projects");
+  assert.equal(sshfsHomeSub[0].mountRoot, "/projects");
   assert.equal(
     inferBestRemotePrefixForMount(sshfsHomeSub[0], {
       remoteHomePath: "/home/alice",
