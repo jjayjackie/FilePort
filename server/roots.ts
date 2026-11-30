@@ -111,6 +111,40 @@ export function isPathWithin(
 }
 
 /**
+ * Verifies actual filesystem object ancestry from `targetCanonical` up to `rootCanonical` using
+ * kernel `(dev, ino)` identities. Prevents Windows case-sensitive NTFS sibling collisions
+ * (where `C:\ws\Dir` and `C:\ws\dir` are distinct directories whose lowercased strings match).
+ */
+export async function verifyPathDescendsFromRoot(
+  rootCanonical: string,
+  targetCanonical: string,
+  expectedRootIdentity?: { dev: string; ino: string } | null,
+): Promise<boolean> {
+  const normRoot = resolve(rootCanonical);
+  const normTarget = resolve(targetCanonical);
+  const rootIdentity = expectedRootIdentity ?? (await readDirIdentity(normRoot));
+  const hasUsableIdentity = Boolean(rootIdentity && !(rootIdentity.dev === "0" && rootIdentity.ino === "0"));
+
+  let cursor = normTarget;
+  for (let depth = 0; depth < 256; depth += 1) {
+    const st = await lstat(cursor, { bigint: true }).catch(() => null);
+    if (st && !st.isSymbolicLink()) {
+      if (hasUsableIdentity && rootIdentity) {
+        if (String(st.dev) === rootIdentity.dev && String(st.ino) === rootIdentity.ino) {
+          return true;
+        }
+      } else if (cursor === normRoot && st.isDirectory()) {
+        return true;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return false;
+}
+
+/**
  * Resolves the nearest existing ancestor of a not-yet-present path via `realpath` and re-appends
  * the remaining segments, so macOS `/var` -> `/private/var`, `/tmp` -> `/private/tmp`, and
  * Windows 8.3 short paths (`RUNNER~1` -> `runneradmin`) match once the offline directory returns.
@@ -362,19 +396,17 @@ export class RootManager {
     }
   }
 
-  private async savePersistedGrants(): Promise<void> {
-    await this.mutex.run("save-grants", async () => {
-      const persisted = [...this.sharedRoots.values()]
-        .filter((grant) => grant.origin === "granted")
-        .map((grant) => ({
-          rootId: grant.rootId,
-          label: grant.label,
-          canonicalPath: grant.canonicalPath,
-          mode: grant.mode,
-          ...(grant.identity ? { identity: grant.identity } : {}),
-        }));
-      await writePrivateJsonAtomic(this.grantsFilePath, { version: 1, grants: persisted });
-    });
+  private async saveGrantsSnapshot(grantsMap: Map<string, StoredRootGrant>): Promise<void> {
+    const persisted = [...grantsMap.values()]
+      .filter((grant) => grant.origin === "granted")
+      .map((grant) => ({
+        rootId: grant.rootId,
+        label: grant.label,
+        canonicalPath: grant.canonicalPath,
+        mode: grant.mode,
+        ...(grant.identity ? { identity: grant.identity } : {}),
+      }));
+    await writePrivateJsonAtomic(this.grantsFilePath, { version: 1, grants: persisted });
   }
 
   /** Returns true if `targetPath` is inside FilePort's private plugin-data dir or is an internal staging artifact. */
@@ -498,6 +530,31 @@ export class RootManager {
     return this.effectiveModeForPath(session, canonicalPath) === "write";
   }
 
+  /**
+   * Checks whether creating or publishing a non-directory entry at `proposedPath` would collide
+   * with a configured or temporarily unavailable read-only policy prefix at or below `proposedPath`.
+   */
+  isBlockedByReadPolicyForCreate(proposedPath: string, kind: "file" | "directory" = "file"): boolean {
+    const resolvedTarget = resolve(proposedPath);
+    const directPolicy = this.findMostSpecificConfiguredPolicy(resolvedTarget);
+    if (directPolicy && directPolicy.mode === "read") {
+      return true;
+    }
+    if (kind === "file") {
+      for (const prefix of this.unavailableReadPolicies.keys()) {
+        if (isPathWithin(resolvedTarget, prefix)) {
+          return true;
+        }
+      }
+      for (const grant of this.sharedRoots.values()) {
+        if (grant.origin === "configured" && grant.mode === "read" && isPathWithin(resolvedTarget, grant.canonicalPath)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /** Verifies that an authorized root directory still exists, is not a symlink, and retains its recorded `(dev, ino)`. */
   async verifyRootIdentity(root: StoredRootGrant): Promise<void> {
     const bigSt = await lstat(root.canonicalPath, { bigint: true }).catch(() => null);
@@ -572,6 +629,9 @@ export class RootManager {
       throw new Error("Path lies outside authorized roots");
     }
     await this.verifyRootIdentity(parentRoot);
+    if (!(await verifyPathDescendsFromRoot(parentRoot.canonicalPath, canonicalParent, parentRoot.identity))) {
+      throw new Error("Parent path does not descend from the authorized root object identity");
+    }
 
     const relFromRoot = relative(parentRoot.canonicalPath, resolvedLexical);
     if (relFromRoot === ".." || relFromRoot.startsWith(`..${sep}`) || isAbsolute(relFromRoot)) {
@@ -612,9 +672,87 @@ export class RootManager {
         throw new Error("Canonical path escaped authorized root boundary");
       }
       await this.verifyRootIdentity(finalRoot);
+      if (!(await verifyPathDescendsFromRoot(finalRoot.canonicalPath, canonicalFinal, finalRoot.identity))) {
+        throw new Error("Canonical path does not descend from the authorized root object identity");
+      }
       return { root: finalRoot, canonicalParent, finalStat, ancestorIdentities };
     }
     return { root: parentRoot, canonicalParent, finalStat, ancestorIdentities };
+  }
+
+  /**
+   * Opens and pins a verified confined directory handle.
+   * On Linux, returns a `/proc/self/fd/<dirFd>/<childName>` resolver so subsequent child syscalls
+   * (`open`, `mkdir`, `lstat`, `unlink`) operate strictly relative to the pinned directory inode
+   * without re-resolving ancestor paths (closing ancestor-swap TOCTOU races).
+   */
+  async openPinnedDirectory(
+    session: SessionRecord,
+    dirLexicalPath: string,
+  ): Promise<{
+    dirFd: FileHandle | null;
+    canonicalDir: string;
+    root: StoredRootGrant;
+    ancestorIdentities: AncestorIdentity[];
+    dirIdentity: { dev: string; ino: string };
+    childPath: (childName: string) => string;
+    close: () => Promise<void>;
+  }> {
+    const resolvedDir = resolve(dirLexicalPath);
+    const { root, finalStat, ancestorIdentities } = await this.assertConfinedNoSymlinkAncestors(
+      session,
+      resolvedDir,
+      { allowFinalSymlink: false },
+    );
+    if (!finalStat.isDirectory()) {
+      throw new Error("Target directory is not a regular directory");
+    }
+    const canonicalDir = await realpath(resolvedDir);
+    const preBig = await lstat(canonicalDir, { bigint: true });
+    if (preBig.isSymbolicLink() || !preBig.isDirectory()) {
+      throw new Error("Target directory changed concurrently into a non-directory");
+    }
+
+    let dirFd: FileHandle | null = null;
+    if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
+      const dirFlags =
+        constants.O_RDONLY | constants.O_DIRECTORY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+      dirFd = await open(canonicalDir, dirFlags);
+      try {
+        const fdStat = await dirFd.stat({ bigint: true });
+        if (!fdStat.isDirectory() || fdStat.dev !== preBig.dev || fdStat.ino !== preBig.ino) {
+          throw new Error("Directory identity changed concurrently while pinning handle");
+        }
+        await this.verifyAncestorChainUnchanged(root, ancestorIdentities);
+        if (process.platform === "linux" && typeof dirFd.fd === "number" && dirFd.fd >= 0) {
+          const procPath = await readlink(`/proc/self/fd/${dirFd.fd}`).catch(() => null);
+          if (procPath !== null && (procPath.endsWith(" (deleted)") || procPath !== canonicalDir)) {
+            throw new Error("Pinned directory kernel path diverged from authorized canonical directory");
+          }
+        }
+      } catch (error) {
+        await dirFd.close().catch(() => {});
+        throw error;
+      }
+    }
+
+    const useProcFd = process.platform === "linux" && dirFd !== null && typeof dirFd.fd === "number" && dirFd.fd >= 0;
+    const pinnedFdNum = useProcFd ? dirFd!.fd : -1;
+    return {
+      dirFd,
+      canonicalDir,
+      root,
+      ancestorIdentities,
+      dirIdentity: { dev: String(preBig.dev), ino: String(preBig.ino) },
+      childPath: (childName: string) =>
+        useProcFd ? `/proc/self/fd/${pinnedFdNum}/${childName}` : join(canonicalDir, childName),
+      close: async () => {
+        if (dirFd) {
+          await dirFd.close().catch(() => {});
+          dirFd = null;
+        }
+      },
+    };
   }
 
   /**
@@ -708,9 +846,11 @@ export class RootManager {
     canonicalPath: string;
   }> {
     const resolvedLexical = resolve(targetLexicalPath);
-    const { root, ancestorIdentities } = await this.assertConfinedNoSymlinkAncestors(session, resolvedLexical, {
-      allowFinalSymlink: false,
-    });
+    const { root, canonicalParent, ancestorIdentities } = await this.assertConfinedNoSymlinkAncestors(
+      session,
+      resolvedLexical,
+      { allowFinalSymlink: false },
+    );
     const preStat = await lstat(resolvedLexical, { bigint: true });
     if (preStat.isSymbolicLink() || !preStat.isFile()) {
       throw new Error("Target is not a regular file");
@@ -718,6 +858,7 @@ export class RootManager {
 
     let parentDirFd: FileHandle | null = null;
     const parentPath = dirname(resolvedLexical);
+    const childName = basename(resolvedLexical);
     if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
       const dirFlags =
         constants.O_RDONLY | constants.O_DIRECTORY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
@@ -726,6 +867,7 @@ export class RootManager {
 
     let fd: FileHandle | null = null;
     try {
+      let openPath = resolvedLexical;
       if (parentDirFd) {
         const parentFdStat = await parentDirFd.stat({ bigint: true });
         const expectedParent = ancestorIdentities[ancestorIdentities.length - 1];
@@ -736,10 +878,20 @@ export class RootManager {
         ) {
           throw new Error("Parent directory changed concurrently before file open");
         }
+        if (process.platform === "linux" && typeof parentDirFd.fd === "number" && parentDirFd.fd >= 0) {
+          const procParent = await readlink(`/proc/self/fd/${parentDirFd.fd}`).catch(() => null);
+          if (procParent !== null) {
+            if (procParent.endsWith(" (deleted)") || procParent !== canonicalParent) {
+              throw new Error("Pinned parent directory kernel path diverged before file open");
+            }
+            // Traverse directly from the pinned parent directory inode (kernel-equivalent to openat!).
+            openPath = `/proc/self/fd/${parentDirFd.fd}/${childName}`;
+          }
+        }
       }
 
       const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
-      fd = await open(resolvedLexical, flags);
+      fd = await open(openPath, flags);
 
       const verified = await this.verifyOpenedFdConfinement(session, fd, resolvedLexical, root, ancestorIdentities);
       if (verified.fdStat.dev !== preStat.dev || verified.fdStat.ino !== preStat.ino) {
@@ -934,7 +1086,8 @@ export class RootManager {
     if (!settings.allowWiderRootGrants) {
       throw new Error("Host policy disables granting wider filesystem roots");
     }
-    const expanded = requestedPath.trim() === "~" ? homedir() : requestedPath.trim();
+    // Preserve leading/trailing spaces in POSIX filesystem paths (never trim arbitrary pathnames).
+    const expanded = requestedPath === "~" ? homedir() : requestedPath;
     if (!isAbsolute(expanded) || isUnsafeWindowsNamespace(expanded)) {
       throw new Error("Granted root path must be a valid absolute path");
     }
@@ -954,42 +1107,54 @@ export class RootManager {
       throw new Error("Configured host policy restricts this directory to read-only access");
     }
 
-    let grant: StoredRootGrant | null = null;
-    for (const existing of this.sharedRoots.values()) {
-      if (existing.canonicalPath === canonical && existing.origin === "granted") {
-        grant = existing;
-        break;
-      }
-    }
-
-    if (grant) {
-      if (grant.mode !== mode) {
-        const wasWrite = grant.mode === "write";
-        grant.mode = mode;
-        await this.savePersistedGrants();
-        if (wasWrite && mode === "read") {
-          this.notifyRevoked(grant.rootId, grant.canonicalPath);
+    // Serialize & persist candidate grants BEFORE activating in live `this.sharedRoots`!
+    const activeGrant = await this.mutex.run("grants", async () => {
+      let existingGrant: StoredRootGrant | null = null;
+      for (const existing of this.sharedRoots.values()) {
+        if (existing.canonicalPath === canonical && existing.origin === "granted") {
+          existingGrant = existing;
+          break;
         }
       }
-    } else {
-      const rootId = randomCap();
-      const homeCanonical = await realpath(homedir()).catch(() => homedir());
-      grant = {
-        rootId,
-        label: label?.trim() || (canonical === homeCanonical ? "Home" : basename(canonical) || canonical),
-        canonicalPath: canonical,
-        mode,
-        origin: "granted",
-        removable: true,
-        identity: await readDirIdentity(canonical),
-      };
-      this.sharedRoots.set(rootId, grant);
-      await this.savePersistedGrants();
-    }
 
-    const directory = await this.buildDirectoryContext(session, grant, canonical, canonical);
+      const candidateMap = new Map(this.sharedRoots);
+      let nextGrant: StoredRootGrant;
+      let downgradedWriteToRead = false;
+
+      if (existingGrant) {
+        if (existingGrant.mode === mode) {
+          return existingGrant;
+        }
+        downgradedWriteToRead = existingGrant.mode === "write" && mode === "read";
+        nextGrant = { ...existingGrant, mode };
+        candidateMap.set(nextGrant.rootId, nextGrant);
+      } else {
+        const rootId = randomCap();
+        const homeCanonical = await realpath(homedir()).catch(() => homedir());
+        nextGrant = {
+          rootId,
+          label: label?.trim() || (canonical === homeCanonical ? "Home" : basename(canonical) || canonical),
+          canonicalPath: canonical,
+          mode,
+          origin: "granted",
+          removable: true,
+          identity: await readDirIdentity(canonical),
+        };
+        candidateMap.set(rootId, nextGrant);
+      }
+
+      // Persist FIRST: if disk write fails, live `this.sharedRoots` remains completely unchanged!
+      await this.saveGrantsSnapshot(candidateMap);
+      this.sharedRoots.set(nextGrant.rootId, nextGrant);
+      if (downgradedWriteToRead) {
+        this.notifyRevoked(nextGrant.rootId, nextGrant.canonicalPath);
+      }
+      return nextGrant;
+    });
+
+    const directory = await this.buildDirectoryContext(session, activeGrant, canonical, canonical);
     return {
-      root: this.toPublicGrant(session, grant),
+      root: this.toPublicGrant(session, activeGrant),
       directory,
       roots: this.listPublicGrants(session),
     };
@@ -1001,18 +1166,22 @@ export class RootManager {
     if (rootId === session.workspaceGrant.rootId) {
       throw new Error("Workspace root cannot be revoked");
     }
-    const grant = this.sharedRoots.get(rootId);
-    if (!grant) {
-      return { revoked: false, roots: this.listPublicGrants(session) };
-    }
-    if (!grant.removable) {
-      throw new Error("Preconfigured host policy roots cannot be revoked from client");
-    }
-    this.sharedRoots.delete(rootId);
-    this.notifyRevoked(rootId, grant.canonicalPath);
-    this.pruneInvalidCaps();
-    await this.savePersistedGrants();
-    return { revoked: true, roots: this.listPublicGrants(session) };
+    return this.mutex.run("grants", async () => {
+      const grant = this.sharedRoots.get(rootId);
+      if (!grant) {
+        return { revoked: false, roots: this.listPublicGrants(session) };
+      }
+      if (!grant.removable) {
+        throw new Error("Preconfigured host policy roots cannot be revoked from client");
+      }
+      // Fail-closed: immediately revoke in memory and notify listeners, THEN persist to disk.
+      // If persistence fails, access remains denied in memory and the persistence error propagates.
+      this.sharedRoots.delete(rootId);
+      this.notifyRevoked(rootId, grant.canonicalPath);
+      this.pruneInvalidCaps();
+      await this.saveGrantsSnapshot(this.sharedRoots);
+      return { revoked: true, roots: this.listPublicGrants(session) };
+    });
   }
 
   private pruneInvalidCaps(): void {

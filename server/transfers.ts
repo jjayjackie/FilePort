@@ -1,5 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
-import { constants, lstat, open, realpath, rename, rm } from "node:fs/promises";
+import { constants, lstat, open, readdir, realpath, rename, rm, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { z } from "zod";
@@ -10,19 +10,21 @@ import {
   decodeUploadFrame,
   encodeBase64,
 } from "../shared/frames";
-import type {
-  ConflictPolicy,
-  HostSettings,
-  MutationConflict,
-  OperationReceipt,
-  PreparedDownload,
-  TransferPhase,
-  TransferStatus,
+import {
+  makeConflict,
+  type ConflictPolicy,
+  type HostSettings,
+  type MutationConflict,
+  type OperationReceipt,
+  type PreparedDownload,
+  type TransferPhase,
+  type TransferStatus,
 } from "../shared/schemas";
 import {
   buildKeepBothName,
   type FilesystemService,
   formatRevision,
+  hashFileNoFollow,
   publishFileNoReplace,
   statOptional,
   unlinkIfOwned,
@@ -145,10 +147,12 @@ export interface TarPreparationReservation {
 
 export class TransferManager {
   private readonly stagingFallbackDir: string;
+  private readonly stageManifestsDir: string;
+  private readonly legacyStageManifestPath: string;
+  private readonly workerId: string;
   private readonly stageManifestPath: string;
   private readonly leases = new Map<string, AnyLease>();
   private readonly activePreparations = new Map<string, ActivePreparation>();
-  private readonly foreignPidStages: StageEntry[] = [];
   private readonly mutex = new KeyedMutex();
   private reservedStagedBytes = 0;
   private activeSlotCount = 0;
@@ -163,34 +167,66 @@ export class TransferManager {
     private readonly getHostSettings: () => HostSettings,
   ) {
     this.stagingFallbackDir = join(dataDir, "staging");
-    this.stageManifestPath = join(dataDir, "active-stages.json");
+    this.stageManifestsDir = join(dataDir, "stage-manifests");
+    this.legacyStageManifestPath = join(dataDir, "active-stages.json");
+    this.workerId = `${process.pid}-${randomCap().slice(0, 12)}`;
+    this.stageManifestPath = join(this.stageManifestsDir, `${this.workerId}.json`);
     this.roots.addExcludedDirectory(this.stagingFallbackDir);
+    this.roots.addExcludedDirectory(this.stageManifestsDir);
   }
 
   async startupCleanup(): Promise<void> {
     await ensurePrivateDir(this.stagingFallbackDir);
+    await ensurePrivateDir(this.stageManifestsDir);
     await this.mutex.run("stage-manifest", async () => {
-      // Sweep ONLY staging entries belonging to dead PIDs (or our own PID) with identity checks when recorded!
-      const raw = await readPrivateJson<unknown>(this.stageManifestPath).catch(() => null);
-      const parsed = StageManifestSchema.safeParse(raw);
-      if (parsed.success) {
-        const retained: StageEntry[] = [];
-        for (const entry of parsed.data.stages) {
+      // 1. Reconcile any legacy `active-stages.json` WITHOUT ever deleting identity-less entries!
+      const legacyRaw = await readPrivateJson<unknown>(this.legacyStageManifestPath).catch(() => null);
+      const legacyParsed = StageManifestSchema.safeParse(legacyRaw);
+      if (legacyParsed.success) {
+        const preservedLegacy: StageEntry[] = [];
+        for (const entry of legacyParsed.data.stages) {
           if (entry.pid !== process.pid && isProcessAlive(entry.pid)) {
-            retained.push(entry);
+            preservedLegacy.push(entry);
             continue;
           }
-          if (basename(entry.path).startsWith(STAGING_PREFIX)) {
-            if (entry.dev && entry.ino) {
-              await unlinkIfOwned(entry.path, BigInt(entry.dev), BigInt(entry.ino));
-            } else {
-              await rm(entry.path, { force: true }).catch(() => {});
-            }
+          if (basename(entry.path).startsWith(STAGING_PREFIX) && entry.dev && entry.ino) {
+            await unlinkIfOwned(entry.path, BigInt(entry.dev), BigInt(entry.ino));
+          } else {
+            // Preserve identity-less entries for manual recovery — NEVER unlink solely by pathname!
+            preservedLegacy.push(entry);
           }
         }
-        this.foreignPidStages.length = 0;
-        this.foreignPidStages.push(...retained);
-        await writePrivateJsonAtomic(this.stageManifestPath, { version: 1, stages: retained });
+        if (preservedLegacy.length === 0) {
+          await unlink(this.legacyStageManifestPath).catch(() => {});
+        } else {
+          await writePrivateJsonAtomic(this.legacyStageManifestPath, { version: 1, stages: preservedLegacy });
+        }
+      }
+
+      // 2. Reconcile per-worker manifests from dead workers ONLY — never overwriting active sibling workers!
+      const manifestFiles = await readdir(this.stageManifestsDir).catch(() => [] as string[]);
+      for (const fileName of manifestFiles) {
+        if (!fileName.endsWith(".json") || fileName === `${this.workerId}.json`) continue;
+        const manifestFilePath = join(this.stageManifestsDir, fileName);
+        const raw = await readPrivateJson<unknown>(manifestFilePath).catch(() => null);
+        const parsed = StageManifestSchema.safeParse(raw);
+        if (!parsed.success) continue;
+        const hasLivePid = parsed.data.stages.some((entry) => entry.pid !== process.pid && isProcessAlive(entry.pid));
+        if (hasLivePid) continue;
+
+        const preserved: StageEntry[] = [];
+        for (const entry of parsed.data.stages) {
+          if (basename(entry.path).startsWith(STAGING_PREFIX) && entry.dev && entry.ino) {
+            await unlinkIfOwned(entry.path, BigInt(entry.dev), BigInt(entry.ino));
+          } else {
+            preserved.push(entry);
+          }
+        }
+        if (preserved.length === 0) {
+          await unlink(manifestFilePath).catch(() => {});
+        } else {
+          await writePrivateJsonAtomic(manifestFilePath, { version: 1, stages: preserved });
+        }
       }
     });
 
@@ -212,7 +248,7 @@ export class TransferManager {
 
   private async persistStageManifest(bestEffort = false): Promise<void> {
     const task = async () => {
-      const stages: StageEntry[] = this.foreignPidStages.filter((entry) => isProcessAlive(entry.pid));
+      const stages: StageEntry[] = [];
       for (const lease of this.leases.values()) {
         if (lease.direction === "upload") {
           if (lease.handle || lease.phase === "committing") {
@@ -233,14 +269,13 @@ export class TransferManager {
               ino: String(lease.localTempIdentity.ino),
             });
           }
-        } else if (lease.direction === "download" && lease.tempArchivePath) {
+        } else if (lease.direction === "download" && lease.tempArchivePath && lease.tempArchiveIdentity) {
           stages.push({
             transfer: lease.transfer,
             path: lease.tempArchivePath,
             pid: process.pid,
-            ...(lease.tempArchiveIdentity
-              ? { dev: String(lease.tempArchiveIdentity.dev), ino: String(lease.tempArchiveIdentity.ino) }
-              : {}),
+            dev: String(lease.tempArchiveIdentity.dev),
+            ino: String(lease.tempArchiveIdentity.ino),
           });
         }
       }
@@ -255,7 +290,11 @@ export class TransferManager {
           });
         }
       }
-      await writePrivateJsonAtomic(this.stageManifestPath, { version: 1, stages });
+      if (stages.length === 0) {
+        await unlink(this.stageManifestPath).catch(() => {});
+      } else {
+        await writePrivateJsonAtomic(this.stageManifestPath, { version: 1, stages });
+      }
     };
     try {
       await this.mutex.run("stage-manifest", task);
@@ -469,6 +508,21 @@ export class TransferManager {
         expectedDestRev: input.expectedDestRev ?? null,
       });
 
+      // Helper to reissue a session-bound entry handle using the ACTUAL published path (including Keep Both suffix!).
+      const reissueCommittedReceipt = async (
+        receipt: OperationReceipt,
+        persistedPublishedPath?: string,
+      ): Promise<OperationReceipt> => {
+        if (receipt.status !== "committed") return receipt;
+        const actualPath = persistedPublishedPath ?? receipt.entry?.displayPath ?? join(parentDir, input.name);
+        const authRoot = this.roots.findAuthorizingRoot(session, actualPath);
+        const st = await statOptional(actualPath).catch(() => null);
+        if (authRoot && st) {
+          return { ...receipt, entry: await this.fsService.buildEntry(session, authRoot.rootId, actualPath, st) };
+        }
+        return receipt;
+      };
+
       // Check existing in-memory active lease for this op ID BEFORE allocating a second lease!
       for (const existingLease of this.leases.values()) {
         if (existingLease.direction === "upload" && existingLease.op === input.op) {
@@ -476,13 +530,14 @@ export class TransferManager {
             throw new Error(`Operation ID ${input.op} was already used with a different request payload`);
           }
           if (existingLease.finalReceipt) {
-            return existingLease.finalReceipt.status === "conflict"
+            const reissued = await reissueCommittedReceipt(existingLease.finalReceipt);
+            return reissued.status === "conflict"
               ? {
                   status: "conflict",
-                  conflict: existingLease.finalReceipt.conflict,
-                  receipt: existingLease.finalReceipt,
+                  conflict: reissued.conflict,
+                  receipt: reissued,
                 }
-              : { status: "skipped", receipt: existingLease.finalReceipt };
+              : { status: "skipped", receipt: reissued };
           }
           if (
             (existingLease.phase === "pending" ||
@@ -500,19 +555,29 @@ export class TransferManager {
         }
       }
 
-      const existingReceipt = await this.journal.lookup(input.op, requestHash);
-      if (existingReceipt && existingReceipt.status === "committed") {
-        // Reissue a fresh entry cap for the requesting session when replaying a persisted upload!
-        const targetPath = join(parentDir, input.name);
-        const st = await statOptional(targetPath);
-        const reissued =
-          st && existingReceipt.entry
-            ? { ...existingReceipt, entry: await this.fsService.buildEntry(session, root.rootId, targetPath, st) }
-            : existingReceipt;
+      const existingRecord = await this.journal.lookupRecord(input.op, requestHash);
+      if (existingRecord && existingRecord.receipt.status === "committed") {
+        // Reissue a fresh session-bound cap for the ACTUAL persisted published path (not input.name on Keep Both!).
+        const reissued = await reissueCommittedReceipt(
+          existingRecord.receipt,
+          existingRecord.resultData?.uploadDigest?.publishedPath,
+        );
         return { status: "skipped", receipt: reissued };
       }
 
       const targetPath = join(parentDir, input.name);
+      if (
+        input.policy !== "keepBoth" &&
+        (!this.roots.hasWriteAccess(session, targetPath) || this.roots.isBlockedByReadPolicyForCreate(targetPath, "file"))
+      ) {
+        return {
+          status: "conflict",
+          conflict: makeConflict({
+            code: "boundary_denied",
+            message: `Destination path is restricted by read-only policy: ${input.name}`,
+          }),
+        };
+      }
       const existing = await statOptional(targetPath);
       if (existing) {
         if (input.policy === "skip") {
@@ -886,13 +951,22 @@ export class TransferManager {
         await this.roots.assertConfinedNoSymlinkAncestors(session, lease.parentDir);
 
         localTmpPath = join(lease.parentDir, `${STAGING_PREFIX}pub-${process.pid}-${randomCap().slice(0, 12)}.tmp`);
-        const createMode = lease.policy === "replace" ? 0o600 : 0o666;
-        localWriter = await open(localTmpPath, "wx", createMode);
+        // ALWAYS create destination-local staging temp strictly 0600 (owner-only!) so group/other users
+        // in shared directories can NEVER read or tamper with staged upload bytes before commit!
+        localWriter = await open(localTmpPath, "wx", 0o600);
+        if (process.platform !== "win32") {
+          await localWriter.chmod(0o600);
+          const permCheck = await localWriter.stat();
+          if ((permCheck.mode & 0o077) !== 0) {
+            throw new Error("Failed to keep destination-local staging temp private (0600)");
+          }
+        }
         const tmpStat = await localWriter.stat({ bigint: true });
         localTmpId = { dev: tmpStat.dev, ino: tmpStat.ino };
         lease.localTempPath = localTmpPath;
         lease.localTempIdentity = localTmpId;
-        await this.persistStageManifest(true);
+        // Durably persist destination-temp ownership BEFORE writing/publishing (fail closed, NOT best-effort!).
+        await this.persistStageManifest(false);
 
         if (!lease.handle) throw new Error("Upload staging handle closed during cross-volume staging");
         const hash = createHash("sha256");
@@ -930,7 +1004,7 @@ export class TransferManager {
           const denied: OperationReceipt = {
             op: input.op,
             status: "conflict",
-            conflict: { code: "boundary_denied", message: "Write permission was revoked before upload commit" },
+            conflict: makeConflict({ code: "boundary_denied", message: "Write permission was revoked before upload commit" }),
             committedAt: new Date().toISOString(),
           };
           lease.finalReceipt = denied;
@@ -947,7 +1021,7 @@ export class TransferManager {
           const denied: OperationReceipt = {
             op: input.op,
             status: "conflict",
-            conflict: { code: "boundary_denied", message: "Write permission was revoked before upload commit" },
+            conflict: makeConflict({ code: "boundary_denied", message: "Write permission was revoked before upload commit" }),
             committedAt: new Date().toISOString(),
           };
           lease.finalReceipt = denied;
@@ -959,6 +1033,20 @@ export class TransferManager {
         const stageHandle = sameVolume ? lease.handle : localWriter;
         if (!stageHandle) {
           throw new Error("Staged file handle closed before publication");
+        }
+
+        // For cross-volume uploads, verify the ACTUAL destination-side temp bytes (SHA-256 + size + dev/ino)
+        // inside the commit lock before applying final permissions or publishing!
+        if (!sameVolume) {
+          const verifiedDestTmp = await hashFileNoFollow(stagePathToPublish);
+          if (
+            verifiedDestTmp.stat.dev !== stageIdToPublish.dev ||
+            verifiedDestTmp.stat.ino !== stageIdToPublish.ino ||
+            Number(verifiedDestTmp.stat.size) !== lease.declaredSize ||
+            verifiedDestTmp.sha256 !== input.sha256
+          ) {
+            throw new Error("Destination-side staged temp failed integrity/SHA-256 verification before commit");
+          }
         }
 
         const existing = await statOptional(desiredPath);
@@ -981,11 +1069,11 @@ export class TransferManager {
             const conflictReceipt: OperationReceipt = {
               op: input.op,
               status: "conflict",
-              conflict: {
+              conflict: makeConflict({
                 code: "exists",
                 message: `Destination already exists: ${lease.targetName}`,
                 existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
-              },
+              }),
               committedAt: new Date().toISOString(),
             };
             lease.finalReceipt = conflictReceipt;
@@ -998,11 +1086,30 @@ export class TransferManager {
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "protected_path",
                   message: `Protected path cannot be replaced: ${lease.targetName}`,
                   existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
-                },
+                }),
+                committedAt: new Date().toISOString(),
+              };
+              lease.finalReceipt = conflictReceipt;
+              return conflictReceipt;
+            }
+            if (
+              !this.roots.hasWriteAccess(session, desiredPath) ||
+              this.roots.isBlockedByReadPolicyForCreate(desiredPath, "file")
+            ) {
+              await cleanupLocalTmp();
+              await this.cleanupUploadLease(lease, "conflict");
+              const conflictReceipt: OperationReceipt = {
+                op: input.op,
+                status: "conflict",
+                conflict: makeConflict({
+                  code: "boundary_denied",
+                  message: `Destination is restricted to read-only access: ${lease.targetName}`,
+                  existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
+                }),
                 committedAt: new Date().toISOString(),
               };
               lease.finalReceipt = conflictReceipt;
@@ -1014,11 +1121,11 @@ export class TransferManager {
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "type_mismatch",
                   message: `Cannot replace non-file entry: ${lease.targetName}`,
                   existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
               lease.finalReceipt = conflictReceipt;
@@ -1030,11 +1137,11 @@ export class TransferManager {
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "revision_mismatch",
                   message: `Destination changed on disk before upload commit: ${lease.targetName}`,
                   existingEntry: await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, existing),
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
               lease.finalReceipt = conflictReceipt;
@@ -1061,6 +1168,7 @@ export class TransferManager {
               priorTargetIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
               stagePath: stagePathToPublish,
               stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
+              stageDisposable: true,
             });
 
             await stageHandle.close();
@@ -1077,7 +1185,11 @@ export class TransferManager {
               throw new Error("Staged upload file identity changed before replace commit");
             }
             await this.roots.verifyAncestorChainUnchanged(currentRoot, ancestorIdentities);
-            if (lease.abortedByRevocation || !this.roots.hasWriteAccess(session, lease.parentDir)) {
+            if (
+              lease.abortedByRevocation ||
+              !this.roots.hasWriteAccess(session, lease.parentDir) ||
+              !this.roots.hasWriteAccess(session, desiredPath)
+            ) {
               throw new Error("Write authority revoked before replace commit");
             }
             const finalCheckDest = await statOptional(desiredPath);
@@ -1087,13 +1199,13 @@ export class TransferManager {
               const conflictReceipt: OperationReceipt = {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "revision_mismatch",
                   message: `Destination changed on disk right before replace commit: ${lease.targetName}`,
                   existingEntry: finalCheckDest
                     ? await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, finalCheckDest)
                     : undefined,
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
               lease.finalReceipt = conflictReceipt;
@@ -1131,10 +1243,10 @@ export class TransferManager {
           const conflictReceipt: OperationReceipt = {
             op: input.op,
             status: "conflict",
-            conflict: {
+            conflict: makeConflict({
               code: "not_found",
               message: `Expected destination disappeared before replace commit: ${lease.targetName}`,
-            },
+            }),
             committedAt: new Date().toISOString(),
           };
           lease.finalReceipt = conflictReceipt;
@@ -1142,6 +1254,14 @@ export class TransferManager {
         }
 
         // Fresh publish or keepBoth publish via OS-atomic no-replace (NEVER overwriting competing files!).
+        // Set standard 0644 permissions on the verified open handle right before atomic link publication.
+        if (process.platform !== "win32") {
+          await stageHandle.chmod(0o644);
+          const postModeStat = await stageHandle.stat();
+          if ((postModeStat.mode & 0o777) !== 0o644) {
+            throw new Error("Failed to set verified permissions on staged upload before publication");
+          }
+        }
         await stageHandle.close();
         if (sameVolume) lease.handle = null;
         else localWriter = null;
@@ -1154,12 +1274,16 @@ export class TransferManager {
         ) {
           throw new Error("Staged upload file identity changed before publication");
         }
-        await this.roots.verifyAncestorChainUnchanged(currentRoot, ancestorIdentities);
-        if (lease.abortedByRevocation || !this.roots.hasWriteAccess(session, lease.parentDir)) {
-          throw new Error("Write authority revoked before publication");
-        }
 
+        let unsupportedError: string | null = null;
         const attemptPublishNoReplace = async (destCandidate: string): Promise<boolean> => {
+          // Check proposed candidate path against read-only configured/unavailable policy BEFORE journal write!
+          if (
+            !this.roots.hasWriteAccess(session, destCandidate) ||
+            this.roots.isBlockedByReadPolicyForCreate(destCandidate, "file")
+          ) {
+            throw new Error(`Destination path is restricted by read-only policy: ${basename(destCandidate)}`);
+          }
           // Record EXACT chosen candidate targetPath + priorTargetRev: null BEFORE publishing!
           await this.journal.updateIntentEvidence(input.op, {
             phase: "publishing",
@@ -1168,7 +1292,18 @@ export class TransferManager {
             priorTargetRev: null,
             stagePath: stagePathToPublish,
             stageIdentity: { dev: String(stageIdToPublish.dev), ino: String(stageIdToPublish.ino) },
+            stageDisposable: true,
           });
+          // Re-verify authority & ancestor chain AFTER journal write and IMMEDIATELY BEFORE EACH candidate publish!
+          await this.roots.verifyAncestorChainUnchanged(currentRoot, ancestorIdentities);
+          if (
+            lease.abortedByRevocation ||
+            !this.roots.hasWriteAccess(session, lease.parentDir) ||
+            !this.roots.hasWriteAccess(session, destCandidate) ||
+            this.roots.isBlockedByReadPolicyForCreate(destCandidate, "file")
+          ) {
+            throw new Error("Write authority revoked before publication");
+          }
           try {
             const pub = await publishFileNoReplace(stagePathToPublish, destCandidate, {
               removeSource: true,
@@ -1179,7 +1314,15 @@ export class TransferManager {
             }
             return true;
           } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+            const code = (error as NodeJS.ErrnoException)?.code;
+            if (code === "EEXIST") {
+              return false;
+            }
+            if (code === "EOPNOTSUPP" || code === "ENOTSUP") {
+              unsupportedError =
+                error instanceof Error
+                  ? error.message
+                  : "Filesystem does not support atomic exclusive file publication";
               return false;
             }
             throw error;
@@ -1190,10 +1333,29 @@ export class TransferManager {
         if (lease.policy === "keepBoth" && existing) {
           for (let attempt = 1; attempt <= 500; attempt += 1) {
             const candidate = join(lease.parentDir, buildKeepBothName(lease.targetName, attempt));
+            if (
+              !this.roots.hasWriteAccess(session, candidate) ||
+              this.roots.isBlockedByReadPolicyForCreate(candidate, "file")
+            ) {
+              continue;
+            }
             if (await attemptPublishNoReplace(candidate)) {
               publishedPath = candidate;
               break;
             }
+            if (unsupportedError) break;
+          }
+          if (unsupportedError) {
+            await cleanupLocalTmp();
+            await this.cleanupUploadLease(lease, "conflict", unsupportedError);
+            const conflictReceipt: OperationReceipt = {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({ code: "unsupported", message: unsupportedError }),
+              committedAt: new Date().toISOString(),
+            };
+            lease.finalReceipt = conflictReceipt;
+            return conflictReceipt;
           }
           if (!publishedPath) {
             throw new Error(`Unable to allocate unique filename for ${lease.targetName}`);
@@ -1201,13 +1363,43 @@ export class TransferManager {
         } else {
           if (await attemptPublishNoReplace(desiredPath)) {
             publishedPath = desiredPath;
+          } else if (unsupportedError) {
+            await cleanupLocalTmp();
+            await this.cleanupUploadLease(lease, "conflict", unsupportedError);
+            const conflictReceipt: OperationReceipt = {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({ code: "unsupported", message: unsupportedError }),
+              committedAt: new Date().toISOString(),
+            };
+            lease.finalReceipt = conflictReceipt;
+            return conflictReceipt;
           } else if (lease.policy === "keepBoth") {
             for (let attempt = 1; attempt <= 500; attempt += 1) {
               const candidate = join(lease.parentDir, buildKeepBothName(lease.targetName, attempt));
+              if (
+                !this.roots.hasWriteAccess(session, candidate) ||
+                this.roots.isBlockedByReadPolicyForCreate(candidate, "file")
+              ) {
+                continue;
+              }
               if (await attemptPublishNoReplace(candidate)) {
                 publishedPath = candidate;
                 break;
               }
+              if (unsupportedError) break;
+            }
+            if (unsupportedError) {
+              await cleanupLocalTmp();
+              await this.cleanupUploadLease(lease, "conflict", unsupportedError);
+              const conflictReceipt: OperationReceipt = {
+                op: input.op,
+                status: "conflict",
+                conflict: makeConflict({ code: "unsupported", message: unsupportedError }),
+                committedAt: new Date().toISOString(),
+              };
+              lease.finalReceipt = conflictReceipt;
+              return conflictReceipt;
             }
             if (!publishedPath) {
               throw new Error(`Unable to allocate unique filename for ${lease.targetName}`);
@@ -1219,13 +1411,13 @@ export class TransferManager {
             const conflictReceipt: OperationReceipt = {
               op: input.op,
               status: "conflict",
-              conflict: {
+              conflict: makeConflict({
                 code: "exists",
                 message: `Competing file appeared before publish: ${lease.targetName}`,
                 existingEntry: nowExisting
                   ? await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, nowExisting)
                   : undefined,
-              },
+              }),
               committedAt: new Date().toISOString(),
             };
             lease.finalReceipt = conflictReceipt;
@@ -1257,15 +1449,41 @@ export class TransferManager {
         return committed;
       });
 
-      await this.journal.recordSettled(
-        input.op,
-        "upload",
-        lease.requestHash,
-        receipt,
-        receipt.status === "committed"
-          ? { uploadDigest: { size: input.size, sha256: input.sha256 } }
-          : undefined,
-      );
+      // Separate final receipt-persistence errors from publication errors!
+      // If publication already succeeded, NEVER downgrade `lease.phase` to "failed" or return a false failed receipt!
+      try {
+        await this.journal.recordSettled(
+          input.op,
+          "upload",
+          lease.requestHash,
+          receipt,
+          receipt.status === "committed"
+            ? {
+                uploadDigest: {
+                  size: input.size,
+                  sha256: input.sha256,
+                  ...(receipt.entry?.displayPath ? { publishedPath: receipt.entry.displayPath } : {}),
+                },
+              }
+            : undefined,
+        );
+      } catch (persistErr) {
+        if (receipt.status === "committed") {
+          const msg = `Upload published to disk, but journal receipt persistence failed (${persistErr instanceof Error ? persistErr.message : String(persistErr)}); recovery evidence retained`;
+          const indeterminate: OperationReceipt = {
+            op: input.op,
+            status: "indeterminate",
+            entry: receipt.entry,
+            message: msg,
+            committedAt: receipt.committedAt,
+          };
+          lease.phase = "committed";
+          lease.finalReceipt = receipt;
+          await this.persistStageManifest(true);
+          return indeterminate;
+        }
+        throw persistErr;
+      }
       await this.persistStageManifest(true);
       return receipt;
     } catch (error) {

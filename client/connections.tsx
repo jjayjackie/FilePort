@@ -450,17 +450,18 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const handleSaveMapping = async () => {
-    if (!remoteHostId.trim() || !remotePrefix.trim() || !localPrefix.trim()) return;
+    // Preserve leading/trailing spaces in filesystem prefixes (valid POSIX names); trim only non-path fields!
+    if (!remoteHostId.trim() || remotePrefix.trim().length === 0 || localPrefix.trim().length === 0) return;
     const parsedPort = Number.parseInt(sshPort, 10);
     const mapping: MountMapping = {
       id: editingMappingId ?? randomUuidClient(),
       desktopHostId: host.id,
       remoteHostId: remoteHostId.trim(),
       remoteHostLabel: remoteHostLabel.trim() || remoteHostId.trim(),
-      remotePrefix: remotePrefix.trim(),
+      remotePrefix,
       remoteFlavor,
       remoteShellFlavor,
-      localPrefix: localPrefix.trim(),
+      localPrefix,
       protocol,
       mountIdentity,
       sshHost: sshHost.trim() || null,

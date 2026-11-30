@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import vm from "node:vm";
+import * as zodMod from "zod";
 import type { TransferRpcBindings } from "../../client/transfers";
 import type { FileEntry } from "../../shared/schemas";
 
@@ -15,7 +16,7 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
 async function loadClientModules() {
-  const [webBuild, transfersBuild] = await Promise.all([
+  const [webBuild, transfersBuild, actionsBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
       entryPoints: ["client/web.ts"],
@@ -38,6 +39,26 @@ async function loadClientModules() {
       mainFields: ["module", "main"],
       external: ["react", "react-native", "@getpaseo/plugin", "zod"],
     }),
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["client/actions.tsx"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      jsx: "automatic",
+      mainFields: ["module", "main"],
+      external: [
+        "react",
+        "react/jsx-runtime",
+        "react-native",
+        "@getpaseo/plugin",
+        "@getpaseo/plugin/client",
+        "@getpaseo/plugin/client/ui",
+        "zod",
+      ],
+    }),
   ]);
 
   const sharedGlobal: Record<string, unknown> = {
@@ -58,8 +79,39 @@ async function loadClientModules() {
   const evalMod = (code: string, filename: string) => {
     const mod = { exports: {} as Record<string, unknown> };
     const req = (spec: string) => {
-      if (spec === "react-native") return { Platform: { OS: "web" } };
-      if (spec === "react") return { useSyncExternalStore: () => [] };
+      if (spec === "react-native") return { Platform: { OS: "web" }, Pressable: () => null, Text: () => null, View: () => null };
+      if (spec === "react" || spec === "react/jsx-runtime") {
+        return {
+          useSyncExternalStore: () => [],
+          useCallback: (fn: unknown) => fn,
+          useEffect: () => {},
+          useMemo: (fn: () => unknown) => fn(),
+          useRef: (v: unknown) => ({ current: v }),
+          useState: (v: unknown) => [v, () => {}],
+          jsx: () => null,
+          jsxs: () => null,
+          Fragment: () => null,
+        };
+      }
+      if (spec === "@getpaseo/plugin" || spec === "@getpaseo/plugin/client" || spec === "@getpaseo/plugin/client/ui") {
+        return {
+          defineRpc: (d: unknown) => d,
+          defineSettings: (d: unknown) => d,
+          defineTranslations: (d: unknown) => d,
+          usePaseo: () => ({}),
+          useRpc: () => async () => ({}),
+          useTerminals: () => [],
+          useTranslation: () => ({ t: (k: string) => k }),
+          useToast: () => ({ show: () => {}, error: () => {} }),
+          Icon: () => null,
+          Modal: Object.assign(() => null, { Content: () => null }),
+          ScrollView: () => null,
+          TextInput: () => null,
+        };
+      }
+      if (spec === "zod") {
+        return zodMod;
+      }
       throw new Error(`Unexpected require in client test: ${spec}`);
     };
     vm.runInNewContext(
@@ -75,7 +127,11 @@ async function loadClientModules() {
     transfersBuild.outputFiles[0].text,
     "transfers.cjs",
   ) as typeof import("../../client/transfers");
-  return { web, transfers };
+  const actions = evalMod(
+    actionsBuild.outputFiles[0].text,
+    "actions.cjs",
+  ) as typeof import("../../client/actions");
+  return { web, transfers, actions };
 }
 
 function makeFakeFile(name: string, content: string) {
@@ -709,4 +765,130 @@ test("Round 2 client fixes: bubbling row-to-folder drop captures hovered target,
   assert.ok(statusPolls >= 2, "Expected TransferQueue to poll committing phase until committed");
   assert.equal(abortCalledForCommit, false, "Must not abort while server is committing");
   q3.dispose();
+});
+
+test("Round 4 client resilience: transient commit disconnect reconciles with backoff without abort, failed terminal creation drains queued requests, and partial-outcome formatter shows affected names", async () => {
+  const { transfers, actions } = await loadClientModules();
+
+  // 1. MEDIUM #16: Transient disconnect during uploadFinish + first 2 transferStatus polls MUST NOT abort or fail!
+  const q = new transfers.TransferQueue({ pollBaseMs: 5, pollMaxMs: 15 });
+  let statusCalls = 0;
+  let abortCalls = 0;
+  const flakyCommitRpc: TransferRpcBindings = {
+    wireEcho: async (b) => b,
+    entryCreate: async ({ op }) => ({ op, status: "committed", committedAt: new Date().toISOString() }),
+    uploadBegin: async () => ({ status: "ready", transfer: "d".repeat(64), nextOffset: 0 }),
+    uploadPut: async (frame) => ({ nextOffset: frame.byteLength - 41 }),
+    uploadPut64: async () => ({ nextOffset: 0 }),
+    uploadFinish: async () => {
+      throw new Error("Transient RPC timeout during commit");
+    },
+    transferStatus: async ({ transfer }) => {
+      statusCalls += 1;
+      if (statusCalls <= 2) {
+        throw new Error("Temporary network disconnect");
+      }
+      return {
+        transfer,
+        direction: "upload",
+        phase: "committed",
+        acknowledgedOffset: 5,
+        totalSize: 5,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        finalReceipt: { op: randomUUID(), status: "committed", committedAt: new Date().toISOString() },
+      };
+    },
+    transferAbort: async ({ transfer }) => {
+      abortCalls += 1;
+      return {
+        transfer,
+        direction: "upload",
+        phase: "aborted",
+        acknowledgedOffset: 0,
+        totalSize: 5,
+        expiresAt: new Date().toISOString(),
+      };
+    },
+    downloadPrepare: async () => ({ jobId: "0".repeat(64) }),
+    downloadRead: async () => new Uint8Array(),
+    downloadRead64: async () => ({ data: "", eof: true }),
+    downloadClose: async () => ({ closed: true }),
+    jobStatus: async ({ jobId }) => ({
+      jobId,
+      kind: "tar",
+      status: "completed",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: 0,
+      truncated: false,
+    }),
+    jobCancel: async ({ jobId }) => ({
+      jobId,
+      kind: "tar",
+      status: "cancelled",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: 0,
+      truncated: false,
+    }),
+    opStatus: async () => ({ found: false }),
+  };
+
+  await q.enqueueDroppedItems({
+    rpc: flakyCommitRpc,
+    session: "4".repeat(64),
+    targetDirCap: "0".repeat(64),
+    targetDisplayPath: "/ws",
+    dropped: [{ kind: "file", relativeSegments: ["flaky.txt"], file: makeFakeFile("flaky.txt", "hello") }],
+  });
+  for (let i = 0; i < 60; i += 1) {
+    if (q.getSnapshot()[0]?.phase === "committed") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(q.getSnapshot()[0]?.phase, "committed");
+  assert.ok(statusCalls >= 3, "Must retry transferStatus across transient disconnects");
+  assert.equal(abortCalls, 0, "Must NEVER send transferAbort on transient commit disconnect");
+  q.dispose();
+
+  // 2. MEDIUM #23: Failed terminal creation rejects ONLY that caller and continues draining queued requests!
+  const createdCwds: string[] = [];
+  const focusedIds: string[] = [];
+  const termQueue = actions.createTerminalLaunchQueue(
+    async (cwd: string) => {
+      createdCwds.push(cwd);
+      await new Promise((r) => setTimeout(r, 10));
+      if (cwd === "/bad") throw new Error("spawn failed");
+      return { id: `term:${cwd}` };
+    },
+    (handle) => {
+      focusedIds.push(handle.id);
+    },
+  );
+  const p1 = termQueue.enqueue("/bad");
+  const p2 = termQueue.enqueue("/good-1");
+  const p3 = termQueue.enqueue("/good-2");
+  await assert.rejects(() => p1, /spawn failed/);
+  const h2 = await p2;
+  const h3 = await p3;
+  assert.equal(h2.id, "term:/good-1");
+  assert.equal(h3.id, "term:/good-2");
+  assert.deepEqual(createdCwds, ["/bad", "/good-1", "/good-2"]);
+  assert.deepEqual(focusedIds, ["term:/good-2"], "Only the newest queued terminal request should receive focus");
+
+  // 3. MEDIUM #24: formatConflictForDisplay renders localized summary AND affected entry details!
+  const formatted = actions.formatConflictForDisplay(
+    {
+      code: "partial_cleanup",
+      message: "raw",
+      affectedNames: ["keep-a.txt", "keep-b.txt"],
+      affectedCount: 4,
+    },
+    (key, params) => {
+      if (key === "conflict.partial_cleanup") return "Partial cleanup";
+      if (key === "conflict.withDetails") return `${params?.summary} (${params?.details})`;
+      return key;
+    },
+    "Fallback",
+  );
+  assert.equal(formatted, "Partial cleanup (keep-a.txt, keep-b.txt (+2))");
 });

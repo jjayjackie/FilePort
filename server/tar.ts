@@ -205,14 +205,15 @@ export async function createDirectoryTarArchive(input: {
     }
     const rootDev = rootStat.dev;
     const resolvedRoot = resolve(input.sourceDir);
-    const linuxMounts = await readLinuxMountpoints();
+    // Fail closed on Linux if /proc/self/mountinfo cannot be read so bind mounts are never silently archived!
+    const linuxMounts = await readLinuxMountpoints({ required: true });
 
-    const walk = async (absDir: string, relDir: string, depth: number): Promise<void> => {
+    const walk = async (absDir: string, openDirPath: string, relDir: string, depth: number): Promise<void> => {
       checkCancelled();
       if (depth > input.maxDepth) {
         throw new Error(`Directory exceeds maximum archive depth (${input.maxDepth})`);
       }
-      const dirStat = await lstat(absDir, { bigint: true });
+      const dirStat = await lstat(openDirPath, { bigint: true });
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
       const resolvedDir = resolve(absDir);
       if (dirStat.dev !== rootDev || (resolvedDir !== resolvedRoot && linuxMounts.has(resolvedDir))) {
@@ -229,45 +230,70 @@ export async function createDirectoryTarArchive(input: {
         Number(dirStat.mode) & 0o777,
       );
 
-      const names = (await readdir(absDir)).sort((a, b) => a.localeCompare(b));
-      for (const name of names) {
-        checkCancelled();
-        const childAbs = join(absDir, name);
-        if (input.shouldExclude?.(childAbs, name)) continue;
-        const childRel = posix.join(relDir, name);
-        const st = await lstat(childAbs, { bigint: true }).catch(() => null);
-        if (!st) continue;
-        if (st.isSymbolicLink()) {
-          skippedSpecialCount += 1;
-          continue;
-        }
-        const resolvedChild = resolve(childAbs);
-        if (st.dev !== rootDev || (resolvedChild !== resolvedRoot && linuxMounts.has(resolvedChild))) {
-          skippedSpecialCount += 1;
-          continue;
-        }
-        if (st.isDirectory()) {
-          await walk(childAbs, childRel, depth + 1);
-        } else if (st.isFile()) {
-          entryCount += 1;
-          if (entryCount > input.maxEntries) {
-            throw new Error(`Directory exceeds maximum archive entry limit (${input.maxEntries})`);
+      let pinnedDirFd: Awaited<ReturnType<typeof open>> | null = null;
+      if (process.platform !== "win32" && typeof constants.O_DIRECTORY === "number") {
+        const dirFlags =
+          constants.O_RDONLY |
+          constants.O_DIRECTORY |
+          (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+        pinnedDirFd = await open(openDirPath, dirFlags);
+      }
+      try {
+        let readTarget = openDirPath;
+        let childOpenBase: string | null = null;
+        if (pinnedDirFd) {
+          const fdSt = await pinnedDirFd.stat({ bigint: true });
+          if (!fdSt.isDirectory() || fdSt.dev !== dirStat.dev || fdSt.ino !== dirStat.ino) {
+            throw new Error(`Directory changed concurrently while archiving: ${relDir}`);
           }
-          await writeFileEntry(
-            childAbs,
-            childRel,
-            st.dev,
-            st.ino,
-            Math.floor(Number(st.mtimeMs) / 1000),
-            Number(st.mode) & 0o777,
-          );
-        } else {
-          skippedSpecialCount += 1;
+          if (process.platform === "linux" && typeof pinnedDirFd.fd === "number" && pinnedDirFd.fd >= 0) {
+            readTarget = `/proc/self/fd/${pinnedDirFd.fd}`;
+            childOpenBase = readTarget;
+          }
         }
+        const names = (await readdir(readTarget)).sort((a, b) => a.localeCompare(b));
+        for (const name of names) {
+          checkCancelled();
+          const childAbs = join(absDir, name);
+          if (input.shouldExclude?.(childAbs, name)) continue;
+          const childOpen = childOpenBase ? `${childOpenBase}/${name}` : childAbs;
+          const childRel = posix.join(relDir, name);
+          const st = await lstat(childOpen, { bigint: true }).catch(() => null);
+          if (!st) continue;
+          if (st.isSymbolicLink()) {
+            skippedSpecialCount += 1;
+            continue;
+          }
+          const resolvedChild = resolve(childAbs);
+          if (st.dev !== rootDev || (resolvedChild !== resolvedRoot && linuxMounts.has(resolvedChild))) {
+            skippedSpecialCount += 1;
+            continue;
+          }
+          if (st.isDirectory()) {
+            await walk(childAbs, childOpen, childRel, depth + 1);
+          } else if (st.isFile()) {
+            entryCount += 1;
+            if (entryCount > input.maxEntries) {
+              throw new Error(`Directory exceeds maximum archive entry limit (${input.maxEntries})`);
+            }
+            await writeFileEntry(
+              childOpen,
+              childRel,
+              st.dev,
+              st.ino,
+              Math.floor(Number(st.mtimeMs) / 1000),
+              Number(st.mode) & 0o777,
+            );
+          } else {
+            skippedSpecialCount += 1;
+          }
+        }
+      } finally {
+        if (pinnedDirFd) await pinnedDirFd.close().catch(() => {});
       }
     };
 
-    await walk(input.sourceDir, input.rootFolderName, 0);
+    await walk(input.sourceDir, input.sourceDir, input.rootFolderName, 0);
     await writeChunk(Buffer.alloc(BLOCK_SIZE * 2, 0));
     await outHandle.sync();
     await outHandle.close();

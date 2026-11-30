@@ -181,12 +181,18 @@ test("Windows SSHFS-Win parser distinguishes home-relative sshfs from root-relat
 Status       Local     Remote                    Network
 -------------------------------------------------------------------------------
 OK           S:        \\\\sshfs.r\\bob@dev.internal\\home\\bob  WinFsp.Np
+OK           M:        \\\\files.corp\\My Shared Projects  Microsoft Windows Network
+OK           N:        \\\\ambig\\Share Microsoft Windows Network
 Disconnected T:        \\\\offline\\share          Microsoft Windows Network
 `);
-  assert.equal(netUse.length, 1);
+  assert.equal(netUse.length, 2);
   assert.equal(netUse[0].localMountpoint, "S:\\");
   assert.equal(netUse[0].remoteHost, "dev.internal");
   assert.equal(netUse[0].remoteUser, "bob");
   assert.equal(netUse[0].remotePrefix, "/home/bob");
   assert.equal(netUse[0].requiresExplicitMapping, false);
+  // LOW #27: UNC shares containing single spaces are preserved completely, while ambiguous rows are rejected!
+  assert.equal(netUse[1].localMountpoint, "M:\\");
+  assert.equal(netUse[1].remoteHost, "files.corp");
+  assert.equal(netUse[1].remotePrefix, "/My Shared Projects");
 });

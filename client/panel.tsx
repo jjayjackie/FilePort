@@ -60,7 +60,7 @@ import {
   type SortField,
 } from "../shared/schemas";
 import {
-  conflictLabelKey,
+  formatConflictForDisplay,
   TrashModal,
   TransferQueueModal,
   useOpenPaseoTerminalAtDir,
@@ -1071,10 +1071,12 @@ export function FilePortPanel({
   );
 
   const formatConflictText = useCallback(
-    (conflict: MutationConflict | undefined, fallback: string): string => {
-      if (!conflict) return fallback;
-      return t(conflictLabelKey(conflict.code));
-    },
+    (conflict: MutationConflict | undefined, fallback: string): string =>
+      formatConflictForDisplay(
+        conflict,
+        (key, params) => t(key as Parameters<typeof t>[0], params as never),
+        fallback,
+      ),
     [t],
   );
 
@@ -1111,6 +1113,11 @@ export function FilePortPanel({
       });
       if (receipt.status === "committed") {
         setRenameDialog(null);
+        if (receipt.warnings && receipt.warnings.length > 0) {
+          toast.show(formatConflictText(receipt.warnings[0], t("conflict.partial_cleanup")), {
+            variant: "warning",
+          });
+        }
         refreshCurrent();
       } else {
         toast.error(formatConflictText(receipt.conflict, t("common.renameFailed")));
@@ -1260,8 +1267,9 @@ export function FilePortPanel({
     [queue, sessionId, t, toast, transferRpc],
   );
 
-  // Cancel any running recursive search cleanly.
+  // Cancel any running recursive search AND invalidate any in-flight `search.start` RPC!
   const cancelActiveSearch = useCallback(() => {
+    searchGenRef.current += 1;
     const running = activeSearchJobRef.current;
     if (running) {
       activeSearchJobRef.current = null;

@@ -141,14 +141,45 @@ export const MutationConflictSchema = z.strictObject({
   ]),
   message: z.string().min(1).max(512),
   existingEntry: EntrySchema.optional(),
+  affectedNames: z.array(z.string().min(1).max(256)).max(10).optional(),
+  affectedCount: z.number().int().nonnegative().optional(),
 });
 export type MutationConflict = z.infer<typeof MutationConflictSchema>;
+
+export function boundWireText(text: string, maxLen = 512): string {
+  const clean = text.length > 0 ? text : "Operation conflict";
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 1) return clean.slice(0, maxLen);
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+/** Constructs a wire-safe `MutationConflict` whose message and sample names are always schema-bounded. */
+export function makeConflict(input: {
+  code: MutationConflict["code"];
+  message: string;
+  existingEntry?: FileEntry;
+  affectedNames?: string[];
+  affectedCount?: number;
+}): MutationConflict {
+  const boundedNames = input.affectedNames
+    ?.filter((n) => n.length > 0)
+    .slice(0, 10)
+    .map((n) => boundWireText(n, 256));
+  return {
+    code: input.code,
+    message: boundWireText(input.message, 512),
+    ...(input.existingEntry ? { existingEntry: input.existingEntry } : {}),
+    ...(boundedNames && boundedNames.length > 0 ? { affectedNames: boundedNames } : {}),
+    ...(input.affectedCount !== undefined ? { affectedCount: input.affectedCount } : {}),
+  };
+}
 
 export const OperationReceiptSchema = z.strictObject({
   op: OpIdSchema,
   status: z.enum(["committed", "skipped", "conflict", "failed", "indeterminate"]),
   entry: EntrySchema.optional(),
   conflict: MutationConflictSchema.optional(),
+  warnings: z.array(MutationConflictSchema).max(16).optional(),
   message: z.string().max(512).optional(),
   committedAt: z.string().min(1).max(64),
 });

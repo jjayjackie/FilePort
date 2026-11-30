@@ -13,14 +13,19 @@ import {
   detectAvailableTerminals,
 } from "./desktop/launch";
 import { MountMappingStore } from "./desktop/mappings";
-import { MountDiscoveryService, type MountDiscoveryFn } from "./desktop/mounts/index";
+import { MountDiscoveryService, type MountDiscoveryFn, type OsTopologyFn } from "./desktop/mounts/index";
 import { DesktopPairingService } from "./desktop/pairing";
 import { DesktopActionResolver } from "./desktop/resolve";
 import { FilesystemService } from "./filesystem";
 import { JobManager } from "./jobs";
 import { OperationJournal } from "./journal";
 import { RootManager } from "./roots";
-import { loadOrCreateHostInstanceId, resolvePluginDataDir } from "./storage";
+import {
+  ensurePrivateDir,
+  loadOrCreateHostInstanceId,
+  migrateLegacyPluginDataIfNeeded,
+  resolvePluginDataDir,
+} from "./storage";
 import { TransferManager } from "./transfers";
 import { TrashService } from "./trash";
 
@@ -29,6 +34,7 @@ export interface FilePortServiceOptions {
   getHostSettings?: () => HostSettings;
   resolveWorkspaceDirectory: (workspaceId: string) => Promise<string>;
   mountDiscover?: MountDiscoveryFn;
+  mountTopology?: OsTopologyFn;
   launchEnv?: DesktopLaunchEnvironment;
 }
 
@@ -71,7 +77,7 @@ export class FilePortService {
       () => this.launchEnv.hasGuiSession(),
     );
     this.mappings = new MountMappingStore(this.dataDir, this.launchEnv.platform);
-    this.mountDiscovery = new MountDiscoveryService(options.mountDiscover);
+    this.mountDiscovery = new MountDiscoveryService(options.mountDiscover, options.mountTopology);
     this.desktopResolver = new DesktopActionResolver(
       this.mountDiscovery,
       this.mappings,
@@ -94,6 +100,10 @@ export class FilePortService {
   async init(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = (async () => {
+        // Establish and verify owner-only permissions (including Windows owner SID + DACL)
+        // BEFORE reading recovery evidence, pairing state, grants, or mappings!
+        await ensurePrivateDir(this.dataDir);
+        await migrateLegacyPluginDataIfNeeded(this.dataDir);
         await this.getHostInstanceId();
         await this.journal.ensureLoaded();
         await this.roots.ensureInitialized();

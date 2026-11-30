@@ -1,8 +1,9 @@
-import { chmod, lstat, readdir, realpath, rename } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { isValidSegmentName } from "../shared/frames";
 import {
+  makeConflict,
   TrashItemSchema,
   type ConflictPolicy,
   type MutationConflict,
@@ -11,6 +12,9 @@ import {
 } from "../shared/schemas";
 import {
   buildKeepBothName,
+  checkIsMountpoint,
+  createDisplacedBackupVerified,
+  disposeVerifiedBackup,
   entryKindFromStats,
   type FilesystemService,
   formatRevision,
@@ -21,13 +25,13 @@ import {
   rollbackBackupSafe,
   safeRemoveTree,
   statOptional,
+  type VerifiedBackupResult,
   verifyCopiedTreeManifestOnSource,
   verifyPublishedTreeManifestOnDestination,
 } from "./filesystem";
-import type { ObjectIdentity, OperationJournal } from "./journal";
+import type { OperationJournal } from "./journal";
 import { isPathWithin, type RootManager, type SessionRecord } from "./roots";
 import {
-  BACKUP_MARKER,
   ensurePrivateDir,
   KeyedMutex,
   randomCap,
@@ -278,18 +282,41 @@ export class TrashService {
     });
 
     return this.mutex.run("trash-mutation", async () => {
+      // Handle replays even after a completed trash.put removed the original source capabilities!
+      const settledByOp = await this.journal.lookupSettledByOp(input.op, "trash.put");
+      if (settledByOp && settledByOp.receipt.status === "committed" && settledByOp.resultData?.trashPut) {
+        const meta = settledByOp.resultData.requestMeta;
+        const hashMatches = settledByOp.requestHash === requestHash;
+        const trashedReplayMatches =
+          !hashMatches &&
+          canonicalEntries.some((e) => e.path.startsWith("invalid:")) &&
+          meta?.destinationPath === sessionCheck.workspaceGrant.canonicalPath &&
+          (meta?.canonicalSourcePaths?.length ?? 0) === input.entries.length;
+        if (!hashMatches && !trashedReplayMatches) {
+          throw new Error(`Operation ID ${input.op} was already used with a different trash.put payload`);
+        }
+        return settledByOp.resultData.trashPut;
+      }
+
       const prev = await this.journal.lookupRecord(input.op, requestHash);
       if (prev && prev.receipt.status === "committed" && prev.resultData?.trashPut) {
         return prev.resultData.trashPut;
       }
-      await this.journal.beginIntent(input.op, "trash.put", requestHash, { phase: "staging" });
+      await this.journal.beginIntent(input.op, "trash.put", requestHash, {
+        phase: "staging",
+        isBatch: true,
+        plannedItemCount: input.entries.length,
+        batchItems: [],
+      });
 
       const trashed: TrashItem[] = [];
       const conflicts: MutationConflict[] = [];
-      const linuxMounts = await readLinuxMountpoints({ required: true });
 
       try {
+        let itemIndex = 0;
         for (const req of input.entries) {
+          const itemKey = `trash-put-${itemIndex}`;
+          itemIndex += 1;
           let resolved: ReturnType<RootManager["requireHandle"]>;
           try {
             resolved = this.roots.requireHandle(input.session, req.entry);
@@ -297,51 +324,64 @@ export class TrashService {
               allowFinalSymlink: true,
             });
           } catch (error) {
-            conflicts.push({
-              code: "boundary_denied",
-              message: error instanceof Error ? error.message : "Invalid file handle",
-            });
+            conflicts.push(
+              makeConflict({
+                code: "boundary_denied",
+                message: error instanceof Error ? error.message : "Invalid file handle",
+              }),
+            );
             continue;
           }
           const { session, handle, root } = resolved;
           const sourcePath = handle.lexicalPath;
+          const sourceParent = dirname(sourcePath);
           if (this.roots.isProtectedFromDestruction(session, handle.canonicalPath)) {
-            conflicts.push({
-              code: "protected_path",
-              message: `Protected root or ancestor directory cannot be deleted: ${basename(sourcePath)}`,
-            });
+            conflicts.push(
+              makeConflict({
+                code: "protected_path",
+                message: `Protected root or ancestor directory cannot be deleted: ${basename(sourcePath)}`,
+              }),
+            );
             continue;
           }
-          if (!this.roots.hasWriteAccess(session, dirname(sourcePath))) {
-            conflicts.push({
-              code: "boundary_denied",
-              message: `Parent directory is read-only: ${basename(sourcePath)}`,
-            });
+          if (!this.roots.hasWriteAccess(session, sourceParent)) {
+            conflicts.push(
+              makeConflict({
+                code: "boundary_denied",
+                message: `Parent directory is read-only: ${basename(sourcePath)}`,
+              }),
+            );
             continue;
           }
           const st = await statOptional(sourcePath);
           if (!st) {
-            conflicts.push({ code: "not_found", message: `Entry no longer exists: ${basename(sourcePath)}` });
+            conflicts.push(makeConflict({ code: "not_found", message: `Entry no longer exists: ${basename(sourcePath)}` }));
             continue;
           }
           const currentRev = formatRevision(st);
           if (currentRev !== req.expectedRev) {
-            conflicts.push({
-              code: "revision_mismatch",
-              message: `Entry changed on disk since preview: ${basename(sourcePath)}`,
-              existingEntry: await this.fsService.buildEntry(session, root.rootId, sourcePath, st),
-            });
+            conflicts.push(
+              makeConflict({
+                code: "revision_mismatch",
+                message: `Entry changed on disk since preview: ${basename(sourcePath)}`,
+                existingEntry: await this.fsService.buildEntry(session, root.rootId, sourcePath, st),
+              }),
+            );
             continue;
           }
 
           // Prevent trashing mounted filesystem roots (both st_dev changes and Linux bind-mounts on dirs OR files).
-          const parentStat = await statOptional(dirname(sourcePath));
-          if ((parentStat && st.dev !== parentStat.dev) || linuxMounts.has(resolve(sourcePath))) {
-            conflicts.push({
-              code: "protected_path",
-              message: `Refusing to trash mounted filesystem root: ${basename(sourcePath)}`,
-            });
-            continue;
+          if (!st.isSymbolicLink()) {
+            const mountCheck = await checkIsMountpoint(sourcePath);
+            if (mountCheck.isMount) {
+              conflicts.push(
+                makeConflict({
+                  code: "protected_path",
+                  message: `Refusing to trash mounted filesystem root: ${basename(sourcePath)}`,
+                }),
+              );
+              continue;
+            }
           }
 
           const sizeInfo = st.isFile()
@@ -353,12 +393,14 @@ export class TrashService {
           const trashId = randomCap();
           const originalName = basename(sourcePath);
           if (!this.isOwnedTrashItem(trashId, originalName)) {
-            conflicts.push({ code: "boundary_denied", message: `Invalid entry name for trash: ${originalName}` });
+            conflicts.push(makeConflict({ code: "boundary_denied", message: `Invalid entry name for trash: ${originalName}` }));
             continue;
           }
 
           const destDir = this.itemDir(trashId);
           const destPath = join(destDir, PAYLOAD_ENTRY_NAME);
+          // Exclusively create the private trash item dir so `payload` inside it has zero competitors!
+          await mkdir(destDir, { recursive: false, mode: 0o700 });
           await ensurePrivateDir(destDir);
 
           const item: TrashItem = {
@@ -377,41 +419,68 @@ export class TrashService {
             payloadLayout: "v2",
           };
 
+          const metaPath = join(destDir, "meta.json");
           let movedToTrash = false;
           try {
-            await writePrivateJsonAtomic(join(destDir, "meta.json"), {
+            await writePrivateJsonAtomic(metaPath, {
               version: 2 as const,
               item,
               ownerWorkspacePath: record.ownerWorkspacePath,
               payloadLayout: "v2" as const,
             });
+            await this.journal.upsertBatchItemEvidence(input.op, {
+              itemKey,
+              phase: "publishing",
+              targetPath: destPath,
+              priorTargetRev: null,
+              stagePath: sourcePath,
+              stageIdentity: { dev: String(st.dev), ino: String(st.ino) },
+              // Live user source is NEVER disposable on crash recovery!
+              stageDisposable: false,
+            });
             const moveResult = await this.moveCrossVolumeAware({
               sourcePath,
               destPath,
               expectedSourceRev: currentRev,
-              allowReplaceDest: false,
+              exclusivePrivateDestParent: true,
+              checkAuthority: () =>
+                this.roots.hasWriteAccess(session, sourceParent) &&
+                !this.roots.isProtectedFromDestruction(session, handle.canonicalPath),
             });
             movedToTrash = true;
+            await this.journal.upsertBatchItemEvidence(input.op, {
+              itemKey,
+              phase: "committed",
+              targetPath: destPath,
+              stageDisposable: false,
+            });
             if (moveResult.partialSourceCleanupError) {
-              conflicts.push({
-                code: "partial_cleanup",
-                message: safeTruncate(
-                  `Copied safely to trash, but source cleanup was partial: ${moveResult.partialSourceCleanupError}`,
-                  512,
-                ),
-              });
+              conflicts.push(
+                makeConflict({
+                  code: "partial_cleanup",
+                  message: `Copied safely to trash, but source cleanup was partial: ${moveResult.partialSourceCleanupError}`,
+                  affectedNames: moveResult.preservedPaths ?? [originalName],
+                  affectedCount: (moveResult.preservedPaths?.length ?? 0) || 1,
+                }),
+              );
             }
           } catch (error) {
             if (!movedToTrash) {
-              await safeRemoveTree(destDir).catch(() => {});
+              // NEVER recursively discard destDir if a payload exists inside it! Only remove meta.json + empty dir.
+              const payloadExists = await statOptional(destPath);
+              if (!payloadExists) {
+                await unlink(metaPath).catch(() => {});
+                await rmdir(destDir).catch(() => {});
+              }
             }
-            conflicts.push({
-              code: "boundary_denied",
-              message: safeTruncate(
-                error instanceof Error ? error.message : "Failed to move entry to trash",
-                512,
-              ),
-            });
+            conflicts.push(
+              makeConflict({
+                code: "boundary_denied",
+                message: error instanceof Error ? error.message : "Failed to move entry to trash",
+                affectedNames: [originalName],
+                affectedCount: 1,
+              }),
+            );
             continue;
           }
 
@@ -434,7 +503,13 @@ export class TrashService {
             message: `Moved ${trashed.length} item(s) to trash (${conflicts.length} conflict(s))`,
             committedAt: new Date().toISOString(),
           },
-          { trashPut: result },
+          {
+            trashPut: result,
+            requestMeta: {
+              destinationPath: sessionCheck.workspaceGrant.canonicalPath,
+              canonicalSourcePaths: canonicalEntries.map((e) => e.path),
+            },
+          },
         );
         return result;
       } catch (error) {
@@ -505,14 +580,16 @@ export class TrashService {
               committedAt: new Date().toISOString(),
             };
           }
-          if (!this.canSessionViewTrash(session, rec)) {
+          // Consuming a trash item (including restoring to an alternate directory!) removes the owner's
+          // recoverable payload and record — require active destructive write authority over the item's scope!
+          if (!this.canSessionPurgeTrash(session, rec)) {
             return {
               op: input.op,
               status: "conflict",
-              conflict: {
+              conflict: makeConflict({
                 code: "boundary_denied",
-                message: "Trash item belongs to another workspace outside this session's authorized roots",
-              },
+                message: "Write authority over the trash item's original scope is required to consume or restore it",
+              }),
               committedAt: new Date().toISOString(),
             };
           }
@@ -532,10 +609,10 @@ export class TrashService {
               return {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "boundary_denied",
                   message: "Original parent directory no longer exists; choose an authorized restore destination",
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
             }
@@ -544,10 +621,10 @@ export class TrashService {
               return {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "boundary_denied",
                   message: "Original directory is outside currently authorized roots; choose an authorized destination",
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
             }
@@ -560,7 +637,7 @@ export class TrashService {
             return {
               op: input.op,
               status: "conflict",
-              conflict: { code: "boundary_denied", message: "Restore destination is read-only" },
+              conflict: makeConflict({ code: "boundary_denied", message: "Restore destination is read-only" }),
               committedAt: new Date().toISOString(),
             };
           }
@@ -573,16 +650,15 @@ export class TrashService {
             return {
               op: input.op,
               status: "conflict",
-              conflict: { code: "not_found", message: "Trash payload missing on disk" },
+              conflict: makeConflict({ code: "not_found", message: "Trash payload missing on disk" }),
               committedAt: new Date().toISOString(),
             };
           }
 
           const desiredPath = join(targetDir, item.originalName);
+          const itemPolicyKind: "file" | "directory" = srcStat.isDirectory() ? "directory" : "file";
           let finalDest = desiredPath;
-          let replaceBackup: string | null = null;
-          let replaceBackupIdentity: ObjectIdentity | undefined;
-          let allowReplaceDest = false;
+          let verifiedBackup: VerifiedBackupResult | null = null;
           const existing = await statOptional(desiredPath);
 
           if (existing) {
@@ -593,11 +669,11 @@ export class TrashService {
               return {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "exists",
                   message: `Entry already exists at restore destination: ${item.originalName}`,
                   existingEntry: await this.fsService.buildEntry(session, targetRootId, desiredPath, existing),
-                },
+                }),
                 committedAt: new Date().toISOString(),
               };
             }
@@ -607,43 +683,73 @@ export class TrashService {
                 return {
                   op: input.op,
                   status: "conflict",
-                  conflict: {
+                  conflict: makeConflict({
                     code: "protected_path",
                     message: `Protected path cannot be replaced during restore: ${item.originalName}`,
                     existingEntry: await this.fsService.buildEntry(session, targetRootId, desiredPath, existing),
-                  },
+                  }),
                   committedAt: new Date().toISOString(),
                 };
               }
-              if (!this.roots.hasWriteAccess(session, existingCanonical)) {
+              if (
+                !this.roots.hasWriteAccess(session, existingCanonical) ||
+                this.roots.isBlockedByReadPolicyForCreate(desiredPath, itemPolicyKind)
+              ) {
                 return {
                   op: input.op,
                   status: "conflict",
-                  conflict: {
+                  conflict: makeConflict({
                     code: "boundary_denied",
                     message: `Restore destination is read-only: ${item.originalName}`,
                     existingEntry: await this.fsService.buildEntry(session, targetRootId, desiredPath, existing),
-                  },
+                  }),
                   committedAt: new Date().toISOString(),
                 };
               }
-              replaceBackup = join(targetDir, `.${item.originalName}${BACKUP_MARKER}${randomCap().slice(0, 8)}`);
-              replaceBackupIdentity = { dev: String(existing.dev), ino: String(existing.ino) };
+              try {
+                verifiedBackup = await createDisplacedBackupVerified({
+                  destPath: desiredPath,
+                  expectedIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
+                  expectedRev: formatRevision(existing),
+                  expectedKind: "file",
+                });
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code === "REVISION_MISMATCH") {
+                  return {
+                    op: input.op,
+                    status: "conflict",
+                    conflict: makeConflict({
+                      code: "revision_mismatch",
+                      message: err instanceof Error ? err.message : `Restore target changed before replace: ${item.originalName}`,
+                    }),
+                    committedAt: new Date().toISOString(),
+                  };
+                }
+                throw err;
+              }
               await updateEvidence({
                 phase: "backup_created",
                 targetPath: desiredPath,
-                priorTargetRev: formatRevision(existing),
-                priorTargetIdentity: replaceBackupIdentity,
-                backupPath: replaceBackup,
-                backupIdentity: replaceBackupIdentity,
+                priorTargetRev: verifiedBackup.expectedRev,
+                priorTargetIdentity: verifiedBackup.backupIdentity,
+                backupPath: verifiedBackup.backupPath,
+                backupIdentity: verifiedBackup.backupIdentity,
+                stagePath: srcPayload,
+                stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+                // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
+                stageDisposable: false,
               });
-              await rename(desiredPath, replaceBackup);
               finalDest = desiredPath;
-              allowReplaceDest = true;
             } else {
               let allocated: string | null = null;
               for (let attempt = 1; attempt <= 500; attempt += 1) {
                 const candidate = join(targetDir, buildKeepBothName(item.originalName, attempt));
+                if (
+                  !this.roots.hasWriteAccess(session, candidate) ||
+                  this.roots.isBlockedByReadPolicyForCreate(candidate, itemPolicyKind)
+                ) {
+                  continue;
+                }
                 if (!(await statOptional(candidate))) {
                   allocated = candidate;
                   break;
@@ -653,12 +759,25 @@ export class TrashService {
                 return {
                   op: input.op,
                   status: "conflict",
-                  conflict: { code: "exists", message: "Could not allocate collision-free restore filename" },
+                  conflict: makeConflict({ code: "exists", message: "Could not allocate collision-free restore filename" }),
                   committedAt: new Date().toISOString(),
                 };
               }
               finalDest = allocated;
             }
+          } else if (
+            !this.roots.hasWriteAccess(session, desiredPath) ||
+            this.roots.isBlockedByReadPolicyForCreate(desiredPath, itemPolicyKind)
+          ) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: makeConflict({
+                code: "boundary_denied",
+                message: `Restore destination is restricted by read-only policy: ${item.originalName}`,
+              }),
+              committedAt: new Date().toISOString(),
+            };
           }
 
           await updateEvidence({
@@ -666,42 +785,72 @@ export class TrashService {
             targetPath: finalDest,
             stagePath: srcPayload,
             stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+            // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
+            stageDisposable: false,
           });
 
           let restoredDest = false;
-          let moveResult: { partialSourceCleanupError?: string };
+          let moveResult: { partialSourceCleanupError?: string; preservedPaths?: string[] };
+          const warnings: MutationConflict[] = [];
           try {
+            // Always publish EXCLUSIVELY into the vacated or absent finalDest (NEVER overwrite-capable rename!).
             moveResult = await this.moveCrossVolumeAware({
               sourcePath: srcPayload,
               destPath: finalDest,
               expectedSourceRev: formatRevision(srcStat),
-              allowReplaceDest,
+              exclusivePrivateDestParent: false,
               // Narrowly authorize reading the verified trash payload inside FilePort's private trash root!
               allowSourcePrefix: srcPayload,
+              checkAuthority: () =>
+                this.canSessionPurgeTrash(session, rec) &&
+                this.roots.hasWriteAccess(session, targetDir) &&
+                this.roots.hasWriteAccess(session, finalDest) &&
+                !this.roots.isBlockedByReadPolicyForCreate(finalDest, itemPolicyKind),
             });
             restoredDest = true;
-            if (replaceBackup) {
-              await safeRemoveTree(replaceBackup).catch(() => {});
-              replaceBackup = null;
+            if (verifiedBackup) {
+              const disposed = await disposeVerifiedBackup(verifiedBackup);
+              if (!disposed.disposed && disposed.reason) {
+                warnings.push(
+                  makeConflict({
+                    code: "partial_cleanup",
+                    message: disposed.reason,
+                    affectedNames: [basename(verifiedBackup.backupPath)],
+                    affectedCount: 1,
+                  }),
+                );
+              }
+              verifiedBackup = null;
             }
           } catch (error) {
-            if (replaceBackup && !restoredDest) {
+            if (verifiedBackup && !restoredDest) {
               // Non-clobbering backup restore: retains backup if a competing entry appeared at desiredPath!
-              const rb = await rollbackBackupSafe(replaceBackup, desiredPath, replaceBackupIdentity);
-              if (rb.restored) replaceBackup = null;
+              const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+              if (rb.restored) verifiedBackup = null;
             }
             if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
               const raced = await statOptional(finalDest);
               return {
                 op: input.op,
                 status: "conflict",
-                conflict: {
+                conflict: makeConflict({
                   code: "exists",
                   message: `Competing entry appeared at restore destination: ${item.originalName}`,
                   existingEntry: raced
                     ? await this.fsService.buildEntry(session, targetRootId, finalDest, raced)
                     : undefined,
-                },
+                }),
+                committedAt: new Date().toISOString(),
+              };
+            }
+            if ((error as NodeJS.ErrnoException)?.code === "EOPNOTSUPP") {
+              return {
+                op: input.op,
+                status: "conflict",
+                conflict: makeConflict({
+                  code: "unsupported",
+                  message: error instanceof Error ? error.message : "Filesystem does not support atomic exclusive restore",
+                }),
                 committedAt: new Date().toISOString(),
               };
             }
@@ -712,14 +861,20 @@ export class TrashService {
 
           // Keep the trash record & recovery directory intact if payload cleanup did not complete!
           if (moveResult.partialSourceCleanupError) {
+            warnings.push(
+              makeConflict({
+                code: "partial_cleanup",
+                message: `Restored to destination, but trash cleanup did not finish (record retained): ${moveResult.partialSourceCleanupError}`,
+                affectedNames: moveResult.preservedPaths ?? [item.originalName],
+                affectedCount: (moveResult.preservedPaths?.length ?? 0) || 1,
+              }),
+            );
             return {
               op: input.op,
               status: "committed",
               entry,
-              message: safeTruncate(
-                `Restored to destination, but trash cleanup did not finish (record retained): ${moveResult.partialSourceCleanupError}`,
-                512,
-              ),
+              warnings,
+              message: warnings[0].message,
               committedAt: new Date().toISOString(),
             };
           }
@@ -731,9 +886,11 @@ export class TrashService {
             op: input.op,
             status: "committed",
             entry,
+            ...(warnings.length > 0 ? { warnings, message: warnings[0].message } : {}),
             committedAt: new Date().toISOString(),
           };
         }),
+      { phase: "staging", stageDisposable: false },
     );
 
     // Reissue fresh entry handle when replaying a settled restore receipt across reconnects!
@@ -810,7 +967,12 @@ export class TrashService {
         throw new Error("Purge confirmation token is invalid, expired, or already used");
       }
       this.purgeTokens.delete(input.confirmToken);
-      await this.journal.beginIntent(input.op, "trash.purge", opHash, { phase: "staging" });
+      await this.journal.beginIntent(input.op, "trash.purge", opHash, {
+        phase: "staging",
+        isBatch: true,
+        plannedItemCount: pending.trashIds.length,
+        batchItems: [],
+      });
 
       let purgedCount = 0;
       let reclaimedBytes = 0;
@@ -824,10 +986,22 @@ export class TrashService {
           if (!this.canSessionPurgeTrash(session, rec)) continue;
           const ownedDir = resolve(this.itemDir(trashId));
           if (dirname(ownedDir) !== trashBase) continue;
+          await this.journal.upsertBatchItemEvidence(input.op, {
+            itemKey: `purge-${trashId}`,
+            phase: "cleanup",
+            targetPath: ownedDir,
+            stageDisposable: false,
+          });
           await safeRemoveTree(ownedDir);
           this.records.delete(trashId);
           purgedCount += 1;
           reclaimedBytes += rec.item.size;
+          await this.journal.upsertBatchItemEvidence(input.op, {
+            itemKey: `purge-${trashId}`,
+            phase: "committed",
+            targetPath: ownedDir,
+            stageDisposable: false,
+          });
         }
         if (purgedCount > 0) {
           await this.persistIndex();
@@ -861,22 +1035,36 @@ export class TrashService {
   }
 
   /**
-   * Moves `sourcePath` to `destPath` safely without overwriting competing entries when `!allowReplaceDest`:
-   * - Same-volume no-replace uses `publishFileNoReplace` (files/links) or `publishDirectoryNoReplace` (dirs).
-   * - Cross-volume `EXDEV` stages into a sibling temp path with full `CopiedTreeManifest`, verifies source
-   *   directory membership & files, publishes atomically, verifies destination against manifest, and executes
-   *   manifest-driven source cleanup that NEVER deletes uncopied/changed descendants!
+   * Moves `sourcePath` to `destPath` safely without splitting a live directory or overwriting competing entries:
+   * - Verifies `expectedSourceRev` and live write authority (`checkAuthority`) BEFORE touching source/destination!
+   * - When `exclusivePrivateDestParent === true` (e.g. `trash.put` into an exclusively created private `0700` item dir),
+   *   same-volume move uses a single atomic `rename(sourcePath, destPath)` (preserving inode & metadata with zero splitting!).
+   * - When publishing into a shared user directory (`exclusivePrivateDestParent === false`), files use OS-atomic
+   *   `publishFileNoReplace` and directories use `publishLiveDirectoryNoReplace` (copy+SHA-256 verify+manifest cleanup!).
+   * - Cross-volume `EXDEV` stages with full SHA-256 `CopiedTreeManifest`, checks live authority throughout, verifies
+   *   source stability AND destination SHA-256 bytes before manifest-driven source cleanup!
    */
   private async moveCrossVolumeAware(input: {
     sourcePath: string;
     destPath: string;
     expectedSourceRev: string;
-    allowReplaceDest: boolean;
+    exclusivePrivateDestParent: boolean;
     allowSourcePrefix?: string;
-  }): Promise<{ partialSourceCleanupError?: string }> {
+    checkAuthority: () => boolean;
+  }): Promise<{ partialSourceCleanupError?: string; preservedPaths?: string[] }> {
+    if (!input.checkAuthority()) {
+      throw new Error("Write authority revoked before move");
+    }
     const srcStat = await lstat(input.sourcePath, { bigint: true });
-    try {
-      if (input.allowReplaceDest) {
+    if (formatRevision(srcStat) !== input.expectedSourceRev) {
+      throw new Error("Source entry changed concurrently before move; original preserved");
+    }
+    const destParentStat = await lstat(dirname(input.destPath), { bigint: true });
+    const sameVolume = srcStat.dev === destParentStat.dev;
+
+    if (sameVolume) {
+      if (input.exclusivePrivateDestParent) {
+        // Parent dir was exclusively created by FilePort (`0700`); single atomic rename has zero competitors & zero splitting!
         await rename(input.sourcePath, input.destPath);
         return {};
       }
@@ -885,17 +1073,34 @@ export class TrashService {
           removeSource: true,
           mode: Number(srcStat.mode) & 0o777,
         });
-        return pub.sourceRemoved ? {} : { partialSourceCleanupError: pub.sourceCleanupError ?? "Source unlink failed" };
+        return pub.sourceRemoved
+          ? {}
+          : {
+              partialSourceCleanupError: pub.sourceCleanupError ?? "Source unlink failed",
+              preservedPaths: [basename(input.sourcePath)],
+            };
       }
-      const pub = await publishDirectoryNoReplace(input.sourcePath, input.destPath, { expectedSrcStat: srcStat });
-      return pub.sourceRemoved ? {} : { partialSourceCleanupError: pub.sourceCleanupError ?? "Source rmdir failed" };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") {
-        throw error;
+      // Restoring a directory into a shared user directory without splitting the trash payload!
+      const moved = await this.fsService.publishLiveDirectoryNoReplace({
+        sourceDir: input.sourcePath,
+        destDir: input.destPath,
+        maxDepth: 64,
+        maxEntries: 50_000,
+        allowSourcePrefix: input.allowSourcePrefix,
+        checkAuthority: input.checkAuthority,
+      });
+      if (!moved.cleanup.fullyCleaned) {
+        return {
+          partialSourceCleanupError:
+            moved.cleanup.errors.slice(0, 2).join("; ") ||
+            `preserved ${moved.cleanup.preservedPaths.length} entry(ies)`,
+          preservedPaths: moved.cleanup.preservedPaths,
+        };
       }
+      return {};
     }
 
-    // Cross-volume EXDEV fallback: stage completely in destination directory with full manifest!
+    // Cross-volume EXDEV fallback: stage completely in destination directory with full SHA-256 manifest!
     const stageDest = join(dirname(input.destPath), `${STAGING_PREFIX}tr-${process.pid}-${randomCap().slice(0, 10)}`);
     let published = false;
     let copyRes: Awaited<ReturnType<FilesystemService["copyTreeSafe"]>>;
@@ -906,13 +1111,16 @@ export class TrashService {
         maxDepth: 64,
         maxEntries: 50_000,
         counter: { count: 0 },
-        shouldCancel: () => false,
+        shouldCancel: () => !input.checkAuthority(),
         strictComplete: true,
         allowSourcePrefix: input.allowSourcePrefix,
-        deferRootDirMode: srcStat.isDirectory() && !input.allowReplaceDest,
+        deferRootDirMode: srcStat.isDirectory(),
       });
       if (copyRes.skippedCount > 0) {
         throw new Error("Cross-volume trash/restore skipped entries; refusing to delete source");
+      }
+      if (!input.checkAuthority()) {
+        throw new Error("Write authority revoked during cross-volume copy; original preserved");
       }
       const postStat = await lstat(input.sourcePath, { bigint: true });
       if (formatRevision(postStat) !== input.expectedSourceRev) {
@@ -920,7 +1128,8 @@ export class TrashService {
       }
       await verifyCopiedTreeManifestOnSource(copyRes.manifest);
 
-      if (input.allowReplaceDest) {
+      if (input.exclusivePrivateDestParent) {
+        // Inside exclusively created private trash dir (`0700`): single atomic rename of staged tree -> payload!
         await rename(stageDest, input.destPath);
         if (srcStat.isDirectory() && copyRes.manifest.rootDirMode !== undefined && process.platform !== "win32") {
           await chmod(input.destPath, copyRes.manifest.rootDirMode);
@@ -946,10 +1155,10 @@ export class TrashService {
       throw error;
     }
 
-    // Destination is published — verify destination against manifest BEFORE manifest-driven source cleanup!
+    // Destination is published — verify FULL SHA-256 bytes on destination BEFORE manifest-driven source cleanup!
     try {
       await verifyPublishedTreeManifestOnDestination(copyRes.manifest, input.destPath);
-      const cleanup = await removeVerifiedManifestSource(copyRes.manifest);
+      const cleanup = await removeVerifiedManifestSource(copyRes.manifest, () => !input.checkAuthority());
       if (!cleanup.fullyCleaned) {
         const parts: string[] = [];
         if (cleanup.preservedPaths.length > 0) {
@@ -958,11 +1167,17 @@ export class TrashService {
         if (cleanup.errors.length > 0) {
           parts.push(cleanup.errors.slice(0, 2).join("; "));
         }
-        return { partialSourceCleanupError: parts.join("; ") || "Source cleanup incomplete" };
+        return {
+          partialSourceCleanupError: parts.join("; ") || "Source cleanup incomplete",
+          preservedPaths: cleanup.preservedPaths,
+        };
       }
       return {};
     } catch (error) {
-      return { partialSourceCleanupError: error instanceof Error ? error.message : String(error) };
+      return {
+        partialSourceCleanupError: error instanceof Error ? error.message : String(error),
+        preservedPaths: [basename(input.sourcePath)],
+      };
     }
   }
 
@@ -980,7 +1195,7 @@ async function measureDirectorySizeBounded(
 ): Promise<{ size: number; sizeKnown: boolean }> {
   let size = 0;
   let count = 0;
-  const linuxMounts = await readLinuxMountpoints();
+  const linuxMounts = await readLinuxMountpoints({ required: true });
   const rootResolved = resolve(dirPath);
   const queue: string[] = [dirPath];
   while (queue.length > 0) {

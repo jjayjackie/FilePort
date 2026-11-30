@@ -2,9 +2,16 @@ import { join } from "node:path";
 import { z } from "zod";
 import { isAbsolutePathForFlavor, normalizePrefixPath } from "../../shared/frames";
 import { MountMappingSchema, type MountMapping } from "../../shared/schemas";
-import { KeyedMutex, readPrivateJson, sha256Hex, writePrivateJsonAtomic } from "../storage";
+import { ensurePrivateDir, KeyedMutex, readPrivateJson, sha256Hex, writePrivateJsonAtomic } from "../storage";
 
-const MappingsFileSchema = z.strictObject({
+const MappingsFileV2Schema = z.strictObject({
+  version: z.literal(2),
+  counter: z.number().int().nonnegative(),
+  revision: z.string().min(1).max(256),
+  mappings: z.array(MountMappingSchema),
+});
+
+const MappingsFileLegacyV1Schema = z.strictObject({
   version: z.literal(1),
   counter: z.number().int().nonnegative(),
   revision: z.string().min(1).max(256),
@@ -12,11 +19,15 @@ const MappingsFileSchema = z.strictObject({
 });
 
 /**
- * Owner-only persistent mount mappings store on the local desktop daemon:
+ * Owner-only persistent mount mappings store (v2) on the local desktop daemon:
+ * - Verifies private `dataDir` ownership before reading mappings.
  * - Fails closed on non-ENOENT read errors or corrupted JSON (never silently wipes intact mappings!).
+ * - Migrates legacy v1 stores (which prefilled `remoteShellFlavor: "posix"` automatically) to `"unknown"`
+ *   so automatic POSIX `cd` requires explicit desktop-owner confirmation!
  * - Optimistic revision checking, absolute-path validation, and transactional in-memory commits.
  */
 export class MountMappingStore {
+  private readonly dataDir: string;
   private readonly filePath: string;
   private readonly mutex = new KeyedMutex();
   private counter = 0;
@@ -28,6 +39,7 @@ export class MountMappingStore {
     dataDir: string,
     private readonly localPlatform: NodeJS.Platform = process.platform,
   ) {
+    this.dataDir = dataDir;
     this.filePath = join(dataDir, "mount-mappings.json");
   }
 
@@ -42,16 +54,42 @@ export class MountMappingStore {
   }
 
   private async loadInternal(): Promise<void> {
+    await ensurePrivateDir(this.dataDir);
     // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY for ENOENT).
     const raw = await readPrivateJson<unknown>(this.filePath);
     if (raw === null) return;
-    const parsed = MappingsFileSchema.safeParse(raw);
-    if (!parsed.success) {
-      throw new Error(`Persisted mount-mappings.json is corrupted: ${parsed.error.message}`);
+
+    const parsedV2 = MappingsFileV2Schema.safeParse(raw);
+    if (parsedV2.success) {
+      this.counter = parsedV2.data.counter;
+      this.mappings = parsedV2.data.mappings;
+      this.revision = parsedV2.data.revision || this.computeRevision(this.counter, this.mappings);
+      return;
     }
-    this.counter = parsed.data.counter;
-    this.mappings = parsed.data.mappings;
-    this.revision = parsed.data.revision || this.computeRevision(this.counter, this.mappings);
+
+    const parsedV1 = MappingsFileLegacyV1Schema.safeParse(raw);
+    if (parsedV1.success) {
+      // Legacy v1 client automatically prefilled `"posix"` without explicit owner confirmation:
+      // downgrade unconfirmed legacy `"posix"` entries to `"unknown"` (plain `ssh -t`) on migration to v2!
+      const migrated: MountMapping[] = parsedV1.data.mappings.map((m) => ({
+        ...m,
+        remoteShellFlavor: m.remoteShellFlavor === "posix" ? "unknown" : m.remoteShellFlavor,
+      }));
+      const nextCounter = parsedV1.data.counter + 1;
+      const nextRevision = this.computeRevision(nextCounter, migrated);
+      await writePrivateJsonAtomic(this.filePath, {
+        version: 2 as const,
+        counter: nextCounter,
+        revision: nextRevision,
+        mappings: migrated,
+      });
+      this.counter = nextCounter;
+      this.revision = nextRevision;
+      this.mappings = migrated;
+      return;
+    }
+
+    throw new Error(`Persisted mount-mappings.json is corrupted: ${parsedV2.error.message}`);
   }
 
   private computeRevision(counter: number, mappings: MountMapping[]): string {
@@ -62,7 +100,7 @@ export class MountMappingStore {
     const nextCounter = this.counter + 1;
     const nextRevision = this.computeRevision(nextCounter, nextMappings);
     const payload = {
-      version: 1 as const,
+      version: 2 as const,
       counter: nextCounter,
       revision: nextRevision,
       mappings: nextMappings,

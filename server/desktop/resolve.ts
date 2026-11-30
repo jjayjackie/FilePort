@@ -18,7 +18,7 @@ import type {
   RemoteShellFlavor,
 } from "../../shared/schemas";
 import { entryKindFromStats } from "../filesystem";
-import { isPathWithin, type RootManager } from "../roots";
+import { isPathWithin, type RootManager, verifyPathDescendsFromRoot } from "../roots";
 import { randomCap, safeTruncate } from "../storage";
 import {
   buildSshArgv,
@@ -105,7 +105,11 @@ export class DesktopActionResolver {
     }
     for (const root of containmentRoots) {
       const canonicalRoot = await realpath(root).catch(() => null);
-      if (!canonicalRoot || !isPathWithin(canonicalRoot, canonicalTarget, this.launchEnv.platform)) {
+      if (
+        !canonicalRoot ||
+        !isPathWithin(canonicalRoot, canonicalTarget, this.launchEnv.platform) ||
+        !(await verifyPathDescendsFromRoot(canonicalRoot, canonicalTarget))
+      ) {
         return {
           ok: false,
           reason: "Target symlink or path resolves outside the verified local mount or mapped prefix",
@@ -414,6 +418,31 @@ export class DesktopActionResolver {
           candidates: [],
           availableTerminals,
         };
+      }
+
+      // If a manual mapping lacks a bound `mountIdentity`, require an explicit approved endpoint (`sshHost` matching
+      // the live mount's `remoteHost` AND matching protocol) so a different share mounted later at the same prefix
+      // is NEVER silently launched!
+      if (!chosen.mapping.mountIdentity) {
+        const expectedHost = chosen.mapping.sshHost?.trim().toLowerCase() ?? "";
+        const actualHost = liveCheck.mount.remoteHost?.trim().toLowerCase() ?? "";
+        const protocolMatches =
+          chosen.mapping.protocol === "unknown" || chosen.mapping.protocol === liveCheck.mount.protocol;
+        if (!expectedHost || !actualHost || expectedHost !== actualHost || !protocolMatches) {
+          return {
+            status: "unavailable",
+            requestedAction: input.action,
+            effectiveAction: null,
+            resolvedLocalPath: chosen.localPath,
+            sshCommandPreview: null,
+            actionToken: null,
+            expiresAt: null,
+            reason:
+              "Manual mapping is not bound to a verified mount identity or matching remote endpoint; edit or re-bind the live mount in Connections before launching",
+            candidates: [],
+            availableTerminals,
+          };
+        }
       }
 
       // Contain canonically beneath BOTH the effective OS mountpoint AND the configured mapping.localPrefix!

@@ -142,7 +142,8 @@
       "dirCollision": "无法创建文件夹 {{name}}，因为同名非目录条目已存在。",
       "checksumMismatch": "下载文件的 SHA-256 校验和不匹配。",
       "downloadPrepFailed": "下载准备失败。",
-      "targetDirUnavailable": "目标目录 {{path}} 不可用。"
+      "targetDirUnavailable": "目标目录 {{path}} 不可用。",
+      "indeterminateOutcome": "上传提交结果尚未确认，重试前请先检查目标目录。"
     }
   },
   "conflict": {
@@ -154,7 +155,8 @@
     "not_found": "目标条目已不存在。",
     "skipped_entry": "操作已完成，但跳过了部分条目（符号链接、挂载点或特殊文件）。",
     "partial_cleanup": "目标已安全提交，但源端清理未完全结束（已保留变更或未复制的条目）。",
-    "unsupported": "当前文件系统不支持该原子操作。"
+    "unsupported": "当前文件系统不支持该原子操作。",
+    "withDetails": "{{summary}}（涉及条目：{{details}}）"
   },
   "preview": {
     "title": "属性与预览",

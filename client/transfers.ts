@@ -71,7 +71,8 @@ export type TransferErrorCode =
   | "dirCollision"
   | "checksumMismatch"
   | "downloadPrepFailed"
-  | "targetDirUnavailable";
+  | "targetDirUnavailable"
+  | "indeterminateOutcome";
 
 export interface TransferItemState {
   id: string;
@@ -144,6 +145,13 @@ export class TransferQueue {
   private binarySupported: boolean | null = null;
   private maxConcurrent = 2;
   private disposed = false;
+  private readonly pollBaseMs: number;
+  private readonly pollMaxMs: number;
+
+  constructor(options?: { pollBaseMs?: number; pollMaxMs?: number }) {
+    this.pollBaseMs = options?.pollBaseMs ?? 300;
+    this.pollMaxMs = options?.pollMaxMs ?? 5000;
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -429,28 +437,64 @@ export class TransferQueue {
     this.emit();
   }
 
-  /** Polls `transfer.status` while the server is committing a large cross-volume upload until a terminal outcome arrives. */
+  /**
+   * Reconciles a slow or temporarily disconnected upload commit with exponential backoff until
+   * the host returns a terminal outcome (`transfer.status` or `op.status`) or the user cancels.
+   * NEVER gives up after a single transient RPC failure and NEVER falsely aborts an active commit!
+   */
   private async pollUntilCommitSettled(
     task: UploadTask,
     transferId: string,
-  ): Promise<RpcOutput<typeof transferStatus> | null> {
-    const MAX_POLLS = 600; // up to ~3 minutes for very large slow mounts
-    for (let i = 0; i < MAX_POLLS; i += 1) {
-      if (task.cancelled || this.disposed) return null;
-      const st = await task.rpc.transferStatus({ transfer: transferId }).catch(() => null);
-      if (!st) return null;
-      if (st.phase !== "committing") {
-        return st;
-      }
-      if (task.item.phase !== "committing") {
-        task.item.phase = "committing";
-        this.emit();
-      }
-      await new Promise<void>((r) => {
-        setTimeout(() => r(), 300);
-      });
+  ): Promise<
+    | { kind: "transfer"; status: RpcOutput<typeof transferStatus> }
+    | { kind: "receipt"; receipt: NonNullable<RpcOutput<typeof opStatus>["receipt"]> }
+    | { kind: "cancelled" }
+  > {
+    if (task.item.phase !== "committing") {
+      task.item.phase = "committing";
+      this.emit();
     }
-    return null;
+    let delayMs = this.pollBaseMs;
+    while (!task.cancelled && !this.disposed) {
+      let sawTransientError = false;
+      try {
+        const st = await task.rpc.transferStatus({ transfer: transferId });
+        if (st.phase !== "committing") {
+          return { kind: "transfer", status: st };
+        }
+        delayMs = this.pollBaseMs;
+      } catch {
+        sawTransientError = true;
+      }
+
+      if (task.cancelled || this.disposed) break;
+
+      try {
+        const opRes = await task.rpc.opStatus({ session: task.session, op: task.op });
+        if (opRes.found && opRes.receipt) {
+          if (opRes.receipt.status !== "indeterminate") {
+            return { kind: "receipt", receipt: opRes.receipt };
+          }
+          // If transferStatus returned expired/missing AND journal already settled indeterminate, surface it cleanly.
+          if (sawTransientError) {
+            return { kind: "receipt", receipt: opRes.receipt };
+          }
+        }
+      } catch {
+        sawTransientError = true;
+      }
+
+      if (task.cancelled || this.disposed) break;
+      await new Promise<void>((r) => {
+        setTimeout(() => r(), delayMs);
+      });
+      if (sawTransientError) {
+        delayMs = Math.min(this.pollMaxMs, Math.max(this.pollBaseMs, delayMs * 2));
+      } else {
+        delayMs = Math.min(this.pollMaxMs, Math.round(delayMs * 1.25));
+      }
+    }
+    return { kind: "cancelled" };
   }
 
   private async runUploadTask(task: UploadTask): Promise<void> {
@@ -459,6 +503,7 @@ export class TransferQueue {
     const chunkSize = useBinary ? BINARY_CHUNK_BYTES : BASE64_RAW_CHUNK_BYTES;
 
     let transferId: string | undefined;
+    let commitStarted = false;
 
     try {
       if (task.cancelled || this.disposed) {
@@ -580,7 +625,58 @@ export class TransferQueue {
         return;
       }
 
-      let finishReceipt;
+      const applyPolledOutcome = async (): Promise<RpcOutput<typeof uploadFinish> | "done"> => {
+        const reconciled = await this.pollUntilCommitSettled(task, transferId!);
+        if (reconciled.kind === "cancelled") {
+          const abortSt = await rpc.transferAbort({ transfer: transferId! }).catch(() => null);
+          if (abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed") {
+            task.item.phase = "committed";
+            task.item.bytesTransferred = task.file.size;
+            this.emit();
+            if (!this.disposed) task.onDirectoryMutated?.();
+            return "done";
+          }
+          task.item.phase = "aborted";
+          this.emit();
+          return "done";
+        }
+        if (reconciled.kind === "receipt") {
+          return reconciled.receipt;
+        }
+        const st = reconciled.status;
+        if (st.finalReceipt) {
+          return st.finalReceipt;
+        }
+        if (st.phase === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return "done";
+        }
+        if (st.phase === "aborted" || st.phase === "expired") {
+          task.item.phase = st.phase;
+          this.emit();
+          return "done";
+        }
+        if (st.phase === "skipped") {
+          task.item.phase = "skipped";
+          this.emit();
+          return "done";
+        }
+        return {
+          op: task.op,
+          status: "failed",
+          message: st.error,
+          committedAt: new Date().toISOString(),
+        };
+      };
+
+      commitStarted = true;
+      task.item.phase = "committing";
+      this.emit();
+
+      let finishReceipt: RpcOutput<typeof uploadFinish>;
       try {
         finishReceipt = await rpc.uploadFinish({
           transfer: transferId,
@@ -590,43 +686,17 @@ export class TransferQueue {
         });
       } catch (finishErr) {
         if (task.cancelled || this.disposed) throw finishErr;
-        // Reconcile slow cross-volume commits & RPC timeouts via transfer.status polling + op.status BEFORE aborting!
-        const polled = await this.pollUntilCommitSettled(task, transferId);
-        if (polled?.finalReceipt) {
-          finishReceipt = polled.finalReceipt;
-        } else if (polled?.phase === "committed") {
-          task.item.phase = "committed";
-          task.item.bytesTransferred = task.file.size;
-          this.emit();
-          if (!this.disposed) task.onDirectoryMutated?.();
-          return;
-        } else {
-          const reconciledOp = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
-          if (reconciledOp?.found && reconciledOp.receipt) {
-            finishReceipt = reconciledOp.receipt;
-          } else {
-            throw finishErr;
-          }
-        }
+        // Reconcile slow cross-volume commits & transient disconnects with backoff BEFORE ever failing or aborting!
+        const polled = await applyPolledOutcome();
+        if (polled === "done") return;
+        finishReceipt = polled;
       }
 
       // Handle server soft-timeout handoff (`indeterminate` while server phase is `"committing"`).
       if (finishReceipt.status === "indeterminate") {
-        const polled = await this.pollUntilCommitSettled(task, transferId);
-        if (polled?.finalReceipt) {
-          finishReceipt = polled.finalReceipt;
-        } else if (polled?.phase === "committed") {
-          task.item.phase = "committed";
-          task.item.bytesTransferred = task.file.size;
-          this.emit();
-          if (!this.disposed) task.onDirectoryMutated?.();
-          return;
-        } else {
-          const opAfter = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
-          if (opAfter?.found && opAfter.receipt && opAfter.receipt.status !== "indeterminate") {
-            finishReceipt = opAfter.receipt;
-          }
-        }
+        const polled = await applyPolledOutcome();
+        if (polled === "done") return;
+        finishReceipt = polled;
       }
 
       if (finishReceipt.status === "skipped") {
@@ -640,7 +710,16 @@ export class TransferQueue {
         return;
       }
 
-      if (finishReceipt.status === "failed" || finishReceipt.status === "indeterminate") {
+      if (finishReceipt.status === "indeterminate") {
+        // Explicit host-settled indeterminate outcome (e.g., daemon restarted mid-commit): keep honest error code, NEVER send abort!
+        task.item.phase = "committing";
+        task.item.errorCode = "indeterminateOutcome";
+        if (finishReceipt.message) task.item.error = finishReceipt.message;
+        this.emit();
+        return;
+      }
+
+      if (finishReceipt.status === "failed") {
         task.item.phase = "failed";
         if (finishReceipt.message) {
           task.item.error = finishReceipt.message;
@@ -656,6 +735,31 @@ export class TransferQueue {
       this.emit();
       if (!this.disposed) task.onDirectoryMutated?.();
     } catch (error) {
+      // If commit had already started and user did NOT cancel, NEVER abort on a transient transport error!
+      if (commitStarted && transferId && !task.cancelled && !this.disposed) {
+        const reconciled = await this.pollUntilCommitSettled(task, transferId);
+        if (reconciled.kind === "transfer" && (reconciled.status.phase === "committed" || reconciled.status.finalReceipt?.status === "committed")) {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        }
+        if (reconciled.kind === "receipt" && reconciled.receipt.status === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        }
+        if (reconciled.kind === "cancelled") {
+          const abortSt = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
+          task.item.phase =
+            abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed" ? "committed" : "aborted";
+          this.emit();
+          return;
+        }
+      }
       // Check op.status before aborting in case the server committed right as transport dropped.
       if (!task.cancelled && !this.disposed) {
         const opCheck = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
@@ -667,7 +771,7 @@ export class TransferQueue {
           return;
         }
       }
-      if (transferId) {
+      if (transferId && (!commitStarted || task.cancelled || this.disposed)) {
         // ALWAYS inspect transferAbort's returned TransferStatus — if commit won the race, honor committed!
         const abortSt = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
         if (abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed") {

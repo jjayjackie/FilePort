@@ -157,6 +157,39 @@ function parseMacSmbSource(source: string): {
   };
 }
 
+export interface DarwinTopologyEntry {
+  mountpoint: string;
+  fsType: string;
+}
+
+/**
+ * Parses ALL macOS `/sbin/mount` entries (including local APFS/devfs/nullfs/nested mounts) without
+ * filtering by network protocol so mount authorization detects local volumes mounted inside a share.
+ */
+export function parseAllDarwinMountpoints(output: string): DarwinTopologyEntry[] {
+  const out: DarwinTopologyEntry[] = [];
+  const lineRe = /^(.+?)\s+on\s+(\/.+?)\s+\(([^,)]+)/;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = lineRe.exec(line);
+    if (!match) continue;
+    const mountpoint = match[2].trim();
+    const fsType = match[3].trim().toLowerCase();
+    if (!mountpoint.startsWith("/")) continue;
+    out.push({ mountpoint, fsType });
+  }
+  return out;
+}
+
+export async function discoverAllDarwinMountpoints(): Promise<DarwinTopologyEntry[]> {
+  const stdout = await execFileAsync("/sbin/mount", [], {
+    timeout: 2500,
+    maxBuffer: 1024 * 1024,
+  }).then((res) => res.stdout);
+  return parseAllDarwinMountpoints(stdout);
+}
+
 export async function discoverDarwinMounts(): Promise<DiscoveredMount[]> {
   const stdout = await execFileAsync("/sbin/mount", [], {
     timeout: 2500,

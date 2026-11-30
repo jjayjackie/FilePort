@@ -35,8 +35,91 @@ export function conflictLabelKey(code: MutationConflict["code"]): `conflict.${Mu
   return `conflict.${code}`;
 }
 
+export function formatConflictForDisplay(
+  conflict: MutationConflict | undefined,
+  translate: (key: string, params?: Record<string, string | number>) => string,
+  fallback: string,
+): string {
+  if (!conflict) return fallback;
+  const summary = translate(conflictLabelKey(conflict.code));
+  const names = conflict.affectedNames?.filter(Boolean) ?? [];
+  const count = conflict.affectedCount;
+  if (names.length === 0 && !count) return summary;
+  const sample = names.slice(0, 3).join(", ");
+  const extraCount = count && count > names.length ? count - names.length : 0;
+  const detailText =
+    sample && extraCount > 0
+      ? `${sample} (+${extraCount})`
+      : sample || (count !== undefined ? String(count) : "");
+  return detailText ? translate("conflict.withDetails", { summary, details: detailText }) : summary;
+}
+
 export function transferErrorLabelKey(code: TransferErrorCode): `transfer.error.${TransferErrorCode}` {
   return `transfer.error.${code}`;
+}
+
+export interface TerminalLaunchQueueController<THandle extends { id: string }> {
+  enqueue(cwd: string): Promise<THandle>;
+  getLatestSeq(): number;
+}
+
+/**
+ * Pure FIFO terminal-creation queue:
+ * - Each enqueued request gets its own Promise so an individual failure rejects ONLY its caller
+ *   and NEVER strands subsequent queued requests!
+ * - Tracks `latestSeq` so an older terminal finishing after a newer click NEVER steals focus!
+ */
+export function createTerminalLaunchQueue<THandle extends { id: string }>(
+  createFn: (cwd: string) => Promise<THandle>,
+  onCreatedLatest: (handle: THandle) => void,
+  onStartNewRequest?: () => void,
+): TerminalLaunchQueueController<THandle> {
+  let latestSeq = 0;
+  let draining = false;
+  const queue: Array<{
+    cwd: string;
+    seq: number;
+    resolve: (handle: THandle) => void;
+    reject: (error: unknown) => void;
+  }> = [];
+
+  const drain = async () => {
+    if (draining) return;
+    draining = true;
+    try {
+      while (queue.length > 0) {
+        const next = queue.shift()!;
+        try {
+          const handle = await createFn(next.cwd);
+          if (next.seq === latestSeq) {
+            onCreatedLatest(handle);
+          }
+          next.resolve(handle);
+        } catch (error) {
+          // Reject ONLY this entry's caller and continue draining remaining queued requests!
+          next.reject(error);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
+  return {
+    enqueue(cwd: string): Promise<THandle> {
+      const seq = ++latestSeq;
+      onStartNewRequest?.();
+      return new Promise<THandle>((resolve, reject) => {
+        if (queue.length >= 4) {
+          const dropped = queue.pop();
+          dropped?.reject(new Error("Superseded by newer terminal launch request"));
+        }
+        queue.push({ cwd, seq, resolve, reject });
+        void drain();
+      });
+    },
+    getLatestSeq: () => latestSeq,
+  };
 }
 
 /**
@@ -108,9 +191,6 @@ export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
   const [latestPendingFocusId, setLatestPendingFocusId] = useState<string | null>(null);
-  const latestRequestSeqRef = useRef(0);
-  const createQueueRef = useRef<Array<{ cwd: string; seq: number }>>([]);
-  const drainingRef = useRef(false);
 
   useEffect(() => {
     if (!latestPendingFocusId) return;
@@ -120,41 +200,29 @@ export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
     paseo.terminals.ref(match).focus();
   }, [latestPendingFocusId, paseo, terminals]);
 
-  const drainQueue = useCallback(async () => {
-    if (drainingRef.current) return;
-    drainingRef.current = true;
-    try {
-      while (createQueueRef.current.length > 0) {
-        const next = createQueueRef.current.shift()!;
-        const handle = await paseo.terminals.create({ workspaceId, cwd: next.cwd });
-        // Only focus if this create is still the user's most recent terminal focus request!
-        if (next.seq !== latestRequestSeqRef.current) continue;
-        const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
-        if (immediate) {
+  const queueController = useMemo(
+    () =>
+      createTerminalLaunchQueue(
+        (cwd) => paseo.terminals.create({ workspaceId, cwd }),
+        (handle) => {
+          const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
+          if (immediate) {
+            setLatestPendingFocusId(null);
+            paseo.terminals.ref(immediate).focus();
+          } else {
+            setLatestPendingFocusId(handle.id);
+          }
+        },
+        () => {
           setLatestPendingFocusId(null);
-          paseo.terminals.ref(immediate).focus();
-        } else {
-          setLatestPendingFocusId(handle.id);
-        }
-      }
-    } finally {
-      drainingRef.current = false;
-    }
-  }, [paseo, workspaceId]);
+        },
+      ),
+    [paseo, workspaceId],
+  );
 
   return useCallback(
-    async (cwd: string) => {
-      const seq = ++latestRequestSeqRef.current;
-      // Clear stale pending focus so an older terminal arriving before this one finishes never steals focus.
-      setLatestPendingFocusId(null);
-      if (createQueueRef.current.length < 4) {
-        createQueueRef.current.push({ cwd, seq });
-      } else {
-        createQueueRef.current[createQueueRef.current.length - 1] = { cwd, seq };
-      }
-      await drainQueue();
-    },
-    [drainQueue],
+    (cwd: string) => queueController.enqueue(cwd).then(() => undefined),
+    [queueController],
   );
 }
 
@@ -234,14 +302,29 @@ export function TrashModal({
         op: randomUuidClient(),
       });
       if (receipt.status === "committed") {
-        toast.show(t("trash.restored", { name: receipt.entry?.name ?? item.originalName }), {
-          variant: "success",
-        });
+        if (receipt.warnings && receipt.warnings.length > 0) {
+          toast.show(
+            formatConflictForDisplay(
+              receipt.warnings[0],
+              (key, params) => t(key as Parameters<typeof t>[0], params as never),
+              t("conflict.partial_cleanup"),
+            ),
+            { variant: "warning" },
+          );
+        } else {
+          toast.show(t("trash.restored", { name: receipt.entry?.name ?? item.originalName }), {
+            variant: "success",
+          });
+        }
         onMutated();
         await load(undefined, false);
       } else {
         toast.error(
-          receipt.conflict ? t(conflictLabelKey(receipt.conflict.code)) : receipt.message ?? t("common.restoreFailed"),
+          formatConflictForDisplay(
+            receipt.conflict,
+            (key, params) => t(key as Parameters<typeof t>[0], params as never),
+            receipt.message ?? t("common.restoreFailed"),
+          ),
         );
       }
     } catch (error) {

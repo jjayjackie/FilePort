@@ -142,7 +142,8 @@
       "dirCollision": "Cannot create folder {{name}} because a non-directory entry already exists.",
       "checksumMismatch": "Downloaded file SHA-256 checksum mismatch.",
       "downloadPrepFailed": "Download preparation failed.",
-      "targetDirUnavailable": "Target directory {{path}} is unavailable."
+      "targetDirUnavailable": "Target directory {{path}} is unavailable.",
+      "indeterminateOutcome": "Upload commit outcome is unconfirmed; check the destination directory before retrying."
     }
   },
   "conflict": {
@@ -154,7 +155,8 @@
     "not_found": "The target entry no longer exists.",
     "skipped_entry": "Completed with some skipped entries (symlinks, mounts, or special files).",
     "partial_cleanup": "Destination saved, but source cleanup was partial (changed or uncopied items were preserved).",
-    "unsupported": "This filesystem does not support the requested atomic operation."
+    "unsupported": "This filesystem does not support the requested atomic operation.",
+    "withDetails": "{{summary}} ({{details}})"
   },
   "preview": {
     "title": "Inspector",

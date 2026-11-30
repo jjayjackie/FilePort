@@ -607,3 +607,100 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
     await fx.cleanup();
   }
 });
+
+test("Round 4 transfers: Keep Both replay returns suffixed path with fresh session cap, missing RO path blocks upload, and startupCleanup preserves identity-less legacy stages", async () => {
+  const fx = await createTransferFixture();
+  try {
+    // 1. MEDIUM #17: Keep Both upload -> restart -> replay beginUpload in a NEW session returns the suffixed file (NOT the original)!
+    await writeFile(join(fx.wsDir, "report.txt"), "ORIGINAL-PREEXISTING", "utf8");
+    const kbOp = randomUUID();
+    const kbPayload = Buffer.from("UPLOADED-KEEPBOTH-CONTENT", "utf8");
+    const kbHash = createHash("sha256").update(kbPayload).digest("hex");
+    const kbBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "report.txt",
+      size: kbPayload.byteLength,
+      policy: "keepBoth",
+      op: kbOp,
+    });
+    assert.equal(kbBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(kbBegin.transfer!, 0, kbPayload));
+    const kbDone = await fx.service.transfers.finishUpload({
+      transfer: kbBegin.transfer!,
+      size: kbPayload.byteLength,
+      sha256: kbHash,
+      op: kbOp,
+    });
+    assert.equal(kbDone.status, "committed");
+    assert.equal(kbDone.entry?.name, "report (copy).txt");
+
+    // 2. MEDIUM #20: Offline RO configured root blocks uploading directly to that missing path!
+    const missingRoUploadPath = join(fx.wsDir, "blocked-ro-file.txt");
+    await fx.service.roots.reconcileConfiguredRoots(
+      HostSettingsSchema.parse({
+        preconfiguredRoots: [{ path: missingRoUploadPath, label: "RO Target", mode: "read" }],
+      }),
+    );
+    const blockedUp = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "blocked-ro-file.txt",
+      size: 4,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    assert.equal(blockedUp.status, "conflict");
+    assert.equal(blockedUp.conflict?.code, "boundary_denied");
+    await fx.service.roots.reconcileConfiguredRoots(HostSettingsSchema.parse({ preconfiguredRoots: [] }));
+
+    // 3. MEDIUM #19: Startup cleanup MUST preserve identity-less legacy entries in `active-stages.json`!
+    const preciousUnowned = join(fx.wsDir, ".fileport-stage-legacy-preserve.tmp");
+    await writeFile(preciousUnowned, "PRESERVE-UNOWNED", "utf8");
+    await fx.service.dispose();
+    await writeFile(
+      join(fx.dataDir, "active-stages.json"),
+      JSON.stringify({
+        version: 1,
+        stages: [
+          {
+            transfer: "e".repeat(64),
+            path: preciousUnowned,
+            pid: 9999999,
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const restarted = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async () => fx.wsDir,
+    });
+    try {
+      await restarted.init();
+      // Identity-less legacy stage entry MUST NOT be deleted!
+      assert.equal(await readFile(preciousUnowned, "utf8"), "PRESERVE-UNOWNED");
+
+      // Replay Keep Both op in a brand-new session -> MUST return `report (copy).txt` with valid new-session cap!
+      const s2 = await restarted.openSession("wks_xfer");
+      const replay = await restarted.transfers.beginUpload({
+        session: s2.session,
+        parent: s2.initialDir.dir,
+        name: "report.txt",
+        size: kbPayload.byteLength,
+        policy: "keepBoth",
+        op: kbOp,
+      });
+      assert.equal(replay.status, "skipped");
+      assert.equal(replay.receipt?.status, "committed");
+      assert.equal(replay.receipt?.entry?.name, "report (copy).txt");
+      const statReplayed = await restarted.fs.statEntry(s2.session, replay.receipt!.entry!.id);
+      assert.equal(statReplayed.name, "report (copy).txt");
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});

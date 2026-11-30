@@ -299,6 +299,43 @@ export function parseGioMountList(
   return mounts;
 }
 
+export interface LinuxTopologyEntry {
+  mountpoint: string;
+  fsType: string;
+  liveInstanceId?: string;
+}
+
+/**
+ * Parses ALL Linux `/proc/self/mountinfo` entries (including local/bind/tmpfs mounts!) without
+ * filtering by network protocol or truncating to UI limits, so authorization always detects
+ * nested local/bind mounts shadowing an SSHFS/SMB/NFS mount.
+ */
+export function parseAllLinuxMountpoints(content: string): LinuxTopologyEntry[] {
+  const out: LinuxTopologyEntry[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokens = line.split(" ");
+    const sepIdx = tokens.indexOf("-");
+    if (sepIdx < 6 || sepIdx + 1 >= tokens.length) continue;
+    const kernelMountId = tokens[0] ?? "";
+    const mountpoint = unescapeMountInfoField(tokens[4] ?? "");
+    const fsType = unescapeMountInfoField(tokens[sepIdx + 1] ?? "");
+    if (!mountpoint || !mountpoint.startsWith("/")) continue;
+    out.push({
+      mountpoint,
+      fsType,
+      ...(kernelMountId ? { liveInstanceId: `linux-mnt-${kernelMountId}` } : {}),
+    });
+  }
+  return out;
+}
+
+export async function discoverAllLinuxMountpoints(): Promise<LinuxTopologyEntry[]> {
+  const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+  return parseAllLinuxMountpoints(mountInfo);
+}
+
 export async function discoverLinuxMounts(): Promise<DiscoveredMount[]> {
   const mounts: DiscoveredMount[] = [];
   const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");

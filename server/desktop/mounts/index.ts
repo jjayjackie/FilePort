@@ -2,18 +2,62 @@ import { access, constants, lstat, realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { DiscoveredMount } from "../../../shared/schemas";
 import { isPathWithin } from "../../roots";
-import { discoverDarwinMounts } from "./darwin";
-import { discoverLinuxMounts } from "./linux";
+import { discoverAllDarwinMountpoints, discoverDarwinMounts } from "./darwin";
+import { discoverAllLinuxMountpoints, discoverLinuxMounts } from "./linux";
 import { discoverWindowsMounts } from "./win32";
 
 export type MountDiscoveryFn = () => Promise<DiscoveredMount[]>;
+
+export interface OsMountTopologyEntry {
+  mountpoint: string;
+  fsType: string;
+  liveInstanceId?: string;
+}
+
+export type OsTopologyFn = () => Promise<OsMountTopologyEntry[]>;
 
 const CACHE_TTL_MS = 15_000;
 
 export class MountDiscoveryService {
   private cached: { mounts: DiscoveredMount[]; scannedAtMs: number } | null = null;
 
-  constructor(private readonly customDiscover?: MountDiscoveryFn) {}
+  constructor(
+    private readonly customDiscover?: MountDiscoveryFn,
+    private readonly customTopology?: OsTopologyFn,
+  ) {}
+
+  private async discoverUnbounded(): Promise<DiscoveredMount[]> {
+    if (this.customDiscover) {
+      return this.customDiscover();
+    }
+    if (process.platform === "linux") {
+      return discoverLinuxMounts();
+    }
+    if (process.platform === "darwin") {
+      return discoverDarwinMounts();
+    }
+    if (process.platform === "win32") {
+      return discoverWindowsMounts();
+    }
+    return [];
+  }
+
+  private async discoverFullTopology(): Promise<OsMountTopologyEntry[] | null> {
+    if (this.customTopology) {
+      return this.customTopology();
+    }
+    if (this.customDiscover) {
+      // Custom mock discovery (e.g. unit/integration tests) does not mix real host mounts unless customTopology is provided.
+      return null;
+    }
+    if (process.platform === "linux") {
+      return discoverAllLinuxMountpoints();
+    }
+    if (process.platform === "darwin") {
+      return discoverAllDarwinMountpoints();
+    }
+    return null;
+  }
 
   async discover(forceRefresh = false): Promise<{ mounts: DiscoveredMount[]; scannedAt: string }> {
     const now = Date.now();
@@ -24,19 +68,8 @@ export class MountDiscoveryService {
       };
     }
 
-    let mounts: DiscoveredMount[];
-    if (this.customDiscover) {
-      mounts = await this.customDiscover();
-    } else if (process.platform === "linux") {
-      mounts = await discoverLinuxMounts();
-    } else if (process.platform === "darwin") {
-      mounts = await discoverDarwinMounts();
-    } else if (process.platform === "win32") {
-      mounts = await discoverWindowsMounts();
-    } else {
-      mounts = [];
-    }
-
+    const mounts = await this.discoverUnbounded();
+    // Cap ONLY the UI-facing RPC list to 128; authorization (`verifyLiveMount`) inspects ALL mounts + full OS topology!
     const bounded = mounts.slice(0, 128);
     this.cached = { mounts: bounded, scannedAtMs: now };
     return {
@@ -47,9 +80,8 @@ export class MountDiscoveryService {
 
   /**
    * Resolves the most specific (longest-mountpoint) live OS mount covering `localTargetPath`
-   * directly from a fresh OS scan, then strictly verifies BOTH persistent `expectedMountIdentity`
-   * AND ephemeral `expectedLiveInstanceId` (requiring exact equality when captured — never passing
-   * if `liveInstanceId` is missing, and rejecting nested mounts that shadow the expected mount!).
+   * directly from an UNBOUNDED OS scan + full OS mount topology (including local/bind/tmpfs mounts!),
+   * then strictly verifies persistent `expectedMountIdentity` and ephemeral `expectedLiveInstanceId`.
    */
   async verifyLiveMount(
     localTargetPath: string,
@@ -60,41 +92,46 @@ export class MountDiscoveryService {
     mount: DiscoveredMount | null;
     reason: string | null;
   }> {
-    const { mounts } = await this.discover(true);
+    const mounts = await this.discoverUnbounded();
     const normalizedLocal = resolve(localTargetPath);
     const canonicalLocal = await realpath(normalizedLocal).catch(() => normalizedLocal);
 
-    const covering: Array<{ mount: DiscoveredMount; specificity: number }> = [];
-    for (const mount of mounts) {
-      const mountpoint = mount.localMountpoint;
-      if (!mountpoint) continue;
+    const resolveValidMountpoint = async (mountpoint: string): Promise<string | null> => {
       if (!mountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mountpoint)) {
-        continue;
+        return null;
       }
       // Never treat a symlink at the mountpoint leaf as a live mount, while normalizing
       // OS ancestor symlinks (macOS `/var` -> `/private/var`, Windows 8.3 short paths) into
       // a single canonical coordinate space for accurate nested-mount specificity ordering.
       const mountLstat = await lstat(mountpoint).catch(() => null);
       if (mountLstat?.isSymbolicLink()) {
-        continue;
+        return null;
       }
-      const canonicalMountpoint = mountLstat
-        ? await realpath(mountpoint).catch(() => resolve(mountpoint))
-        : resolve(mountpoint);
+      return mountLstat ? await realpath(mountpoint).catch(() => resolve(mountpoint)) : resolve(mountpoint);
+    };
+
+    const covering: Array<{ mount: DiscoveredMount; specificity: number; canonicalMountpoint: string }> = [];
+    for (const mount of mounts) {
+      const mountpoint = mount.localMountpoint;
+      if (!mountpoint) continue;
+      const canonicalMountpoint = await resolveValidMountpoint(mountpoint);
+      if (!canonicalMountpoint) continue;
       const lexicalMatch = isPathWithin(mountpoint, normalizedLocal);
       const canonicalMatch = isPathWithin(canonicalMountpoint, canonicalLocal);
       if (lexicalMatch || canonicalMatch) {
         covering.push({
           mount,
           specificity: canonicalMountpoint.length,
+          canonicalMountpoint,
         });
       }
     }
 
     // Select the most specific (longest) effective mount covering the FINAL target path FIRST!
     covering.sort((a, b) => b.specificity - a.specificity);
-    const best = covering[0]?.mount;
-    if (!best) {
+    const winner = covering[0];
+    const best = winner?.mount;
+    if (!best || !winner) {
       return {
         live: false,
         mount: null,
@@ -103,6 +140,39 @@ export class MountDiscoveryService {
             ? "Expected mount instance is offline or was unmounted"
             : "Mapped filesystem mount is not currently mounted on this desktop host",
       };
+    }
+
+    // Check the FULL unfiltered OS mount topology (including local/bind/tmpfs/mount #129+) to detect
+    // any nested local or unrecognized mount shadowing the matched network mount on `localTargetPath`!
+    const fullTopology = await this.discoverFullTopology();
+    if (fullTopology) {
+      for (const entry of fullTopology) {
+        const topoCanonical = await resolveValidMountpoint(entry.mountpoint);
+        if (!topoCanonical) continue;
+        const coversTarget =
+          isPathWithin(entry.mountpoint, normalizedLocal) || isPathWithin(topoCanonical, canonicalLocal);
+        if (!coversTarget) continue;
+        if (topoCanonical.length > winner.specificity) {
+          return {
+            live: false,
+            mount: best,
+            reason: `Target path is shadowed by a nested OS mountpoint (${entry.fsType}) beneath the expected share`,
+          };
+        }
+        // If another mount sits at the exact same canonical mountpoint with a different kernel mount ID, reject!
+        if (
+          topoCanonical === winner.canonicalMountpoint &&
+          best.liveInstanceId &&
+          entry.liveInstanceId &&
+          entry.liveInstanceId !== best.liveInstanceId
+        ) {
+          return {
+            live: false,
+            mount: best,
+            reason: "Expected mountpoint is overmounted by another OS filesystem instance",
+          };
+        }
+      }
     }
 
     if (expectedMountIdentity && best.mountId !== expectedMountIdentity) {

@@ -1,17 +1,28 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
+import { HostSettingsSchema, makeConflict, MutationConflictSchema, type HostSettings } from "../../shared/schemas";
 import {
+  createDisplacedBackupVerified,
+  disposeVerifiedBackup,
+  formatRevision,
   publishDirectoryNoReplace,
   removeVerifiedManifestSource,
   rollbackBackupSafe,
   verifyCopiedTreeManifestOnSource,
+  verifyPublishedTreeManifestOnDestination,
 } from "../../server/filesystem";
+import { verifyPathDescendsFromRoot } from "../../server/roots";
 import { FilePortService } from "../../server/service";
+import {
+  assertWindowsOwnerSidMatches,
+  migrateLegacyPluginDataIfNeeded,
+  OwnerOnlyPermissionError,
+  parseWindowsOwnerSid,
+} from "../../server/storage";
 
 async function createIsolatedFixture(initialSettings?: Partial<HostSettings>) {
   const root = await mkdtemp(join(tmpdir(), "fileport-fs-test-"));
@@ -648,6 +659,19 @@ test("Round 3 filesystem & policy hardening: manifest cleanup preserves uncopied
     });
     assert.equal(purgePreviewB.count, 0, "Read-only grant to parent MUST NOT authorize purging another workspace's trash");
 
+    // Round 4 HIGH #6: Read-only overlapping workspace B MUST ALSO be denied alternate restore into its own writable workspace!
+    const altRestoreB = await fx.service.trash.restore({
+      session: sessB.session,
+      trashId: trashIdA,
+      destination: sessB.initialDir.dir,
+      policy: "keepBoth",
+      op: randomUUID(),
+    });
+    assert.equal(altRestoreB.status, "conflict");
+    assert.equal(altRestoreB.conflict?.code, "boundary_denied");
+    const listAAfterAlt = await fx.service.trash.list({ session: sessA.session, limit: 50 });
+    assert.ok(listAAfterAlt.items.some((i) => i.trashId === trashIdA), "Owner A's trash record must remain intact");
+
     // 6. MEDIUM #28: Ordinary recursive copy containing a symlink surfaces `skipped_entry` warning!
     const copyWithLinkSrc = join(fx.wsDir, "copy-with-link");
     await mkdir(copyWithLinkSrc, { recursive: true });
@@ -727,11 +751,17 @@ test("Round 3 filesystem & policy hardening: manifest cleanup preserves uncopied
   }
 });
 
-test("Round 3 genuine cross-volume (EXDEV) trash put, trash restore, and move on Linux (/dev/shm vs tmpdir)", async () => {
-  if (process.platform !== "linux") return;
+test("Round 3 genuine cross-volume (EXDEV) trash put, trash restore, and move on Linux (/dev/shm vs tmpdir)", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Genuine EXDEV fixture requires Linux /dev/shm and tmpdir on distinct devices");
+    return;
+  }
   const shmStat = await stat("/dev/shm").catch(() => null);
   const tmpStat = await stat(tmpdir()).catch(() => null);
-  if (!shmStat || !tmpStat || shmStat.dev === tmpStat.dev) return;
+  assert.ok(
+    shmStat && tmpStat && shmStat.dev !== tmpStat.dev,
+    "Linux CI MUST provide /dev/shm and tmpdir on distinct devices so cross-volume EXDEV is genuinely exercised",
+  );
 
   const volA = await mkdtemp(join("/dev/shm", "fileport-exdev-ws-"));
   const volB = await mkdtemp(join(tmpdir(), "fileport-exdev-data-"));
@@ -804,5 +834,257 @@ test("Round 3 genuine cross-volume (EXDEV) trash put, trash restore, and move on
     await svc.dispose();
     await rm(volA, { recursive: true, force: true });
     await rm(volB, { recursive: true, force: true });
+  }
+});
+
+test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and trash payload, changed destination rejected, SHA-256 tamper aborts cleanup, offline RO path blocks create, Windows owner SID & sibling identity, and legacy dataDir migration", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const sess = await fx.service.openSession("wks_r4");
+
+    // 1. BLOCKER #1: Crash recovery during Restore -> Replace MUST restore displaced backup AND preserve Trash payload!
+    const createdPrecious = await fx.service.fs.createEntry({
+      session: sess.session,
+      parent: sess.initialDir.dir,
+      kind: "file",
+      name: "precious.txt",
+      op: randomUUID(),
+    });
+    const preciousPath = join(fx.wsDir, "precious.txt");
+    await writeFile(preciousPath, "TRASH-VERSION-BYTES", "utf8");
+    const stPrecious = await lstat(preciousPath, { bigint: true });
+    const trashed = await fx.service.trash.put({
+      session: sess.session,
+      entries: [{ entry: createdPrecious.entry!.id, expectedRev: formatRevision(stPrecious) }],
+      op: randomUUID(),
+    });
+    assert.equal(trashed.trashed.length, 1);
+    const trashId = trashed.trashed[0].trashId;
+    const payloadPath = join(fx.dataDir, "trash", trashId, "payload");
+    assert.equal(await readFile(payloadPath, "utf8"), "TRASH-VERSION-BYTES");
+    const payloadSt = await lstat(payloadPath, { bigint: true });
+
+    // Create a newer competing file at `precious.txt` and simulate crash right after displacement + recording stagePath=payloadPath!
+    await writeFile(preciousPath, "DISPLACED-DEST-BYTES", "utf8");
+    const backupPath = join(fx.wsDir, ".precious.txt.fileport-bak-crash-test");
+    await rename(preciousPath, backupPath);
+    const bakSt = await lstat(backupPath, { bigint: true });
+    const crashOp = randomUUID();
+    await fx.service.dispose();
+
+    await writeFile(
+      join(fx.dataDir, "operation-journal.json"),
+      JSON.stringify({
+        version: 2,
+        records: [
+          {
+            op: crashOp,
+            scope: "trash.restore",
+            requestHash: "d".repeat(64),
+            state: "in_flight",
+            evidence: {
+              phase: "publishing",
+              targetPath: preciousPath,
+              priorTargetRev: formatRevision(bakSt),
+              priorTargetIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
+              backupPath,
+              backupIdentity: { dev: String(bakSt.dev), ino: String(bakSt.ino) },
+              stagePath: payloadPath,
+              stageIdentity: { dev: String(payloadSt.dev), ino: String(payloadSt.ino) },
+              stageDisposable: false,
+            },
+            recordedAtMs: Date.now(),
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const restarted = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async () => fx.wsDir,
+    });
+    try {
+      await restarted.init();
+      // BOTH the displaced destination AND the recoverable Trash payload + Trash index record MUST survive!
+      assert.equal(await readFile(preciousPath, "utf8"), "DISPLACED-DEST-BYTES");
+      assert.equal(await readFile(payloadPath, "utf8"), "TRASH-VERSION-BYTES");
+      const recAfter = await restarted.journal.lookup(crashOp);
+      assert.equal(recAfter?.status, "failed");
+      const s2 = await restarted.openSession("wks_r4");
+      const trashAfter = await restarted.trash.list({ session: s2.session, limit: 50 });
+      assert.ok(trashAfter.items.some((i) => i.trashId === trashId), "Trash record must survive restore-replace crash recovery");
+
+      // 2. BLOCKER #3: createDisplacedBackupVerified rejects in-place modified file AND populated dir; disposeVerifiedBackup refuses non-empty dir!
+      const editTarget = join(fx.wsDir, "inplace.txt");
+      await writeFile(editTarget, "v1", "utf8");
+      const stV1 = await lstat(editTarget, { bigint: true });
+      const revV1 = formatRevision(stV1);
+      await writeFile(editTarget, "v2-modified-longer", "utf8");
+      await assert.rejects(
+        () =>
+          createDisplacedBackupVerified({
+            destPath: editTarget,
+            expectedIdentity: { dev: String(stV1.dev), ino: String(stV1.ino) },
+            expectedRev: revV1,
+            expectedKind: "file",
+          }),
+        (err: NodeJS.ErrnoException) => err.code === "REVISION_MISMATCH",
+      );
+      assert.equal(await readFile(editTarget, "utf8"), "v2-modified-longer");
+
+      const dirTarget = join(fx.wsDir, "was-empty-dir");
+      await mkdir(dirTarget);
+      const stEmpty = await lstat(dirTarget, { bigint: true });
+      await writeFile(join(dirTarget, "late-child.txt"), "keep-me", "utf8");
+      await assert.rejects(
+        () =>
+          createDisplacedBackupVerified({
+            destPath: dirTarget,
+            expectedIdentity: { dev: String(stEmpty.dev), ino: String(stEmpty.ino) },
+            expectedRev: formatRevision(stEmpty),
+            expectedKind: "directory",
+            requireEmptyDir: true,
+          }),
+        (err: NodeJS.ErrnoException) => err.code === "REVISION_MISMATCH",
+      );
+      assert.equal(await readFile(join(dirTarget, "late-child.txt"), "utf8"), "keep-me");
+
+      // Even if a backup dir somehow contains a child, disposeVerifiedBackup (using rmdir) refuses to delete it!
+      const nonEmptyBak = join(fx.wsDir, ".nonempty.fileport-bak-test");
+      await mkdir(nonEmptyBak);
+      await writeFile(join(nonEmptyBak, "keep.txt"), "safe", "utf8");
+      const nonEmptyBakSt = await lstat(nonEmptyBak, { bigint: true });
+      const disposedNonEmpty = await disposeVerifiedBackup({
+        backupPath: nonEmptyBak,
+        backupIdentity: { dev: String(nonEmptyBakSt.dev), ino: String(nonEmptyBakSt.ino) },
+        expectedRev: formatRevision(nonEmptyBakSt),
+        kind: "directory",
+      });
+      assert.equal(disposedNonEmpty.disposed, false);
+      assert.equal(await readFile(join(nonEmptyBak, "keep.txt"), "utf8"), "safe");
+
+      // 3. BLOCKER #4: verifyPublishedTreeManifestOnDestination rejects SAME-SIZED tampered bytes via SHA-256!
+      const srcShaDir = join(fx.wsDir, "sha-src");
+      const dstShaDir = join(fx.wsDir, "sha-dst");
+      await mkdir(srcShaDir, { recursive: true });
+      await writeFile(join(srcShaDir, "data.bin"), "AAAA", "utf8");
+      const copied = await restarted.fs.copyTreeSafe({
+        sourcePath: srcShaDir,
+        destPath: dstShaDir,
+        maxDepth: 8,
+        maxEntries: 100,
+        counter: { count: 0 },
+        shouldCancel: () => false,
+        strictComplete: true,
+      });
+      await writeFile(join(dstShaDir, "data.bin"), "BBBB", "utf8"); // Same size (4 bytes), wrong content!
+      await assert.rejects(
+        () => verifyPublishedTreeManifestOnDestination(copied.manifest, dstShaDir),
+        /SHA-256|mismatch/i,
+      );
+
+      // 4. MEDIUM #20: Missing configured read-only path blocks `createEntry` AT that exact missing path!
+      const reservedRo = join(fx.wsDir, "reserved-offline-ro");
+      await restarted.roots.reconcileConfiguredRoots(
+        HostSettingsSchema.parse({
+          preconfiguredRoots: [{ path: reservedRo, label: "Reserved RO", mode: "read" }],
+        }),
+      );
+      const blockedCreateAtReserved = await restarted.fs.createEntry({
+        session: s2.session,
+        parent: s2.initialDir.dir,
+        kind: "directory",
+        name: "reserved-offline-ro",
+        op: randomUUID(),
+      });
+      assert.equal(blockedCreateAtReserved.status, "conflict");
+      assert.equal(blockedCreateAtReserved.conflict?.code, "boundary_denied");
+      assert.equal(await stat(reservedRo).then(() => true, () => false), false);
+      await restarted.roots.reconcileConfiguredRoots(HostSettingsSchema.parse({ preconfiguredRoots: [] }));
+
+      // 5. HIGH #11: verifyPathDescendsFromRoot rejects sibling dir with distinct kernel identity!
+      const siblingA = join(fx.wsDir, "DirA");
+      const siblingB = join(fx.wsDir, "DirB");
+      await mkdir(siblingA);
+      await mkdir(siblingB);
+      await writeFile(join(siblingB, "leaf.txt"), "b", "utf8");
+      const idA = await lstat(siblingA, { bigint: true });
+      assert.equal(
+        await verifyPathDescendsFromRoot(siblingA, join(siblingB, "leaf.txt"), {
+          dev: String(idA.dev),
+          ino: String(idA.ino),
+        }),
+        false,
+      );
+      await writeFile(join(siblingA, "ok.txt"), "a", "utf8");
+      assert.equal(
+        await verifyPathDescendsFromRoot(siblingA, join(siblingA, "ok.txt"), {
+          dev: String(idA.dev),
+          ino: String(idA.ino),
+        }),
+        true,
+      );
+
+      // 6. HIGH #12: Windows owner SID parser & foreign owner SID rejection!
+      assert.equal(parseWindowsOwnerSid("S-1-5-21-100-200-300-1001\r\n"), "S-1-5-21-100-200-300-1001");
+      assert.throws(
+        () => assertWindowsOwnerSidMatches("S-1-5-21-999-888-777-500", "S-1-5-21-100-200-300-1001"),
+        OwnerOnlyPermissionError,
+      );
+
+      // 7. HIGH #14: makeConflict strictly bounds long messages <= 512 chars for schema compliance!
+      const longConflict = makeConflict({
+        code: "skipped_entry",
+        message: `Skipped ${"a".repeat(300)}, ${"b".repeat(300)}, ${"c".repeat(300)}`,
+        affectedNames: ["x".repeat(300)],
+        affectedCount: 3,
+      });
+      assert.ok(longConflict.message.length <= 512);
+      assert.ok(MutationConflictSchema.safeParse(longConflict).success);
+
+      // 8. MEDIUM #18: Legacy file-port-<hash> migration migrates unambiguous single store and preserves multiple stores!
+      const migRoot = await mkdtemp(join(tmpdir(), "fileport-mig-test-"));
+      try {
+        const legacy1 = join(migRoot, "file-port-0123456789ab");
+        const activeNew = join(migRoot, "file-port");
+        await mkdir(legacy1, { recursive: true, mode: 0o700 });
+        await writeFile(
+          join(legacy1, "host-instance-id.json"),
+          JSON.stringify({ version: 1, hostInstanceId: "f".repeat(64) }),
+          { mode: 0o600 },
+        );
+        const mig1 = await migrateLegacyPluginDataIfNeeded(activeNew, migRoot);
+        assert.equal(mig1.status, "migrated");
+        assert.ok(await stat(join(activeNew, "host-instance-id.json")).then(() => true, () => false));
+        assert.ok(await stat(join(activeNew, "migrated-from.json")).then(() => true, () => false));
+        // Legacy store preserved intact!
+        assert.ok(await stat(join(legacy1, "host-instance-id.json")).then(() => true, () => false));
+
+        // Multiple legacy stores -> preserve ALL untouched & write legacy-stores-notice.json!
+        const migRootMulti = await mkdtemp(join(tmpdir(), "fileport-mig-multi-"));
+        try {
+          const legA = join(migRootMulti, "file-port-aaaaaaaaaaaa");
+          const legB = join(migRootMulti, "file-port-bbbbbbbbbbbb");
+          const actMulti = join(migRootMulti, "file-port");
+          await mkdir(legA, { recursive: true, mode: 0o700 });
+          await mkdir(legB, { recursive: true, mode: 0o700 });
+          await writeFile(join(legA, "host-instance-id.json"), JSON.stringify({ version: 1, hostInstanceId: "a".repeat(64) }), { mode: 0o600 });
+          await writeFile(join(legB, "host-instance-id.json"), JSON.stringify({ version: 1, hostInstanceId: "b".repeat(64) }), { mode: 0o600 });
+          const migMulti = await migrateLegacyPluginDataIfNeeded(actMulti, migRootMulti);
+          assert.equal(migMulti.status, "multiple_preserved");
+          assert.equal(migMulti.candidates?.length, 2);
+          assert.ok(await stat(join(actMulti, "legacy-stores-notice.json")).then(() => true, () => false));
+        } finally {
+          await rm(migRootMulti, { recursive: true, force: true });
+        }
+      } finally {
+        await rm(migRoot, { recursive: true, force: true });
+      }
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await fx.cleanup();
   }
 });

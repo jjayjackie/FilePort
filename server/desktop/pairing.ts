@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { DesktopProof } from "../../shared/schemas";
 import {
   canonicalRequestHash,
+  ensurePrivateDir,
   hmacSha256Hex,
   KeyedMutex,
   randomCap,
@@ -115,6 +116,7 @@ export class DesktopPairingService {
   }
 
   private async loadInternal(): Promise<void> {
+    await ensurePrivateDir(this.dataDir);
     // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY on ENOENT).
     const raw = await readPrivateJson<unknown>(this.filePath);
     const now = Date.now();

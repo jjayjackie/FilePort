@@ -1016,3 +1016,137 @@ test("Round 3 desktop hardening: mapping controls SSH shell, nested mount detect
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Round 4 desktop: full OS mount topology detects nested local mount beneath SSHFS, unbound manual mapping rejected, and legacy v1 posix mapping downgrades to unknown", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fileport-r4-desktop-"));
+  const dataDir = join(root, "data");
+  const mountRoot = join(root, "sshfs-mnt");
+  const nestedLocalMount = join(mountRoot, "local-bind");
+  await mkdir(nestedLocalMount, { recursive: true });
+  await writeFile(join(mountRoot, "outer.txt"), "outer", "utf8");
+  await writeFile(join(nestedLocalMount, "shadowed.txt"), "shadowed", "utf8");
+
+  // 1. MEDIUM #21: Write a legacy v1 `mount-mappings.json` where v1 client had prefilled `remoteShellFlavor: "posix"`.
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(dataDir, "mount-mappings.json"),
+    JSON.stringify({
+      version: 1,
+      counter: 1,
+      revision: "rev-1-legacy",
+      mappings: [
+        {
+          id: "map-legacy-v1",
+          desktopHostId: "srv_L",
+          remoteHostId: "srv_R",
+          remoteHostLabel: "Remote R",
+          remotePrefix: "/srv",
+          remoteFlavor: "posix",
+          remoteShellFlavor: "posix",
+          localPrefix: mountRoot,
+          protocol: "sshfs",
+          mountIdentity: "mnt_outer",
+          sshHost: "srv.example.com",
+          sshUser: "alice",
+          sshPort: 22,
+          enabled: true,
+        },
+        {
+          id: "map-manual-unbound",
+          desktopHostId: "srv_L",
+          remoteHostId: "srv_R2",
+          remoteHostLabel: "Manual R2",
+          remotePrefix: "/srv",
+          remoteFlavor: "posix",
+          remoteShellFlavor: "unknown",
+          localPrefix: mountRoot,
+          protocol: "sshfs",
+          mountIdentity: null,
+          sshHost: "other-host.example.com",
+          sshUser: null,
+          sshPort: null,
+          enabled: true,
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => mountRoot,
+    mountDiscover: async () => [
+      {
+        mountId: "mnt_outer",
+        liveInstanceId: "linux-mnt-700",
+        protocol: "sshfs",
+        localMountpoint: mountRoot,
+        remoteUri: null,
+        remoteHost: "srv.example.com",
+        remoteUser: "alice",
+        remotePort: 22,
+        remotePrefix: "/srv",
+        mountRoot: "/",
+        fsType: "fuse.sshfs",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ],
+    // Full OS topology reveals an unrecognized local `tmpfs` mount underneath `mountRoot/local-bind`!
+    mountTopology: async () => [
+      { mountpoint: mountRoot, fsType: "fuse.sshfs", liveInstanceId: "linux-mnt-700" },
+      { mountpoint: nestedLocalMount, fsType: "tmpfs", liveInstanceId: "linux-mnt-701" },
+    ],
+    launchEnv: {
+      platform: "linux",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    },
+  });
+
+  try {
+    await svc.init();
+    const loaded = await svc.mappings.list();
+    const migrated = loaded.mappings.find((m) => m.id === "map-legacy-v1");
+    assert.equal(migrated?.remoteShellFlavor, "unknown", "Legacy v1 posix mapping must migrate to unconfirmed unknown");
+
+    // SSH terminal uses plain `ssh -t` (no `$SHELL` injection) until explicitly confirmed in v2!
+    const sshPreview = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/outer.txt",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(sshPreview.status, "matched");
+    assert.equal(sshPreview.sshCommandPreview?.includes("$SHELL"), false);
+
+    // 2. HIGH #13a: Full OS mount topology detects nested local `tmpfs` mount shadowing `/srv/local-bind/shadowed.txt`!
+    const shadowedRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/local-bind/shadowed.txt",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(shadowedRes.status, "mount_offline");
+
+    // 3. HIGH #13b: Manual mapping with `mountIdentity: null` and mismatched `sshHost` MUST be rejected!
+    const unboundRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_R2",
+      remoteHostName: "other-host.example.com",
+      remotePath: "/srv/outer.txt",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(unboundRes.status, "unavailable");
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});

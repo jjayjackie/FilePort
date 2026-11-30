@@ -137,17 +137,54 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
   return mounts;
 }
 
-/** Pure fallback parser for `net use` output (supports SSHFS-Win & mapped drives). */
+/**
+ * Pure fallback parser for `net use` output (supports SSHFS-Win & mapped drives, including UNC
+ * shares containing single spaces like `\\server\My Share`). Splits table columns on 2+ spaces
+ * and rejects ambiguous rows instead of truncating share names at the first space!
+ */
 export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
-  const rowRe = /^(OK|Disconnected|Unavailable)\s+([A-Z]:)?\s*(\\\\[^\s]+)/i;
   for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    const match = rowRe.exec(line);
-    if (!match) continue;
-    if (match[1].toLowerCase() !== "ok") continue;
-    const drive = match[2] ? `${match[2]}\\` : null;
-    const remotePath = match[3];
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split(/\s{2,}/);
+    if (cols.length < 2) continue;
+
+    // Columns are either:
+    //   ["OK", "Z:", "\\\\server\\My Share", "Microsoft Windows Network"]
+    //   ["OK", "\\\\server\\My Share", "Microsoft Windows Network"]
+    //   ["OK Z:", "\\\\server\\My Share", "Microsoft Windows Network"] (when single space separates status & drive)
+    let status = cols[0];
+    let drive: string | null = null;
+    let remoteCandidate: string | null = null;
+
+    const statusDrive = /^(OK|Disconnected|Unavailable)\s+([A-Z]:)$/i.exec(status);
+    if (statusDrive) {
+      status = statusDrive[1];
+      drive = `${statusDrive[2]}\\`;
+      remoteCandidate = cols[1] ?? null;
+    } else if (/^(OK|Disconnected|Unavailable)$/i.test(status)) {
+      if (cols[1] && /^[A-Z]:$/i.test(cols[1])) {
+        drive = `${cols[1]}\\`;
+        remoteCandidate = cols[2] ?? null;
+      } else {
+        remoteCandidate = cols[1] ?? null;
+      }
+    } else {
+      continue;
+    }
+
+    if (status.toLowerCase() !== "ok") continue;
+    if (!remoteCandidate || !remoteCandidate.startsWith("\\\\")) continue;
+
+    // Reject ambiguous rows where provider text merged into remoteCandidate without a multi-space column gap.
+    if (/\s+(Microsoft Windows Network|WinFsp\.Np|Web Client Network)$/i.test(remoteCandidate)) {
+      continue;
+    }
+
+    const remotePath = remoteCandidate.trimEnd();
+    if (!/^\\\\[^\\]+\\[^\\]+/.test(remotePath)) continue;
+
     const localMountpoint = drive ?? remotePath;
     const info = parseSshfsWinUnc(remotePath);
     const identityMaterial = `win32-netuse|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
