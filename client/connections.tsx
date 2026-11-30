@@ -168,7 +168,7 @@ export function QuickMountBindModal({
             });
             setEditingMappingId(null);
             setSelectedMount(single);
-            setLocalPrefix(single.localMountpoint);
+            setLocalPrefix(single.localMountpoint ?? "");
             setPrefixInput(inferred ?? remotePrefix ?? "/");
           } else {
             setEditingMappingId(null);

@@ -2,7 +2,6 @@ import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useHosts, useRpc, useSettings, useTabState, useTranslation, useWorkspace } from "@getpaseo/plugin/client";
 import {
   copyText,
-  FlatList,
   Icon,
   Loading,
   Markdown,
@@ -659,23 +658,64 @@ export function FilePortPanel({
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
 
-  // View preferences
-  const [showHidden, setShowHidden] = useState(tabState.showHidden ?? false);
-  const [sortField, setSortField] = useState<SortField>(tabState.sortField ?? "name");
-  const [sortDirection, setSortDirection] = useState<SortDirection>(tabState.sortDirection ?? "asc");
+  // View preferences (initialize directly from devicePrefs if already ready; live-sync Settings changes!)
+  const [showHidden, setShowHidden] = useState(
+    () => tabState.showHidden ?? (prefsReady ? prefShowHidden : false),
+  );
+  const [sortField, setSortField] = useState<SortField>(
+    () => tabState.sortField ?? (prefsReady ? prefSortField : "name"),
+  );
+  const [sortDirection, setSortDirection] = useState<SortDirection>(
+    () => tabState.sortDirection ?? (prefsReady ? prefSortDirection : "asc"),
+  );
   const userToggledViewRef = useRef(
     tabState.showHidden !== undefined || tabState.sortField !== undefined || tabState.sortDirection !== undefined,
   );
+  const prevPrefsSnapshotRef = useRef<{
+    showHidden: boolean;
+    sortField: SortField;
+    sortDirection: SortDirection;
+  } | null>(
+    prefsReady ? { showHidden: prefShowHidden, sortField: prefSortField, sortDirection: prefSortDirection } : null,
+  );
 
   useEffect(() => {
-    if (!prefsReady || userToggledViewRef.current) return;
-    setShowHidden(prefShowHidden);
-    setSortField(prefSortField);
-    setSortDirection(prefSortDirection);
+    if (!prefsReady) return;
+    const prev = prevPrefsSnapshotRef.current;
+    prevPrefsSnapshotRef.current = {
+      showHidden: prefShowHidden,
+      sortField: prefSortField,
+      sortDirection: prefSortDirection,
+    };
+    if (!prev) {
+      if (!userToggledViewRef.current) {
+        setShowHidden(prefShowHidden);
+        setSortField(prefSortField);
+        setSortDirection(prefSortDirection);
+      }
+      return;
+    }
+    // If the user explicitly changed Settings while this panel is open, honor the new preference immediately!
+    if (prev.showHidden !== prefShowHidden) {
+      userToggledViewRef.current = false;
+      setShowHidden(prefShowHidden);
+    }
+    if (prev.sortField !== prefSortField) {
+      userToggledViewRef.current = false;
+      setSortField(prefSortField);
+    }
+    if (prev.sortDirection !== prefSortDirection) {
+      userToggledViewRef.current = false;
+      setSortDirection(prefSortDirection);
+    }
   }, [prefShowHidden, prefSortDirection, prefSortField, prefsReady]);
 
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+
+  const viewQueryRef = useRef({ showHidden, sortField, sortDirection, filterText });
+  viewQueryRef.current = { showHidden, sortField, sortDirection, filterText };
+  const loadedViewSigRef = useRef<string | null>(null);
 
   // Selection, inline editing, compare source & inspector
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(null);
@@ -789,6 +829,14 @@ export function FilePortPanel({
       options: { pushHistory?: boolean; cursor?: string; append?: boolean; bypassCache?: boolean } = {},
     ) => {
       const gen = ++loadGenRef.current;
+      const {
+        showHidden: reqHidden,
+        sortField: reqSort,
+        sortDirection: reqDirection,
+        filterText: reqFilterRaw,
+      } = viewQueryRef.current;
+      const reqFilter = reqFilterRaw.trim();
+      const reqSig = `${reqHidden}|${reqSort}|${reqDirection}|${reqFilter}`;
       setLoading(true);
       setErrorMsg(null);
       try {
@@ -797,10 +845,10 @@ export function FilePortPanel({
           dir: dirCap,
           cursor: options.cursor,
           limit: 120,
-          hidden: showHidden,
-          sort: sortField,
-          direction: sortDirection,
-          filter: filterText.trim() || undefined,
+          hidden: reqHidden,
+          sort: reqSort,
+          direction: reqDirection,
+          filter: reqFilter || undefined,
           bypassCache: options.bypassCache,
         });
         if (!mountedRef.current || gen !== loadGenRef.current || sess !== activeSessionRef.current) {
@@ -809,6 +857,7 @@ export function FilePortPanel({
         const prevDirPath = currentDirPathRef.current;
         currentDirPathRef.current = res.directory.displayPath;
         currentDirCapRef.current = res.directory.dir;
+        loadedViewSigRef.current = reqSig;
         setCurrentDir(res.directory);
         setEntries((prev) => (options.append ? [...prev, ...res.items] : res.items));
         setNextCursor(res.nextCursor);
@@ -833,9 +882,9 @@ export function FilePortPanel({
             ? {
                 version: 1,
                 currentPath: res.directory.displayPath,
-                showHidden,
-                sortField,
-                sortDirection,
+                showHidden: reqHidden,
+                sortField: reqSort,
+                sortDirection: reqDirection,
               }
             : {
                 version: 1,
@@ -863,15 +912,13 @@ export function FilePortPanel({
     },
     [
       callDirList,
-      filterText,
       historyIndex,
       recordRecentPath,
       setTabState,
-      showHidden,
-      sortDirection,
-      sortField,
     ],
   );
+  const loadDirectoryRef = useRef(loadDirectory);
+  loadDirectoryRef.current = loadDirectory;
 
   // Refresh a specific expanded child branch OR root directory after a mutation
   const refreshBranchOrRoot = useCallback(
@@ -975,6 +1022,7 @@ export function FilePortPanel({
   useEffect(() => {
     let active = true;
     loadGenRef.current += 1;
+    loadedViewSigRef.current = null;
     setLoading(true);
     setErrorMsg(null);
     setSelectedEntry(null);
@@ -1011,7 +1059,7 @@ export function FilePortPanel({
           }
         }
         if (!active) return;
-        await loadDirectory(opened.session, initialCap, { pushHistory: true });
+        await loadDirectoryRef.current(opened.session, initialCap, { pushHistory: true });
       } catch (error) {
         if (!active) return;
         setErrorMsg(error instanceof Error ? error.message : String(error));
@@ -1026,14 +1074,16 @@ export function FilePortPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [host.id, workspaceId, workspaceDir]);
 
-  // Reload current directory & collapse stale expansions when filters/sort change.
+  // Reload current directory & collapse stale expansions whenever view preferences/filters diverge
+  // from what was last loaded (including async devicePrefs resolving mid-sessionOpen!).
   const currentDirCap = currentDir?.dir ?? null;
+  const desiredViewSig = `${showHidden}|${sortField}|${sortDirection}|${filterText.trim()}`;
   useEffect(() => {
     if (!sessionId || !currentDirCap) return;
+    if (loadedViewSigRef.current === desiredViewSig) return;
     setExpandedDirs({});
     void loadDirectory(sessionId, currentDirCap, { pushHistory: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showHidden, sortField, sortDirection, filterText]);
+  }, [currentDirCap, desiredViewSig, loadDirectory, sessionId]);
 
   // Inspect & preview selected entry when wide inspector pane is visible.
   useEffect(() => {
@@ -2060,6 +2110,20 @@ export function FilePortPanel({
     setSearchMeta((m) => ({ ...m, running: false }));
   }, [callJobCancel]);
 
+  const resetSearchState = useCallback(
+    (closeBar: boolean) => {
+      cancelActiveSearch();
+      setSearchQuery("");
+      setSearchHits([]);
+      setSearchNextCursor(null);
+      setSearchMeta({ running: false, scanned: 0, truncated: false });
+      if (closeBar) {
+        setSearchOpen(false);
+      }
+    },
+    [cancelActiveSearch],
+  );
+
   useEffect(() => {
     return () => {
       const active = activeSearchJobRef.current;
@@ -2296,6 +2360,7 @@ export function FilePortPanel({
         setToolbarMenuOpen(false);
         setRenamingNode(null);
         setInlineCreate(null);
+        setFilterText("");
         setFilterOpen(false);
       },
     });
@@ -2753,7 +2818,7 @@ export function FilePortPanel({
     <View
       ref={containerRef as never}
       onLayout={onPanelLayout}
-      style={{ flex: 1, backgroundColor: c.surface0, position: "relative" }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0, position: "relative" }}
     >
       {/* Compact VS Code-style Explorer Toolbar */}
       <View
@@ -2866,8 +2931,11 @@ export function FilePortPanel({
             compact
             variant={searchOpen ? "primary" : "ghost"}
             onPress={() => {
-              if (searchOpen) cancelActiveSearch();
-              setSearchOpen((v) => !v);
+              if (searchOpen) {
+                resetSearchState(true);
+              } else {
+                setSearchOpen(true);
+              }
             }}
           />
           <Button
@@ -3061,7 +3129,7 @@ export function FilePortPanel({
                   : t("common.searchDone", { scanned: searchMeta.scanned, found: searchHits.length })}
                 {searchMeta.truncated ? ` · ${t("common.searchTruncated")}` : ""}
               </Text>
-              <Pressable onPress={() => { cancelActiveSearch(); setSearchHits([]); setSearchNextCursor(null); setSearchMeta({ running: false, scanned: 0, truncated: false }); }}>
+              <Pressable onPress={() => resetSearchState(false)}>
                 <Text style={[tx.muted, { color: c.accent }]}>{t("common.clearSearch")}</Text>
               </Pressable>
             </View>
@@ -3070,8 +3138,8 @@ export function FilePortPanel({
       ) : null}
 
       {/* Main tree + optional wide inspector */}
-      <View style={{ flex: 1, flexDirection: "row" }}>
-        <View ref={treeBgRef as never} style={{ flex: 1 }}>
+      <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+        <View ref={treeBgRef as never} style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
           {errorMsg ? (
             <View style={{ padding: 10 }}>
               <Banner
@@ -3085,18 +3153,10 @@ export function FilePortPanel({
           ) : null}
 
           {searchOpen && (searchHits.length > 0 || searchMeta.running) ? (
-            <FlatList
-              data={searchHits}
-              keyExtractor={(hit) => `${hit.entry.id}-${hit.relativePath}`}
-              ListFooterComponent={
-                searchNextCursor ? (
-                  <View style={{ padding: 10, alignItems: "center" }}>
-                    <Button theme={theme} label={t("common.loadMore")} compact onPress={() => void handleLoadMoreSearchHits()} />
-                  </View>
-                ) : null
-              }
-              renderItem={({ item: hit }) => (
+            <ScrollView key="search-results-scroll" style={{ flex: 1 }}>
+              {searchHits.map((hit) => (
                 <TreeRow
+                  key={`${hit.entry.id}-${hit.relativePath}`}
                   entry={hit.entry}
                   depth={0}
                   isFolderLike={isFolderLikeEntry(hit.entry)}
@@ -3156,163 +3216,167 @@ export function FilePortPanel({
                       : undefined
                   }
                 />
-              )}
-            />
+              ))}
+              {searchNextCursor ? (
+                <View style={{ padding: 10, alignItems: "center" }}>
+                  <Button theme={theme} label={t("common.loadMore")} compact onPress={() => void handleLoadMoreSearchHits()} />
+                </View>
+              ) : null}
+            </ScrollView>
           ) : loading && entries.length === 0 ? (
             <Loading />
           ) : (
-            <FlatList
-              data={visibleNodes}
-              keyExtractor={(node) => node.key}
-              ListHeaderComponent={
-                currentDir?.canGoUp ? (
-                  <UpDropRow
-                    label={t("nav.upRow")}
-                    lockedLabel={t("nav.lockedBadge")}
-                    locked={currentDir.upBoundaryReason === "grant_boundary"}
-                    compact={layout.compact}
-                    dropHovered={hoveredDropDir?.id === PARENT_DROP_TARGET_ID}
-                    theme={theme}
-                    onPress={() => void handleGoUp()}
-                    onDragHoverChange={currentDir.mode === "write" ? setHoveredParentTarget : undefined}
-                    canAcceptInternalDrop={() => Boolean(currentDir.canGoUp && currentDir.mode === "write")}
-                  />
-                ) : null
-              }
-              ListEmptyComponent={
+            <ScrollView key="directory-tree-scroll" style={{ flex: 1 }}>
+              {currentDir?.canGoUp ? (
+                <UpDropRow
+                  label={t("nav.upRow")}
+                  lockedLabel={t("nav.lockedBadge")}
+                  locked={currentDir.upBoundaryReason === "grant_boundary"}
+                  compact={layout.compact}
+                  dropHovered={hoveredDropDir?.id === PARENT_DROP_TARGET_ID}
+                  theme={theme}
+                  onPress={() => void handleGoUp()}
+                  onDragHoverChange={currentDir.mode === "write" ? setHoveredParentTarget : undefined}
+                  canAcceptInternalDrop={() => Boolean(currentDir.canGoUp && currentDir.mode === "write")}
+                />
+              ) : null}
+              {visibleNodes.length === 0 ? (
                 <View style={{ padding: 24, alignItems: "center", gap: 6 }}>
                   <Icon name="FolderOpen" size={24} color={c.foregroundMuted} />
                   <Text style={tx.muted}>{filterText.trim() ? t("common.noMatches") : t("common.emptyDir")}</Text>
                 </View>
-              }
-              ListFooterComponent={
-                nextCursor && sessionId && currentDir ? (
-                  <View style={{ padding: 10, alignItems: "center" }}>
-                    <Button
-                      theme={theme}
-                      label={t("common.loadMore")}
-                      compact
-                      busy={loading}
-                      onPress={() =>
-                        void loadDirectory(sessionId, currentDir.dir, {
-                          cursor: nextCursor,
-                          append: true,
-                          pushHistory: false,
-                        })
-                      }
-                    />
-                  </View>
-                ) : null
-              }
-              renderItem={({ item: node }) => {
-                if (node.kind === "loading") {
+              ) : (
+                visibleNodes.map((node) => {
+                  if (node.kind === "loading") {
+                    return (
+                      <View
+                        key={node.key}
+                        style={{
+                          height: 24,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingLeft: 18 + node.depth * 14,
+                        }}
+                      >
+                        <Text style={tx.muted}>{t("common.loading")}</Text>
+                      </View>
+                    );
+                  }
+                  if (node.kind === "inline-create") {
+                    return (
+                      <InlineNameRow
+                        key={node.key}
+                        depth={node.depth}
+                        icon={node.createKind === "directory" ? "FolderPlus" : "FilePlus"}
+                        initialValue=""
+                        placeholder={t("dialogs.namePlaceholder")}
+                        theme={theme}
+                        onCommit={(name) =>
+                          void handleCreateEntry(node.createKind, node.parentCap, node.parentPath, name)
+                        }
+                        onCancel={() => setInlineCreate(null)}
+                      />
+                    );
+                  }
+                  if (renamingNode && renamingNode.entry.id === node.entry.id) {
+                    return (
+                      <InlineNameRow
+                        key={`rename:${node.key}`}
+                        depth={node.depth}
+                        icon={entryIconName(node.entry, node.isExpanded)}
+                        initialValue={node.entry.name}
+                        placeholder={t("dialogs.namePlaceholder")}
+                        theme={theme}
+                        onCommit={(newName) => void handleRenameEntry(node.entry, node.parentPath, newName)}
+                        onCancel={() => setRenamingNode(null)}
+                      />
+                    );
+                  }
                   return (
-                    <View
-                      style={{
-                        height: 24,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        paddingLeft: 18 + node.depth * 14,
+                    <TreeRow
+                      key={node.key}
+                      entry={node.entry}
+                      depth={node.depth}
+                      isFolderLike={node.isFolderLike}
+                      isExpanded={node.isExpanded}
+                      selected={selectedEntry?.id === node.entry.id}
+                      dropHovered={hoveredDropDir?.id === node.entry.id}
+                      compact={layout.compact}
+                      showColumns={showColumns}
+                      theme={theme}
+                      menuButtonLabel={t("menu.title")}
+                      linkKindLabel={node.entry.linkTargetKind ? t(linkKindLabelKey(node.entry.linkTargetKind)) : undefined}
+                      onSelect={() => {
+                        setSelectedEntry(node.entry);
+                        setSelectedParentPath(node.parentPath);
+                        setSelectedParentCap(node.parentCap);
                       }}
-                    >
-                      <Text style={tx.muted}>{t("common.loading")}</Text>
-                    </View>
-                  );
-                }
-                if (node.kind === "inline-create") {
-                  return (
-                    <InlineNameRow
-                      depth={node.depth}
-                      icon={node.createKind === "directory" ? "FolderPlus" : "FilePlus"}
-                      initialValue=""
-                      placeholder={t("dialogs.namePlaceholder")}
-                      theme={theme}
-                      onCommit={(name) =>
-                        void handleCreateEntry(node.createKind, node.parentCap, node.parentPath, name)
+                      onToggleExpand={node.isFolderLike ? () => void toggleExpandDir(node.entry) : undefined}
+                      onActivate={() => {
+                        if (node.isFolderLike && sessionId) {
+                          void loadDirectory(sessionId, node.entry.id);
+                        } else {
+                          openFileDirectly(node.entry);
+                        }
+                      }}
+                      onOpenMenuAt={(coords) => {
+                        setToolbarMenuOpen(false);
+                        const anchor = coords
+                          ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
+                          : { x: Math.min(120, Math.round(panelWidth * 0.35)), y: 120 };
+                        setFloatingMenu({
+                          anchor,
+                          target: node.entry,
+                          parentPath: node.parentPath,
+                          parentCap: node.parentCap,
+                        });
+                      }}
+                      onDragHoverChange={
+                        node.isFolderLike
+                          ? (hovered) => setHoveredFolderTarget(node.entry, hovered)
+                          : undefined
                       }
-                      onCancel={() => setInlineCreate(null)}
+                      getDragPayload={
+                        sessionId
+                          ? () => ({
+                              sourceHostId: host.id,
+                              sourceHostLabel: host.label,
+                              sourceWorkspaceId: workspaceId,
+                              sourceSession: sessionId,
+                              sourceParentPath: node.parentPath,
+                              entries: [node.entry],
+                            })
+                          : undefined
+                      }
+                      canAcceptInternalDrop={
+                        node.isFolderLike
+                          ? (payload) =>
+                              currentDir?.mode === "write" &&
+                              canDropInternalPayload(payload, host.id, node.entry.displayPath)
+                          : undefined
+                      }
                     />
                   );
-                }
-                if (renamingNode && renamingNode.entry.id === node.entry.id) {
-                  return (
-                    <InlineNameRow
-                      depth={node.depth}
-                      icon={entryIconName(node.entry, node.isExpanded)}
-                      initialValue={node.entry.name}
-                      placeholder={t("dialogs.namePlaceholder")}
-                      theme={theme}
-                      onCommit={(newName) => void handleRenameEntry(node.entry, node.parentPath, newName)}
-                      onCancel={() => setRenamingNode(null)}
-                    />
-                  );
-                }
-                return (
-                  <TreeRow
-                    entry={node.entry}
-                    depth={node.depth}
-                    isFolderLike={node.isFolderLike}
-                    isExpanded={node.isExpanded}
-                    selected={selectedEntry?.id === node.entry.id}
-                    dropHovered={hoveredDropDir?.id === node.entry.id}
-                    compact={layout.compact}
-                    showColumns={showColumns}
+                })
+              )}
+              {nextCursor && sessionId && currentDir ? (
+                <View style={{ padding: 10, alignItems: "center" }}>
+                  <Button
                     theme={theme}
-                    menuButtonLabel={t("menu.title")}
-                    linkKindLabel={node.entry.linkTargetKind ? t(linkKindLabelKey(node.entry.linkTargetKind)) : undefined}
-                    onSelect={() => {
-                      setSelectedEntry(node.entry);
-                      setSelectedParentPath(node.parentPath);
-                      setSelectedParentCap(node.parentCap);
-                    }}
-                    onToggleExpand={node.isFolderLike ? () => void toggleExpandDir(node.entry) : undefined}
-                    onActivate={() => {
-                      if (node.isFolderLike && sessionId) {
-                        void loadDirectory(sessionId, node.entry.id);
-                      } else {
-                        openFileDirectly(node.entry);
-                      }
-                    }}
-                    onOpenMenuAt={(coords) => {
-                      setToolbarMenuOpen(false);
-                      const anchor = coords
-                        ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
-                        : { x: Math.min(120, Math.round(panelWidth * 0.35)), y: 120 };
-                      setFloatingMenu({
-                        anchor,
-                        target: node.entry,
-                        parentPath: node.parentPath,
-                        parentCap: node.parentCap,
-                      });
-                    }}
-                    onDragHoverChange={
-                      node.isFolderLike
-                        ? (hovered) => setHoveredFolderTarget(node.entry, hovered)
-                        : undefined
-                    }
-                    getDragPayload={
-                      sessionId
-                        ? () => ({
-                            sourceHostId: host.id,
-                            sourceHostLabel: host.label,
-                            sourceWorkspaceId: workspaceId,
-                            sourceSession: sessionId,
-                            sourceParentPath: node.parentPath,
-                            entries: [node.entry],
-                          })
-                        : undefined
-                    }
-                    canAcceptInternalDrop={
-                      node.isFolderLike
-                        ? (payload) =>
-                            currentDir?.mode === "write" &&
-                            canDropInternalPayload(payload, host.id, node.entry.displayPath)
-                        : undefined
+                    label={t("common.loadMore")}
+                    compact
+                    busy={loading}
+                    onPress={() =>
+                      void loadDirectory(sessionId, currentDir.dir, {
+                        cursor: nextCursor,
+                        append: true,
+                        pushHistory: false,
+                      })
                     }
                   />
-                );
-              }}
-            />
+                </View>
+              ) : null}
+            </ScrollView>
           )}
         </View>
 
@@ -3321,6 +3385,7 @@ export function FilePortPanel({
           <View
             style={{
               width: 300,
+              minHeight: 0,
               borderLeftWidth: 1,
               borderLeftColor: c.border,
               backgroundColor: c.surface1,
