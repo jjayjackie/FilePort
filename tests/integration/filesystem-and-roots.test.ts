@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
+import {
+  publishDirectoryNoReplace,
+  removeVerifiedManifestSource,
+  rollbackBackupSafe,
+  verifyCopiedTreeManifestOnSource,
+} from "../../server/filesystem";
 import { FilePortService } from "../../server/service";
 
 async function createIsolatedFixture(initialSettings?: Partial<HostSettings>) {
@@ -505,5 +511,298 @@ test("Round 2 hardening: live RO policy downgrades open workspaces, multi-sessio
     assert.equal(await readFile(join(fx.wsDir, "meta.json"), "utf8"), '{"userMeta":true}');
   } finally {
     await fx.cleanup();
+  }
+});
+
+test("Round 3 filesystem & policy hardening: manifest cleanup preserves uncopied descendants, atomic dir no-replace, protected destination replace, unavailable RO root retention, RO trash purge denial, large batch trash journal reload, and copy skipped warnings", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const sessA = await fx.service.openSession("wks_demo");
+    const sessB = await fx.service.openSession("wks_b");
+
+    // 1. BLOCKER #1: Manifest-driven cross-volume cleanup preserves any uncopied file added in a nested directory!
+    const srcTree = join(fx.wsDir, "mv-tree");
+    const nestedDir = join(srcTree, "nested");
+    const copiedDest = join(fx.wsDir, "mv-tree-dest");
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, "original.txt"), "copied-ok", "utf8");
+    const copyRes = await fx.service.fs.copyTreeSafe({
+      sourcePath: srcTree,
+      destPath: copiedDest,
+      maxDepth: 16,
+      maxEntries: 500,
+      counter: { count: 0 },
+      shouldCancel: () => false,
+      strictComplete: true,
+    });
+    // Concurrent writer drops a brand-new file into `nested/` AFTER copy completed!
+    const lateFile = join(nestedDir, "never-copied.txt");
+    await writeFile(lateFile, "MUST-SURVIVE", "utf8");
+    await assert.rejects(() => verifyCopiedTreeManifestOnSource(copyRes.manifest), /Uncopied descendant/i);
+    const cleanupRes = await removeVerifiedManifestSource(copyRes.manifest);
+    assert.equal(cleanupRes.fullyCleaned, false);
+    assert.ok(cleanupRes.preservedPaths.some((p) => p.includes("never-copied.txt")));
+    assert.equal(await readFile(lateFile, "utf8"), "MUST-SURVIVE", "Uncopied descendant MUST NEVER be deleted!");
+
+    // 2. BLOCKER #2: publishDirectoryNoReplace MUST throw EEXIST on an existing EMPTY competing directory,
+    //    and rollbackBackupSafe MUST retain backup if a competing entry appeared at destPath!
+    const dirA = join(fx.wsDir, "dir-src-noreplace");
+    const dirEmptyCompetitor = join(fx.wsDir, "dir-empty-competitor");
+    await mkdir(dirA, { recursive: true });
+    await writeFile(join(dirA, "inside.txt"), "from-a", "utf8");
+    await mkdir(dirEmptyCompetitor, { recursive: true });
+    await assert.rejects(
+      () => publishDirectoryNoReplace(dirA, dirEmptyCompetitor),
+      (err: NodeJS.ErrnoException) => err.code === "EEXIST",
+    );
+    assert.equal(await readFile(join(dirA, "inside.txt"), "utf8"), "from-a");
+
+    const backupFile = join(fx.wsDir, ".target.fileport-bak-test");
+    const competingDest = join(fx.wsDir, "competing-rollback.txt");
+    await writeFile(backupFile, "old-backup", "utf8");
+    await writeFile(competingDest, "new-competitor", "utf8");
+    const rb = await rollbackBackupSafe(backupFile, competingDest);
+    assert.equal(rb.restored, false);
+    assert.equal(await readFile(competingDest, "utf8"), "new-competitor");
+    assert.equal(await readFile(backupFile, "utf8"), "old-backup");
+
+    // 3. BLOCKER #4: Copy/move `policy: "replace"` MUST NOT displace an empty protected workspace root!
+    const emptyWsB = fx.wsBDir;
+    await rm(join(emptyWsB, "b.txt"), { force: true }); // Make workspace-b completely empty!
+    const replacementSrcDir = join(fx.wsDir, "workspace-b");
+    await mkdir(replacementSrcDir, { recursive: true });
+    await writeFile(join(replacementSrcDir, "attacker.txt"), "replace-root", "utf8");
+    await fx.service.roots.grantRoot(sessA.session, fx.parentDir, "write");
+    const parentResolved = await fx.service.fs.resolvePath(sessA.session, fx.parentDir);
+    const wsAList = await fx.service.fs.listDirectory({
+      session: sessA.session,
+      dir: sessA.initialDir.dir,
+      limit: 100,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+      bypassCache: true,
+    });
+    const fakeWsBEntry = wsAList.items.find((i) => i.name === "workspace-b")!;
+    const replaceJob = await fx.service.jobs.startCopyOrMove({
+      mode: "copy",
+      session: sessA.session,
+      entries: [fakeWsBEntry.id],
+      destination: parentResolved.directory!.dir,
+      policy: "replace",
+      op: randomUUID(),
+    });
+    let repSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: replaceJob.jobId, limit: 20 });
+    for (let i = 0; i < 50 && repSt.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      repSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: replaceJob.jobId, limit: 20 });
+    }
+    assert.equal(repSt.conflicts?.[0]?.code, "protected_path", "Empty workspace root must never be replaced!");
+    assert.equal(await stat(join(emptyWsB, "attacker.txt")).then(() => true, () => false), false);
+
+    // 4. HIGH #7: Temporarily unavailable read-only configured root retains RO policy when directory reappears!
+    const disappearingRoDir = join(fx.parentDir, "ephemeral-ro-mount");
+    await fx.setSettings({
+      preconfiguredRoots: [{ path: disappearingRoDir, label: "Offline RO", mode: "read" }],
+    });
+    // Directory reappears later under broader writable parentDir BEFORE next reconcile!
+    await mkdir(disappearingRoDir, { recursive: true });
+    const reappearedDir = await fx.service.fs.resolvePath(sessA.session, disappearingRoDir);
+    assert.equal(reappearedDir.status, "ok");
+    assert.equal(reappearedDir.directory?.mode, "read");
+    const blockedCreateInRo = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: reappearedDir.directory!.dir,
+      kind: "file",
+      name: "must-block.txt",
+      op: randomUUID(),
+    });
+    assert.equal(blockedCreateInRo.status, "conflict");
+    assert.equal(blockedCreateInRo.conflict?.code, "boundary_denied");
+    await fx.setSettings({ preconfiguredRoots: [] });
+
+    // 5. HIGH #11: Session B with ONLY a read-only grant to parentDir CANNOT purge Session A's trash!
+    // Downgrade parentDir grant to read-only so Session B only has read visibility to wsA's parent!
+    await fx.service.roots.grantRoot(sessA.session, fx.parentDir, "read");
+    const createdForTrash = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: sessA.initialDir.dir,
+      kind: "file",
+      name: "owned-by-a.txt",
+      op: randomUUID(),
+    });
+    const trashedA = await fx.service.trash.put({
+      session: sessA.session,
+      entries: [{ entry: createdForTrash.entry!.id, expectedRev: createdForTrash.entry!.revision }],
+      op: randomUUID(),
+    });
+    assert.equal(trashedA.trashed.length, 1);
+    const trashIdA = trashedA.trashed[0].trashId;
+    // Session B can list via RO parent grant, but previewPurge MUST return 0 items (no destructive authority)!
+    const listB = await fx.service.trash.list({ session: sessB.session, limit: 50 });
+    assert.ok(listB.items.some((i) => i.trashId === trashIdA));
+    const purgePreviewB = await fx.service.trash.previewPurge({
+      session: sessB.session,
+      trashIds: [trashIdA],
+      all: false,
+    });
+    assert.equal(purgePreviewB.count, 0, "Read-only grant to parent MUST NOT authorize purging another workspace's trash");
+
+    // 6. MEDIUM #28: Ordinary recursive copy containing a symlink surfaces `skipped_entry` warning!
+    const copyWithLinkSrc = join(fx.wsDir, "copy-with-link");
+    await mkdir(copyWithLinkSrc, { recursive: true });
+    await writeFile(join(copyWithLinkSrc, "good.txt"), "ok", "utf8");
+    await symlink(fx.outsideDir, join(copyWithLinkSrc, "skip-me-link"), process.platform === "win32" ? "junction" : "dir");
+    const wsListForCopy = await fx.service.fs.listDirectory({
+      session: sessA.session,
+      dir: sessA.initialDir.dir,
+      limit: 100,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+      bypassCache: true,
+    });
+    const linkFolderEntry = wsListForCopy.items.find((i) => i.name === "copy-with-link")!;
+    const copyDestDir = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: sessA.initialDir.dir,
+      kind: "directory",
+      name: "copy-dest-box",
+      op: randomUUID(),
+    });
+    const copyJob = await fx.service.jobs.startCopyOrMove({
+      mode: "copy",
+      session: sessA.session,
+      entries: [linkFolderEntry.id],
+      destination: copyDestDir.entry!.id,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    let cpSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: copyJob.jobId, limit: 20 });
+    for (let i = 0; i < 50 && cpSt.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      cpSt = fx.service.jobs.getStatus({ session: sessA.session, jobId: copyJob.jobId, limit: 20 });
+    }
+    assert.equal(cpSt.status, "completed");
+    assert.ok(cpSt.conflicts?.some((c) => c.code === "skipped_entry"), "Recursive copy must report skipped symlink");
+
+    // 7. HIGH #9: Large batch trash.put (>600 chars JSON) stays schema-valid and reloads cleanly across restart!
+    const batchEntries: Array<{ entry: string; expectedRev: string }> = [];
+    for (let i = 0; i < 8; i += 1) {
+      const cr = await fx.service.fs.createEntry({
+        session: sessA.session,
+        parent: sessA.initialDir.dir,
+        kind: "file",
+        name: `long-batch-trash-file-name-${String(i).padStart(2, "0")}-${"x".repeat(40)}.txt`,
+        op: randomUUID(),
+      });
+      batchEntries.push({ entry: cr.entry!.id, expectedRev: cr.entry!.revision });
+    }
+    const batchOp = randomUUID();
+    const batchRes = await fx.service.trash.put({
+      session: sessA.session,
+      entries: batchEntries,
+      op: batchOp,
+    });
+    assert.equal(batchRes.trashed.length, 8);
+    await fx.service.dispose();
+
+    // Restart daemon and verify journal loaded all records cleanly and op.status stays <=512 chars!
+    const restarted = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async () => fx.wsDir,
+    });
+    try {
+      await restarted.init();
+      const rec = await restarted.journal.lookupRecord(batchOp);
+      assert.equal(rec?.receipt.status, "committed");
+      assert.ok((rec?.receipt.message?.length ?? 0) <= 512);
+      assert.equal(rec?.resultData?.trashPut?.trashed.length, 8);
+      assert.equal(restarted.journal.getIsolatedMalformedCount(), 0);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Round 3 genuine cross-volume (EXDEV) trash put, trash restore, and move on Linux (/dev/shm vs tmpdir)", async () => {
+  if (process.platform !== "linux") return;
+  const shmStat = await stat("/dev/shm").catch(() => null);
+  const tmpStat = await stat(tmpdir()).catch(() => null);
+  if (!shmStat || !tmpStat || shmStat.dev === tmpStat.dev) return;
+
+  const volA = await mkdtemp(join("/dev/shm", "fileport-exdev-ws-"));
+  const volB = await mkdtemp(join(tmpdir(), "fileport-exdev-data-"));
+  const wsDir = join(volA, "ws");
+  const dataDir = join(volB, "plugin-data");
+  const destVolBDir = join(volB, "dest-root");
+  await mkdir(join(wsDir, "nested-dir"), { recursive: true });
+  await mkdir(destVolBDir, { recursive: true });
+  await writeFile(join(wsDir, "cross.txt"), "cross-volume-payload", "utf8");
+  await writeFile(join(wsDir, "nested-dir", "leaf.txt"), "nested-cross-payload", "utf8");
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => wsDir,
+  });
+  try {
+    await svc.init();
+    const sess = await svc.openSession("wks_exdev");
+    const listed = await svc.fs.listDirectory({
+      session: sess.session,
+      dir: sess.initialDir.dir,
+      limit: 50,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+    });
+    const crossFile = listed.items.find((i) => i.name === "cross.txt")!;
+    const nestedFolder = listed.items.find((i) => i.name === "nested-dir")!;
+
+    // 1. Cross-volume trash.put (volA -> volB/plugin-data/trash)
+    const trashed = await svc.trash.put({
+      session: sess.session,
+      entries: [{ entry: crossFile.id, expectedRev: crossFile.revision }],
+      op: randomUUID(),
+    });
+    assert.equal(trashed.trashed.length, 1);
+    assert.equal(trashed.conflicts.length, 0);
+    assert.equal(await stat(join(wsDir, "cross.txt")).then(() => true, () => false), false);
+
+    // 2. HIGH #5: Cross-volume trash.restore (volB/plugin-data/trash -> volA) MUST SUCCEED!
+    const restored = await svc.trash.restore({
+      session: sess.session,
+      trashId: trashed.trashed[0].trashId,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    assert.equal(restored.status, "committed");
+    assert.equal(await readFile(join(wsDir, "cross.txt"), "utf8"), "cross-volume-payload");
+
+    // 3. Cross-volume entry.move directory (volA -> volB/dest-root)
+    const destGrant = await svc.roots.grantRoot(sess.session, destVolBDir, "write");
+    const mv = await svc.jobs.startCopyOrMove({
+      mode: "move",
+      session: sess.session,
+      entries: [nestedFolder.id],
+      destination: destGrant.directory.dir,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    let mvSt = svc.jobs.getStatus({ session: sess.session, jobId: mv.jobId, limit: 20 });
+    for (let i = 0; i < 60 && mvSt.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      mvSt = svc.jobs.getStatus({ session: sess.session, jobId: mv.jobId, limit: 20 });
+    }
+    assert.equal(mvSt.status, "completed");
+    assert.equal(mvSt.conflicts?.length ?? 0, 0);
+    assert.equal(await readFile(join(destVolBDir, "nested-dir", "leaf.txt"), "utf8"), "nested-cross-payload");
+    assert.equal(await stat(join(wsDir, "nested-dir")).then(() => true, () => false), false);
+  } finally {
+    await svc.dispose();
+    await rm(volA, { recursive: true, force: true });
+    await rm(volB, { recursive: true, force: true });
   }
 });

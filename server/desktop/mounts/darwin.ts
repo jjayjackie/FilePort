@@ -58,6 +58,9 @@ export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
       if (!remoteHost || /^(localhost|127\.0\.0\.1|::1)$/i.test(remoteHost)) {
         requiresExplicitMapping = true;
         note = "SSHFS endpoint uses a loopback or unrecognized source; bind an explicit mapping";
+      } else if (parsed.isHomeRelative || !remotePrefix) {
+        requiresExplicitMapping = true;
+        note = "Home-relative SSHFS mount requires confirming the absolute remote prefix";
       }
     } else if (fsType === "smbfs") {
       protocol = "smb";
@@ -81,7 +84,7 @@ export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
     const identityMaterial = `darwin|${fsType}|${mountpoint}|${remoteUser ?? ""}|${remoteHost ?? ""}|${remotePort ?? ""}|${remotePrefix ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
-      liveInstanceId: `darwin-${sha256Hex(line).slice(0, 16)}`,
+      liveInstanceId: undefined,
       protocol,
       localMountpoint: mountpoint,
       remoteUri: null,
@@ -104,16 +107,33 @@ function parseMacSshfsSource(source: string): {
   host: string | null;
   port: number | null;
   remotePrefix: string | null;
+  isHomeRelative: boolean;
 } {
   const bracket = /^(?:([^@:/]+)@)?\[([^\]]+)\]:(.*)$/.exec(source);
   if (bracket) {
-    return { user: bracket[1] ?? null, host: bracket[2] ?? null, port: null, remotePrefix: bracket[3] || "/" };
+    const rawPath = bracket[3] ?? "";
+    const isAbsoluteRemote = rawPath.startsWith("/");
+    return {
+      user: bracket[1] ?? null,
+      host: bracket[2] ?? null,
+      port: null,
+      remotePrefix: isAbsoluteRemote ? rawPath : null,
+      isHomeRelative: !isAbsoluteRemote,
+    };
   }
   const simple = /^(?:([^@:/]+)@)?([^:/]+):(.*)$/.exec(source);
   if (simple) {
-    return { user: simple[1] ?? null, host: simple[2] ?? null, port: null, remotePrefix: simple[3] || "/" };
+    const rawPath = simple[3] ?? "";
+    const isAbsoluteRemote = rawPath.startsWith("/");
+    return {
+      user: simple[1] ?? null,
+      host: simple[2] ?? null,
+      port: null,
+      remotePrefix: isAbsoluteRemote ? rawPath : null,
+      isHomeRelative: !isAbsoluteRemote,
+    };
   }
-  return { user: null, host: null, port: null, remotePrefix: null };
+  return { user: null, host: null, port: null, remotePrefix: null, isHomeRelative: true };
 }
 
 function parseMacSmbSource(source: string): {

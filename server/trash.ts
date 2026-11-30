@@ -1,4 +1,4 @@
-import { lstat, readdir, realpath, rename } from "node:fs/promises";
+import { chmod, lstat, readdir, realpath, rename } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { isValidSegmentName } from "../shared/frames";
@@ -14,13 +14,17 @@ import {
   entryKindFromStats,
   type FilesystemService,
   formatRevision,
+  publishDirectoryNoReplace,
   publishFileNoReplace,
   readLinuxMountpoints,
+  removeVerifiedManifestSource,
+  rollbackBackupSafe,
   safeRemoveTree,
   statOptional,
-  verifyCopiedFileSnapshots,
+  verifyCopiedTreeManifestOnSource,
+  verifyPublishedTreeManifestOnDestination,
 } from "./filesystem";
-import type { OperationJournal } from "./journal";
+import type { ObjectIdentity, OperationJournal } from "./journal";
 import { isPathWithin, type RootManager, type SessionRecord } from "./roots";
 import {
   BACKUP_MARKER,
@@ -28,6 +32,7 @@ import {
   KeyedMutex,
   randomCap,
   readPrivateJson,
+  safeTruncate,
   STAGING_PREFIX,
   writePrivateJsonAtomic,
 } from "./storage";
@@ -69,11 +74,10 @@ const PAYLOAD_ENTRY_NAME = "payload";
 
 /**
  * Per-host recoverable trash stored privately under `<dataDir>/trash`.
- * - Stores payloads under a fixed `payload` entry inside `<trashRoot>/<trashId>/` so trashing
- *   an entry literally named `meta.json` never collides with metadata!
- * - Enforces per-session workspace/root authorization across `list`, `restore`, `preview-purge`, and `purge`.
- * - Explicitly migrates legacy v1 index/meta records on load to v2.
- * - Uses `safeRemoveTree` and full descendant snapshot verification on cross-volume moves.
+ * - Separates view/restore visibility (`canSessionViewTrash`) from permanent-purge authority (`canSessionPurgeTrash`,
+ *   which requires active write authority so a read-only grant can NEVER permanently purge another workspace's trash!).
+ * - Stores batch results in typed `JournalResultData` instead of overflowing `OperationReceipt.message`.
+ * - Uses manifest-driven cross-volume copy/verify/cleanup with narrowly authorized payload source prefix for restore!
  */
 export class TrashService {
   private readonly trashRoot: string;
@@ -106,43 +110,48 @@ export class TrashService {
 
   private async loadInternal(): Promise<void> {
     await ensurePrivateDir(this.trashRoot);
-    const raw = await readPrivateJson<unknown>(this.indexPath).catch(() => null);
+    // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY for ENOENT).
+    const raw = await readPrivateJson<unknown>(this.indexPath);
     let dirty = false;
 
-    const v2 = TrashIndexFileV2Schema.safeParse(raw);
-    if (v2.success) {
-      for (const rec of v2.data.records) {
-        if (!this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
-        const p = this.resolvePayloadPath(rec);
-        if (await statOptional(p)) {
-          this.records.set(rec.item.trashId, rec);
-        } else {
-          dirty = true;
-        }
-      }
-    } else {
-      const v1 = TrashIndexFileV1Schema.safeParse(raw);
-      if (v1.success) {
-        dirty = true;
-        for (const item of v1.data.items) {
-          if (!this.isOwnedTrashItem(item.trashId, item.originalName)) continue;
-          const migratedItem: TrashItem =
-            item.kind === "directory" && item.size === 0 ? { ...item, sizeKnown: false } : item;
-          const v2Payload = join(this.itemDir(item.trashId), PAYLOAD_ENTRY_NAME);
-          const legacyPayload = join(this.itemDir(item.trashId), item.originalName);
-          if (await statOptional(v2Payload)) {
-            this.records.set(item.trashId, {
-              item: migratedItem,
-              ownerWorkspacePath: null,
-              payloadLayout: "v2",
-            });
-          } else if (await statOptional(legacyPayload)) {
-            this.records.set(item.trashId, {
-              item: migratedItem,
-              ownerWorkspacePath: null,
-              payloadLayout: "legacy",
-            });
+    if (raw !== null) {
+      const v2 = TrashIndexFileV2Schema.safeParse(raw);
+      if (v2.success) {
+        for (const rec of v2.data.records) {
+          if (!this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
+          const p = this.resolvePayloadPath(rec);
+          if (await statOptional(p)) {
+            this.records.set(rec.item.trashId, rec);
+          } else {
+            dirty = true;
           }
+        }
+      } else {
+        const v1 = TrashIndexFileV1Schema.safeParse(raw);
+        if (v1.success) {
+          dirty = true;
+          for (const item of v1.data.items) {
+            if (!this.isOwnedTrashItem(item.trashId, item.originalName)) continue;
+            const migratedItem: TrashItem =
+              item.kind === "directory" && item.size === 0 ? { ...item, sizeKnown: false } : item;
+            const v2Payload = join(this.itemDir(item.trashId), PAYLOAD_ENTRY_NAME);
+            const legacyPayload = join(this.itemDir(item.trashId), item.originalName);
+            if (await statOptional(v2Payload)) {
+              this.records.set(item.trashId, {
+                item: migratedItem,
+                ownerWorkspacePath: null,
+                payloadLayout: "v2",
+              });
+            } else if (await statOptional(legacyPayload)) {
+              this.records.set(item.trashId, {
+                item: migratedItem,
+                ownerWorkspacePath: null,
+                payloadLayout: "legacy",
+              });
+            }
+          }
+        } else {
+          throw new Error("Persisted trash index.json is corrupted; refusing to overwrite");
         }
       }
     }
@@ -191,12 +200,29 @@ export class TrashService {
     }
   }
 
-  private canSessionAccess(session: SessionRecord, rec: StoredTrashRecord): boolean {
+  /** Visibility check for `trash.list` and `trash.restore` (restore also requires write access to restore destination). */
+  private canSessionViewTrash(session: SessionRecord, rec: StoredTrashRecord): boolean {
     if (rec.ownerWorkspacePath && rec.ownerWorkspacePath === session.workspaceGrant.canonicalPath) {
       return true;
     }
     const origParent = dirname(rec.item.originalPath);
     return Boolean(this.roots.findAuthorizingRoot(session, origParent));
+  }
+
+  /**
+   * Destructive authorization check for `trash.preview-purge` and `trash.purge`:
+   * requires either owning workspace WITH write access, OR explicit write access to the item's original parent!
+   * A read-only grant covering another workspace's parent NEVER grants permanent purge authority!
+   */
+  private canSessionPurgeTrash(session: SessionRecord, rec: StoredTrashRecord): boolean {
+    const origParent = dirname(rec.item.originalPath);
+    if (rec.ownerWorkspacePath && rec.ownerWorkspacePath === session.workspaceGrant.canonicalPath) {
+      return (
+        this.roots.hasWriteAccess(session, session.workspaceGrant.canonicalPath) ||
+        this.roots.hasWriteAccess(session, origParent)
+      );
+    }
+    return this.roots.hasWriteAccess(session, origParent);
   }
 
   private isOwnedTrashItem(trashId: string, originalName: string): boolean {
@@ -236,21 +262,31 @@ export class TrashService {
   }): Promise<{ trashed: TrashItem[]; conflicts: MutationConflict[] }> {
     await this.ensureLoaded();
     const sessionCheck = this.roots.requireSession(input.session);
+
+    // Reconnect-safe canonical idempotency key (NO ephemeral session or capability IDs!).
+    const canonicalEntries = input.entries.map((req) => {
+      try {
+        const r = this.roots.requireHandle(input.session, req.entry);
+        return { path: r.handle.canonicalPath, expectedRev: req.expectedRev };
+      } catch {
+        return { path: `invalid:${req.entry}`, expectedRev: req.expectedRev };
+      }
+    });
     const requestHash = this.journal.hashRequest("trash.put", {
-      session: input.session,
-      entries: input.entries,
+      workspacePath: sessionCheck.workspaceGrant.canonicalPath,
+      entries: canonicalEntries,
     });
 
     return this.mutex.run("trash-mutation", async () => {
-      const prev = await this.journal.lookup(input.op, requestHash);
-      if (prev && prev.status === "committed" && prev.message) {
-        return JSON.parse(prev.message) as { trashed: TrashItem[]; conflicts: MutationConflict[] };
+      const prev = await this.journal.lookupRecord(input.op, requestHash);
+      if (prev && prev.receipt.status === "committed" && prev.resultData?.trashPut) {
+        return prev.resultData.trashPut;
       }
-      await this.journal.beginIntent(input.op, "trash.put", requestHash);
+      await this.journal.beginIntent(input.op, "trash.put", requestHash, { phase: "staging" });
 
       const trashed: TrashItem[] = [];
       const conflicts: MutationConflict[] = [];
-      const linuxMounts = await readLinuxMountpoints();
+      const linuxMounts = await readLinuxMountpoints({ required: true });
 
       try {
         for (const req of input.entries) {
@@ -298,12 +334,9 @@ export class TrashService {
             continue;
           }
 
-          // Prevent crossing mountpoints (both st_dev changes and Linux nested bind-mounts).
+          // Prevent trashing mounted filesystem roots (both st_dev changes and Linux bind-mounts on dirs OR files).
           const parentStat = await statOptional(dirname(sourcePath));
-          if (
-            st.isDirectory() &&
-            ((parentStat && st.dev !== parentStat.dev) || linuxMounts.has(resolve(sourcePath)))
-          ) {
+          if ((parentStat && st.dev !== parentStat.dev) || linuxMounts.has(resolve(sourcePath))) {
             conflicts.push({
               code: "protected_path",
               message: `Refusing to trash mounted filesystem root: ${basename(sourcePath)}`,
@@ -325,7 +358,6 @@ export class TrashService {
           }
 
           const destDir = this.itemDir(trashId);
-          // Fixed `payload` entry name guarantees trashing a file named `meta.json` NEVER collides with `meta.json`!
           const destPath = join(destDir, PAYLOAD_ENTRY_NAME);
           await ensurePrivateDir(destDir);
 
@@ -347,7 +379,6 @@ export class TrashService {
 
           let movedToTrash = false;
           try {
-            // Persist per-item metadata FIRST so crashes before index update still recover cleanly.
             await writePrivateJsonAtomic(join(destDir, "meta.json"), {
               version: 2 as const,
               item,
@@ -363,8 +394,11 @@ export class TrashService {
             movedToTrash = true;
             if (moveResult.partialSourceCleanupError) {
               conflicts.push({
-                code: "boundary_denied",
-                message: `Copied safely to trash, but source cleanup did not finish: ${moveResult.partialSourceCleanupError}`,
+                code: "partial_cleanup",
+                message: safeTruncate(
+                  `Copied safely to trash, but source cleanup was partial: ${moveResult.partialSourceCleanupError}`,
+                  512,
+                ),
               });
             }
           } catch (error) {
@@ -373,7 +407,10 @@ export class TrashService {
             }
             conflicts.push({
               code: "boundary_denied",
-              message: error instanceof Error ? error.message : "Failed to move entry to trash",
+              message: safeTruncate(
+                error instanceof Error ? error.message : "Failed to move entry to trash",
+                512,
+              ),
             });
             continue;
           }
@@ -386,19 +423,26 @@ export class TrashService {
           await this.persistIndex();
         }
         const result = { trashed, conflicts };
-        await this.journal.recordSettled(input.op, "trash.put", requestHash, {
-          op: input.op,
-          status: "committed",
-          message: JSON.stringify(result),
-          committedAt: new Date().toISOString(),
-        });
+        // Store structured batch result in typed `resultData.trashPut` (NEVER overflow `OperationReceipt.message`!).
+        await this.journal.recordSettled(
+          input.op,
+          "trash.put",
+          requestHash,
+          {
+            op: input.op,
+            status: "committed",
+            message: `Moved ${trashed.length} item(s) to trash (${conflicts.length} conflict(s))`,
+            committedAt: new Date().toISOString(),
+          },
+          { trashPut: result },
+        );
         return result;
       } catch (error) {
         await this.journal
           .recordSettled(input.op, "trash.put", requestHash, {
             op: input.op,
             status: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
             committedAt: new Date().toISOString(),
           })
           .catch(() => {});
@@ -415,7 +459,7 @@ export class TrashService {
     const session = this.roots.requireSession(input.session);
     await this.ensureLoaded();
     const visible = [...this.records.values()]
-      .filter((rec) => this.canSessionAccess(session, rec))
+      .filter((rec) => this.canSessionViewTrash(session, rec))
       .map((rec) => rec.item)
       .sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
     const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
@@ -434,10 +478,22 @@ export class TrashService {
   }): Promise<OperationReceipt> {
     await this.ensureLoaded();
     const session = this.roots.requireSession(input.session);
-    return this.journal.executeIdempotent(
+
+    let destCanonicalForHash: string | null = null;
+    if (input.destination) {
+      const destHandle = this.roots.requireHandle(input.session, input.destination);
+      destCanonicalForHash = destHandle.handle.canonicalPath;
+    }
+
+    const receipt = await this.journal.executeIdempotent(
       input.op,
       "trash.restore",
-      { trashId: input.trashId, destination: input.destination ?? null, policy: input.policy },
+      {
+        workspacePath: session.workspaceGrant.canonicalPath,
+        trashId: input.trashId,
+        destinationPath: destCanonicalForHash,
+        policy: input.policy,
+      },
       async (updateEvidence) =>
         this.mutex.run("trash-mutation", async () => {
           const rec = this.records.get(input.trashId);
@@ -449,7 +505,7 @@ export class TrashService {
               committedAt: new Date().toISOString(),
             };
           }
-          if (!this.canSessionAccess(session, rec)) {
+          if (!this.canSessionViewTrash(session, rec)) {
             return {
               op: input.op,
               status: "conflict",
@@ -525,6 +581,7 @@ export class TrashService {
           const desiredPath = join(targetDir, item.originalName);
           let finalDest = desiredPath;
           let replaceBackup: string | null = null;
+          let replaceBackupIdentity: ObjectIdentity | undefined;
           let allowReplaceDest = false;
           const existing = await statOptional(desiredPath);
 
@@ -545,8 +602,41 @@ export class TrashService {
               };
             }
             if (input.policy === "replace" && existing.isFile() && item.kind === "file") {
+              const existingCanonical = existing.isSymbolicLink() ? resolve(desiredPath) : await realpath(desiredPath);
+              if (this.roots.isProtectedFromDestruction(session, existingCanonical)) {
+                return {
+                  op: input.op,
+                  status: "conflict",
+                  conflict: {
+                    code: "protected_path",
+                    message: `Protected path cannot be replaced during restore: ${item.originalName}`,
+                    existingEntry: await this.fsService.buildEntry(session, targetRootId, desiredPath, existing),
+                  },
+                  committedAt: new Date().toISOString(),
+                };
+              }
+              if (!this.roots.hasWriteAccess(session, existingCanonical)) {
+                return {
+                  op: input.op,
+                  status: "conflict",
+                  conflict: {
+                    code: "boundary_denied",
+                    message: `Restore destination is read-only: ${item.originalName}`,
+                    existingEntry: await this.fsService.buildEntry(session, targetRootId, desiredPath, existing),
+                  },
+                  committedAt: new Date().toISOString(),
+                };
+              }
               replaceBackup = join(targetDir, `.${item.originalName}${BACKUP_MARKER}${randomCap().slice(0, 8)}`);
-              await updateEvidence({ targetPath: desiredPath, backupPath: replaceBackup });
+              replaceBackupIdentity = { dev: String(existing.dev), ino: String(existing.ino) };
+              await updateEvidence({
+                phase: "backup_created",
+                targetPath: desiredPath,
+                priorTargetRev: formatRevision(existing),
+                priorTargetIdentity: replaceBackupIdentity,
+                backupPath: replaceBackup,
+                backupIdentity: replaceBackupIdentity,
+              });
               await rename(desiredPath, replaceBackup);
               finalDest = desiredPath;
               allowReplaceDest = true;
@@ -571,13 +661,23 @@ export class TrashService {
             }
           }
 
+          await updateEvidence({
+            phase: "publishing",
+            targetPath: finalDest,
+            stagePath: srcPayload,
+            stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+          });
+
           let restoredDest = false;
+          let moveResult: { partialSourceCleanupError?: string };
           try {
-            await this.moveCrossVolumeAware({
+            moveResult = await this.moveCrossVolumeAware({
               sourcePath: srcPayload,
               destPath: finalDest,
               expectedSourceRev: formatRevision(srcStat),
               allowReplaceDest,
+              // Narrowly authorize reading the verified trash payload inside FilePort's private trash root!
+              allowSourcePrefix: srcPayload,
             });
             restoredDest = true;
             if (replaceBackup) {
@@ -586,7 +686,9 @@ export class TrashService {
             }
           } catch (error) {
             if (replaceBackup && !restoredDest) {
-              await rename(replaceBackup, desiredPath).catch(() => {});
+              // Non-clobbering backup restore: retains backup if a competing entry appeared at desiredPath!
+              const rb = await rollbackBackupSafe(replaceBackup, desiredPath, replaceBackupIdentity);
+              if (rb.restored) replaceBackup = null;
             }
             if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
               const raced = await statOptional(finalDest);
@@ -606,10 +708,25 @@ export class TrashService {
             throw error;
           }
 
+          const entry = await this.fsService.buildEntry(session, targetRootId, finalDest);
+
+          // Keep the trash record & recovery directory intact if payload cleanup did not complete!
+          if (moveResult.partialSourceCleanupError) {
+            return {
+              op: input.op,
+              status: "committed",
+              entry,
+              message: safeTruncate(
+                `Restored to destination, but trash cleanup did not finish (record retained): ${moveResult.partialSourceCleanupError}`,
+                512,
+              ),
+              committedAt: new Date().toISOString(),
+            };
+          }
+
           await safeRemoveTree(this.itemDir(item.trashId)).catch(() => {});
           this.records.delete(item.trashId);
           await this.persistIndex();
-          const entry = await this.fsService.buildEntry(session, targetRootId, finalDest);
           return {
             op: input.op,
             status: "committed",
@@ -618,6 +735,17 @@ export class TrashService {
           };
         }),
     );
+
+    // Reissue fresh entry handle when replaying a settled restore receipt across reconnects!
+    if (receipt.status === "committed" && receipt.entry) {
+      const restoredPath = receipt.entry.displayPath;
+      const authRoot = this.roots.findAuthorizingRoot(session, restoredPath);
+      const st = await statOptional(restoredPath).catch(() => null);
+      if (authRoot && st) {
+        return { ...receipt, entry: await this.fsService.buildEntry(session, authRoot.rootId, restoredPath, st) };
+      }
+    }
+    return receipt;
   }
 
   async previewPurge(input: { session: string; trashIds?: string[]; all: boolean }): Promise<{
@@ -633,10 +761,10 @@ export class TrashService {
     this.pruneTokens();
 
     const selectedRecords: StoredTrashRecord[] = input.all
-      ? [...this.records.values()].filter((rec) => this.canSessionAccess(session, rec))
+      ? [...this.records.values()].filter((rec) => this.canSessionPurgeTrash(session, rec))
       : (input.trashIds ?? [])
           .map((id) => this.records.get(id))
-          .filter((rec): rec is StoredTrashRecord => Boolean(rec && this.canSessionAccess(session, rec)));
+          .filter((rec): rec is StoredTrashRecord => Boolean(rec && this.canSessionPurgeTrash(session, rec)));
 
     const selected = selectedRecords.map((rec) => rec.item);
     const token = randomCap();
@@ -667,13 +795,13 @@ export class TrashService {
     await this.ensureLoaded();
     const opHash = this.journal.hashRequest("trash.purge", {
       confirmToken: input.confirmToken,
-      session: input.session,
+      workspacePath: session.workspaceGrant.canonicalPath,
     });
 
     return this.mutex.run("trash-mutation", async () => {
-      const prev = await this.journal.lookup(input.op, opHash);
-      if (prev && prev.status === "committed" && prev.message) {
-        return JSON.parse(prev.message) as { purgedCount: number; reclaimedBytes: number };
+      const prev = await this.journal.lookupRecord(input.op, opHash);
+      if (prev && prev.receipt.status === "committed" && prev.resultData?.trashPurge) {
+        return prev.resultData.trashPurge;
       }
 
       this.pruneTokens();
@@ -682,7 +810,7 @@ export class TrashService {
         throw new Error("Purge confirmation token is invalid, expired, or already used");
       }
       this.purgeTokens.delete(input.confirmToken);
-      await this.journal.beginIntent(input.op, "trash.purge", opHash);
+      await this.journal.beginIntent(input.op, "trash.purge", opHash, { phase: "staging" });
 
       let purgedCount = 0;
       let reclaimedBytes = 0;
@@ -692,7 +820,8 @@ export class TrashService {
         for (const trashId of pending.trashIds) {
           const rec = this.records.get(trashId);
           if (!rec || !this.isOwnedTrashItem(rec.item.trashId, rec.item.originalName)) continue;
-          if (!this.canSessionAccess(session, rec)) continue;
+          // Recheck destructive purge authorization at token consumption time!
+          if (!this.canSessionPurgeTrash(session, rec)) continue;
           const ownedDir = resolve(this.itemDir(trashId));
           if (dirname(ownedDir) !== trashBase) continue;
           await safeRemoveTree(ownedDir);
@@ -704,19 +833,25 @@ export class TrashService {
           await this.persistIndex();
         }
         const result = { purgedCount, reclaimedBytes };
-        await this.journal.recordSettled(input.op, "trash.purge", opHash, {
-          op: input.op,
-          status: "committed",
-          message: JSON.stringify(result),
-          committedAt: new Date().toISOString(),
-        });
+        await this.journal.recordSettled(
+          input.op,
+          "trash.purge",
+          opHash,
+          {
+            op: input.op,
+            status: "committed",
+            message: `Purged ${purgedCount} item(s), reclaimed ${reclaimedBytes} bytes`,
+            committedAt: new Date().toISOString(),
+          },
+          { trashPurge: result },
+        );
         return result;
       } catch (error) {
         await this.journal
           .recordSettled(input.op, "trash.purge", opHash, {
             op: input.op,
             status: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message: safeTruncate(error instanceof Error ? error.message : String(error), 512),
             committedAt: new Date().toISOString(),
           })
           .catch(() => {});
@@ -726,41 +861,46 @@ export class TrashService {
   }
 
   /**
-   * Moves `sourcePath` to `destPath` safely without overwriting competing entries when `!allowReplaceDest`.
-   * On cross-volume `EXDEV`, stages into a sibling temp path in `dirname(destPath)`, verifies top-level
-   * AND every descendant file snapshot before publishing, and once published NEVER deletes `destPath`
-   * if source cleanup fails partway!
+   * Moves `sourcePath` to `destPath` safely without overwriting competing entries when `!allowReplaceDest`:
+   * - Same-volume no-replace uses `publishFileNoReplace` (files/links) or `publishDirectoryNoReplace` (dirs).
+   * - Cross-volume `EXDEV` stages into a sibling temp path with full `CopiedTreeManifest`, verifies source
+   *   directory membership & files, publishes atomically, verifies destination against manifest, and executes
+   *   manifest-driven source cleanup that NEVER deletes uncopied/changed descendants!
    */
   private async moveCrossVolumeAware(input: {
     sourcePath: string;
     destPath: string;
     expectedSourceRev: string;
     allowReplaceDest: boolean;
+    allowSourcePrefix?: string;
   }): Promise<{ partialSourceCleanupError?: string }> {
     const srcStat = await lstat(input.sourcePath, { bigint: true });
     try {
-      if (!input.allowReplaceDest && !srcStat.isDirectory()) {
-        await publishFileNoReplace(input.sourcePath, input.destPath);
+      if (input.allowReplaceDest) {
+        await rename(input.sourcePath, input.destPath);
         return {};
       }
-      if (!input.allowReplaceDest && (await statOptional(input.destPath))) {
-        const err = new Error(`Destination already exists: ${basename(input.destPath)}`) as NodeJS.ErrnoException;
-        err.code = "EEXIST";
-        throw err;
+      if (!srcStat.isDirectory()) {
+        const pub = await publishFileNoReplace(input.sourcePath, input.destPath, {
+          removeSource: true,
+          mode: Number(srcStat.mode) & 0o777,
+        });
+        return pub.sourceRemoved ? {} : { partialSourceCleanupError: pub.sourceCleanupError ?? "Source unlink failed" };
       }
-      await rename(input.sourcePath, input.destPath);
-      return {};
+      const pub = await publishDirectoryNoReplace(input.sourcePath, input.destPath, { expectedSrcStat: srcStat });
+      return pub.sourceRemoved ? {} : { partialSourceCleanupError: pub.sourceCleanupError ?? "Source rmdir failed" };
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") {
         throw error;
       }
     }
 
-    // Cross-volume EXDEV fallback: stage in destination directory first!
+    // Cross-volume EXDEV fallback: stage completely in destination directory with full manifest!
     const stageDest = join(dirname(input.destPath), `${STAGING_PREFIX}tr-${process.pid}-${randomCap().slice(0, 10)}`);
     let published = false;
+    let copyRes: Awaited<ReturnType<FilesystemService["copyTreeSafe"]>>;
     try {
-      const copyRes = await this.fsService.copyTreeSafe({
+      copyRes = await this.fsService.copyTreeSafe({
         sourcePath: input.sourcePath,
         destPath: stageDest,
         maxDepth: 64,
@@ -768,6 +908,8 @@ export class TrashService {
         counter: { count: 0 },
         shouldCancel: () => false,
         strictComplete: true,
+        allowSourcePrefix: input.allowSourcePrefix,
+        deferRootDirMode: srcStat.isDirectory() && !input.allowReplaceDest,
       });
       if (copyRes.skippedCount > 0) {
         throw new Error("Cross-volume trash/restore skipped entries; refusing to delete source");
@@ -776,17 +918,25 @@ export class TrashService {
       if (formatRevision(postStat) !== input.expectedSourceRev) {
         throw new Error("Source entry changed concurrently during cross-volume move; original preserved");
       }
-      await verifyCopiedFileSnapshots(copyRes.fileSnapshots);
+      await verifyCopiedTreeManifestOnSource(copyRes.manifest);
 
-      if (!input.allowReplaceDest && srcStat.isFile()) {
-        await publishFileNoReplace(stageDest, input.destPath);
-      } else {
-        if (!input.allowReplaceDest && (await statOptional(input.destPath))) {
-          const err = new Error(`Destination already exists: ${basename(input.destPath)}`) as NodeJS.ErrnoException;
-          err.code = "EEXIST";
-          throw err;
-        }
+      if (input.allowReplaceDest) {
         await rename(stageDest, input.destPath);
+        if (srcStat.isDirectory() && copyRes.manifest.rootDirMode !== undefined && process.platform !== "win32") {
+          await chmod(input.destPath, copyRes.manifest.rootDirMode);
+        }
+      } else if (srcStat.isFile()) {
+        const pub = await publishFileNoReplace(stageDest, input.destPath, {
+          removeSource: true,
+          mode: Number(srcStat.mode) & 0o777,
+        });
+        if (!pub.sourceRemoved) {
+          await safeRemoveTree(stageDest).catch(() => {});
+        }
+      } else {
+        await publishDirectoryNoReplace(stageDest, input.destPath, {
+          finalMode: copyRes.manifest.rootDirMode,
+        });
       }
       published = true;
     } catch (error) {
@@ -796,9 +946,20 @@ export class TrashService {
       throw error;
     }
 
-    // Destination is verified & committed — NEVER delete `destPath` if source cleanup encounters an error!
+    // Destination is published — verify destination against manifest BEFORE manifest-driven source cleanup!
     try {
-      await safeRemoveTree(input.sourcePath, srcStat.dev);
+      await verifyPublishedTreeManifestOnDestination(copyRes.manifest, input.destPath);
+      const cleanup = await removeVerifiedManifestSource(copyRes.manifest);
+      if (!cleanup.fullyCleaned) {
+        const parts: string[] = [];
+        if (cleanup.preservedPaths.length > 0) {
+          parts.push(`preserved ${cleanup.preservedPaths.length} changed/uncopied entry(ies)`);
+        }
+        if (cleanup.errors.length > 0) {
+          parts.push(cleanup.errors.slice(0, 2).join("; "));
+        }
+        return { partialSourceCleanupError: parts.join("; ") || "Source cleanup incomplete" };
+      }
       return {};
     } catch (error) {
       return { partialSourceCleanupError: error instanceof Error ? error.message : String(error) };

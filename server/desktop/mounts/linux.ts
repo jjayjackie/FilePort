@@ -25,44 +25,57 @@ function parseSshfsSource(source: string): {
   host: string | null;
   port: number | null;
   remotePrefix: string | null;
+  isHomeRelative: boolean;
 } {
   const cleaned = source.trim();
   if (cleaned.startsWith("ssh://") || cleaned.startsWith("sftp://")) {
     try {
       const parsed = new URL(cleaned);
       const user = parsed.username ? safeDecodeUriComponent(parsed.username) : null;
-      const remotePrefix = safeDecodeUriComponent(parsed.pathname || "/");
-      if (parsed.username && user === null) return { user: null, host: null, port: null, remotePrefix: null };
-      if (remotePrefix === null) return { user: null, host: null, port: null, remotePrefix: null };
+      const hasExplicitPath = parsed.pathname.length > 0;
+      const remotePrefix = hasExplicitPath ? safeDecodeUriComponent(parsed.pathname) : null;
+      if (parsed.username && user === null) {
+        return { user: null, host: null, port: null, remotePrefix: null, isHomeRelative: true };
+      }
+      if (hasExplicitPath && remotePrefix === null) {
+        return { user: null, host: null, port: null, remotePrefix: null, isHomeRelative: true };
+      }
       return {
         user,
         host: parsed.hostname ? parsed.hostname.replace(/^\[|\]$/g, "") : null,
         port: parsed.port ? Number.parseInt(parsed.port, 10) : null,
         remotePrefix,
+        isHomeRelative: !remotePrefix || !remotePrefix.startsWith("/"),
       };
     } catch {
-      return { user: null, host: null, port: null, remotePrefix: null };
+      return { user: null, host: null, port: null, remotePrefix: null, isHomeRelative: true };
     }
   }
   const bracketMatch = /^(?:([^@:/]+)@)?\[([^\]]+)\]:(.*)$/.exec(cleaned);
   if (bracketMatch) {
+    const rawPath = bracketMatch[3] ?? "";
+    const isAbsoluteRemote = rawPath.startsWith("/");
     return {
       user: bracketMatch[1] ?? null,
       host: bracketMatch[2] ?? null,
       port: null,
-      remotePrefix: bracketMatch[3] || "/",
+      remotePrefix: isAbsoluteRemote ? rawPath : null,
+      isHomeRelative: !isAbsoluteRemote,
     };
   }
   const simpleMatch = /^(?:([^@:/]+)@)?([^:/]+):(.*)$/.exec(cleaned);
   if (simpleMatch) {
+    const rawPath = simpleMatch[3] ?? "";
+    const isAbsoluteRemote = rawPath.startsWith("/");
     return {
       user: simpleMatch[1] ?? null,
       host: simpleMatch[2] ?? null,
       port: null,
-      remotePrefix: simpleMatch[3] || "/",
+      remotePrefix: isAbsoluteRemote ? rawPath : null,
+      isHomeRelative: !isAbsoluteRemote,
     };
   }
-  return { user: null, host: null, port: null, remotePrefix: null };
+  return { user: null, host: null, port: null, remotePrefix: null, isHomeRelative: true };
 }
 
 function parseSmbSource(source: string): { host: string | null; remotePrefix: string | null } {
@@ -136,6 +149,10 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
       remoteUser = parsed.user;
       remotePort = parsed.port;
       remotePrefix = parsed.remotePrefix;
+      if (parsed.isHomeRelative || !remotePrefix) {
+        requiresExplicitMapping = true;
+        note = "Home-relative SSHFS mount requires confirming the absolute remote prefix";
+      }
     } else if (protocol === "smb") {
       const parsed = parseSmbSource(source);
       remoteHost = parsed.host;
@@ -257,11 +274,10 @@ export function parseGioMountList(
       }
 
       const supportsPosixCwd = Boolean(localMountpoint);
-      const headerLine = block.split(/\r?\n/, 1)[0]?.trim() ?? sanitizedUri;
       const identityMaterial = `gvfs|${localMountpoint ?? ""}|${sanitizedUri}|${user ?? ""}|${host ?? ""}|${port ?? ""}|${remotePrefix}`;
       mounts.push({
         mountId: sha256Hex(identityMaterial).slice(0, 32),
-        liveInstanceId: `gvfs-${sha256Hex(`${headerLine}|${sanitizedUri}`).slice(0, 16)}`,
+        liveInstanceId: undefined,
         protocol: "sftp",
         localMountpoint,
         remoteUri: sanitizedUri,

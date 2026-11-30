@@ -44,12 +44,17 @@ test("en.json and zh-CN.json have identical keys, matching placeholders, and loc
 });
 
 test("client UI components do not hardcode untranslated English UI literals or raw enum strings", async () => {
-  for (const relPath of ["client/panel.tsx", "client/actions.tsx", "client/connections.tsx"]) {
+  for (const relPath of ["client/panel.tsx", "client/actions.tsx", "client/connections.tsx", "client/transfers.ts"]) {
     const src = await readFile(join(root, relPath), "utf8");
     assert.equal(/label="Lock"|label="Load more…"|label="Revoke"/.test(src), false, `Untranslated label in ${relPath}`);
     assert.equal(/`Paired · \$\{/.test(src), false, `Untranslated Paired string in ${relPath}`);
     assert.equal(/\{t\("preview\.kind"\)\}: \{selectedEntry\.kind\}/.test(src), false, `Raw English entry.kind in ${relPath}`);
     assert.equal(/label=\{handoffReq\.action\}/.test(src), false, `Raw English desktopAction enum in ${relPath}`);
+    assert.equal(
+      /Cross-host paste is not supported|Replacement is not permitted|Keeping a duplicate copy is not permitted/.test(src),
+      false,
+      `Hardcoded untranslated English error message in ${relPath}`,
+    );
   }
 });
 

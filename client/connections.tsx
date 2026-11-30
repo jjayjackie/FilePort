@@ -106,7 +106,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   const [remoteHostLabel, setRemoteHostLabel] = useState("");
   const [remotePrefix, setRemotePrefix] = useState("/");
   const [remoteFlavor, setRemoteFlavor] = useState<PlatformFlavor>("posix");
-  const [remoteShellFlavor, setRemoteShellFlavor] = useState<RemoteShellFlavor>("posix");
+  const [remoteShellFlavor, setRemoteShellFlavor] = useState<RemoteShellFlavor>("unknown");
   const [localPrefix, setLocalPrefix] = useState("");
   const [protocol, setProtocol] = useState<MountProtocol>("sshfs");
   const [mountIdentity, setMountIdentity] = useState<string | null>(null);
@@ -129,7 +129,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setRemoteHostLabel("");
     setRemotePrefix("/");
     setRemoteFlavor("posix");
-    setRemoteShellFlavor("posix");
+    setRemoteShellFlavor("unknown");
     setLocalPrefix("");
     setProtocol("sshfs");
     setMountIdentity(null);
@@ -206,7 +206,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     if (params.bindRemotePath) setRemotePrefix(params.bindRemotePath);
     if (params.bindRemoteFlavor === "posix" || params.bindRemoteFlavor === "win32") {
       setRemoteFlavor(params.bindRemoteFlavor);
-      setRemoteShellFlavor(params.bindRemoteFlavor === "posix" ? "posix" : "unknown");
+      setRemoteShellFlavor("unknown");
     }
   }, [params.bindHostId, params.bindHostLabel, params.bindRemoteFlavor, params.bindRemotePath]);
 
@@ -234,10 +234,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         setRemoteHostLabel(consumed.request.remoteHostName);
         setRemotePrefix(consumed.request.remoteParentDir ?? consumed.request.remotePath);
         setRemoteFlavor(consumed.request.remoteFlavor);
-        setRemoteShellFlavor(
-          consumed.request.remoteShellFlavor ??
-            (consumed.request.remoteFlavor === "posix" ? "posix" : "unknown"),
-        );
+        setRemoteShellFlavor("unknown");
       } else {
         setHandoffReq(consumed.request);
       }
@@ -430,7 +427,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setProtocol(mount.protocol);
     setMountIdentity(mount.mountId);
     setRemoteFlavor("posix");
-    setRemoteShellFlavor("posix");
+    setRemoteShellFlavor("unknown");
     setSshHost(mount.remoteHost ?? "");
     setSshUser(mount.remoteUser ?? "");
     setSshPort(mount.remotePort ? String(mount.remotePort) : "22");
@@ -443,7 +440,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setRemoteHostLabel(item.remoteHostLabel);
     setRemotePrefix(item.remotePrefix);
     setRemoteFlavor(item.remoteFlavor);
-    setRemoteShellFlavor(item.remoteShellFlavor ?? (item.remoteFlavor === "posix" ? "posix" : "unknown"));
+    setRemoteShellFlavor(item.remoteShellFlavor ?? "unknown");
     setLocalPrefix(item.localPrefix);
     setProtocol(item.protocol);
     setMountIdentity(item.mountIdentity);
@@ -481,7 +478,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
       setMappings(res.mappings);
       setMappingsRevision(res.revision);
       if (res.status === "conflict") {
-        toast.error(res.error ?? "Revision conflict");
+        toast.error(res.error ?? t("common.revisionConflict"));
       } else {
         resetMappingForm();
         toast.show(t("settings.saved"), { variant: "success" });
@@ -562,6 +559,21 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     try {
       const parsed = JSON.parse(raw) as Partial<DesktopHandoffRequest>;
       if (parsed.remoteHostId && parsed.remotePath) {
+        resolveGenRef.current += 1;
+        setWrongHostTarget(null);
+        setResolvedHandoff(null);
+        if (parsed.bindOnly) {
+          // Preserve bind-only intent from manual locator -> prefill mapping editor directly!
+          setHandoffReq(null);
+          setEditingMappingId(null);
+          setRemoteHostId(parsed.remoteHostId);
+          setRemoteHostLabel(parsed.remoteHostName ?? parsed.remoteHostId);
+          setRemotePrefix(parsed.remoteParentDir ?? parsed.remotePath);
+          setRemoteFlavor(parsed.remoteFlavor === "win32" ? "win32" : "posix");
+          setRemoteShellFlavor("unknown");
+          setManualLocator("");
+          return;
+        }
         const req: DesktopHandoffRequest = {
           requestId: randomUuidClient(),
           desktopHostId: host.id,
@@ -576,9 +588,6 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           createdAtMs: Date.now(),
           expiresAtMs: Date.now() + 60_000,
         };
-        resolveGenRef.current += 1;
-        setWrongHostTarget(null);
-        setResolvedHandoff(null);
         setHandoffReq(req);
         setManualLocator("");
         return;
@@ -754,7 +763,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
             theme={theme}
             tone="warning"
             icon="MonitorOff"
-            message={capabilities.desktopOpenUnavailableReason ?? "No GUI session detected"}
+            message={capabilities.desktopOpenUnavailableReason ?? t("common.noGuiSession")}
           />
         ) : null}
         {paired ? (
@@ -1088,7 +1097,9 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   variant={remoteFlavor === fl ? "primary" : "secondary"}
                   onPress={() => {
                     setRemoteFlavor(fl);
-                    setRemoteShellFlavor(fl === "posix" ? "posix" : "unknown");
+                    if (fl === "win32" && remoteShellFlavor === "posix") {
+                      setRemoteShellFlavor("unknown");
+                    }
                   }}
                 />
               ))}

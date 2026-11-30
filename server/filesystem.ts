@@ -16,7 +16,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import type { BigIntStats, Stats } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isUnsafeWindowsNamespace } from "../shared/frames";
 import type {
   ConflictPolicy,
@@ -30,7 +30,7 @@ import type {
   SortDirection,
   SortField,
 } from "../shared/schemas";
-import type { OperationJournal } from "./journal";
+import type { ObjectIdentity, OperationJournal } from "./journal";
 import {
   isFilesystemRoot,
   isPathWithin,
@@ -41,9 +41,10 @@ import {
 import { isInternalArtifactName, KeyedMutex, randomCap } from "./storage";
 
 export function formatRevision(st: Stats | BigIntStats): string {
-  const mtimeNs = "mtimeNs" in st && typeof st.mtimeNs === "bigint"
-    ? st.mtimeNs.toString()
-    : String(Math.trunc(Number(st.mtimeMs) * 1_000_000));
+  const mtimeNs =
+    "mtimeNs" in st && typeof st.mtimeNs === "bigint"
+      ? st.mtimeNs.toString()
+      : String(Math.trunc(Number(st.mtimeMs) * 1_000_000));
   return `${mtimeNs}:${String(st.size)}:${String(st.dev)}:${String(st.ino)}:${String(Number(st.mode) & 0o7777)}`;
 }
 
@@ -108,6 +109,46 @@ interface CachedListing {
   revision: string;
   items: RawListedItem[];
   expiresAtMs: number;
+}
+
+export interface CopiedFileRecord {
+  relativePath: string;
+  sourcePath: string;
+  sourceDev: bigint;
+  sourceIno: bigint;
+  sourceRevision: string;
+  destSize: number;
+  mode: number;
+}
+
+export interface CopiedDirRecord {
+  relativePath: string;
+  sourcePath: string;
+  sourceDev: bigint;
+  sourceIno: bigint;
+  mode: number;
+  copiedChildNames: string[];
+}
+
+export interface CopiedTreeManifest {
+  rootKind: "file" | "directory";
+  rootSourcePath: string;
+  rootSourceDev: bigint;
+  rootDirMode?: number;
+  /** Directories in pre-order (root first; iterating in reverse visits children before parents). */
+  directories: CopiedDirRecord[];
+  files: CopiedFileRecord[];
+}
+
+export interface ManifestCleanupResult {
+  fullyCleaned: boolean;
+  preservedPaths: string[];
+  errors: string[];
+}
+
+export interface PublishResult {
+  sourceRemoved: boolean;
+  sourceCleanupError?: string;
 }
 
 const MAX_LISTING_CACHE = 48;
@@ -200,8 +241,7 @@ export class FilesystemService {
   async openRoot(sessionId: string, rootId: string): Promise<DirectoryContext> {
     const session = this.roots.requireSession(sessionId);
     const root = this.roots.requireRootForSession(session, rootId);
-    const st = await lstat(root.canonicalPath);
-    if (!st.isDirectory()) throw new Error("Authorized root is no longer a directory");
+    await this.roots.verifyRootIdentity(root);
     return this.roots.buildDirectoryContext(session, root, root.canonicalPath, root.canonicalPath);
   }
 
@@ -213,9 +253,11 @@ export class FilesystemService {
   }> {
     const { session, handle } = this.roots.requireHandle(sessionId, dirCap);
     const currentCanonical = await realpath(handle.canonicalPath);
-    if (!this.roots.findAuthorizingRoot(session, currentCanonical)) {
+    const currentRoot = this.roots.findAuthorizingRoot(session, currentCanonical);
+    if (!currentRoot) {
       throw new Error("Current directory is no longer authorized");
     }
+    await this.roots.verifyRootIdentity(currentRoot);
     if (isFilesystemRoot(currentCanonical)) {
       return { status: "boundary", boundaryReason: "fs_root", proposedParentPath: null };
     }
@@ -231,6 +273,7 @@ export class FilesystemService {
         proposedParentPath: parentPath,
       };
     }
+    await this.roots.verifyRootIdentity(parentGrant);
     const readable = await access(parentPath, constants.R_OK)
       .then(() => true)
       .catch(() => false);
@@ -254,6 +297,7 @@ export class FilesystemService {
   }> {
     const session = this.roots.requireSession(sessionId);
     const root = this.roots.requireRootForSession(session, rootId);
+    await this.roots.verifyRootIdentity(root);
     const maxSegments = this.getHostSettings().maxPathSegments;
     if (segments.length > maxSegments) {
       return { status: "boundary", reason: `Path exceeds maximum segment depth (${maxSegments})` };
@@ -292,6 +336,7 @@ export class FilesystemService {
             reason: "Symbolic link target lies outside authorized roots",
           };
         }
+        await this.roots.verifyRootIdentity(targetGrant);
         currentPath = resolved;
       } else {
         currentPath = nextLexical;
@@ -307,6 +352,7 @@ export class FilesystemService {
         reason: "Resolved path lies outside authorized roots",
       };
     }
+    await this.roots.verifyRootIdentity(authorizingRoot);
     const finalStat = await lstat(finalCanonical, { bigint: true });
     if (finalStat.isDirectory()) {
       const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, finalCanonical, currentPath);
@@ -346,6 +392,7 @@ export class FilesystemService {
         reason: "Directory lies outside currently authorized roots",
       };
     }
+    await this.roots.verifyRootIdentity(authorizingRoot);
     const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, canonical, canonical);
     return { status: "ok", directory };
   }
@@ -368,17 +415,21 @@ export class FilesystemService {
     revision: string;
   }> {
     const { session, handle } = this.roots.requireHandle(input.session, input.dir);
-    let targetDir = handle.canonicalPath;
+    let targetDir: string;
     if (handle.isSymlink) {
+      // Verify BOTH the symlink's own parent confinement/root identity AND the resolved target's confinement/root identity!
+      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
       targetDir = await realpath(handle.lexicalPath);
+      await this.roots.assertConfinedNoSymlinkAncestors(session, targetDir, { allowFinalSymlink: false });
     } else {
-      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath);
+      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
       targetDir = await realpath(handle.lexicalPath);
     }
     const authorizingRoot = this.roots.findAuthorizingRoot(session, targetDir);
     if (!authorizingRoot) {
       throw new Error("Directory is outside authorized roots");
     }
+    await this.roots.verifyRootIdentity(authorizingRoot);
     const dirStat = await lstat(targetDir, { bigint: true });
     if (!dirStat.isDirectory()) {
       throw new Error("Target handle is not a directory");
@@ -459,8 +510,6 @@ export class FilesystemService {
       this.listingCache.set(queryKey, cached);
     }
 
-    // Allocate Cap handles ONLY for the returned page slice and re-stat every child so
-    // in-place file edits/chmod (which don't update parent dir mtime) never return stale metadata!
     const slice = cached.items.slice(startOffset, startOffset + input.limit);
     const pageItems: FileEntry[] = [];
     for (const item of slice) {
@@ -666,8 +715,25 @@ export class FilesystemService {
       input.op,
       "entry.create",
       { parentDir, kind: input.kind, name: input.name },
-      async () =>
+      async (updateEvidence) =>
         this.targetMutex.run(`entry:${parentDir}:${input.name}`, async () => {
+          // Re-verify ancestor confinement, root identity, and write authority INSIDE the lock right before creation!
+          const { root: liveRoot, ancestorIdentities } = await this.roots.assertConfinedNoSymlinkAncestors(
+            session,
+            parentDir,
+          );
+          if (!this.roots.hasWriteAccess(session, parentDir)) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: {
+                code: "boundary_denied",
+                message: "Write access to parent directory was revoked before create",
+              },
+              committedAt: new Date().toISOString(),
+            };
+          }
+
           const targetPath = join(parentDir, input.name);
           const existing = await statOptional(targetPath);
           if (existing) {
@@ -677,18 +743,48 @@ export class FilesystemService {
               conflict: {
                 code: "exists",
                 message: `Entry already exists: ${input.name}`,
-                existingEntry: await this.buildEntry(session, root.rootId, targetPath, existing),
+                existingEntry: await this.buildEntry(session, liveRoot.rootId, targetPath, existing),
               },
               committedAt: new Date().toISOString(),
             };
           }
-          if (input.kind === "directory") {
-            await mkdir(targetPath, { recursive: false });
-          } else {
-            const fd = await open(targetPath, "wx", 0o666);
-            await fd.close();
+
+          await updateEvidence({
+            phase: "publishing",
+            targetPath,
+            priorTargetRev: null,
+          });
+
+          try {
+            if (input.kind === "directory") {
+              await mkdir(targetPath, { recursive: false });
+              await this.roots.verifyAncestorChainUnchanged(liveRoot, ancestorIdentities);
+            } else {
+              const fd = await open(targetPath, "wx", 0o666);
+              try {
+                await this.roots.verifyOpenedFdConfinement(session, fd, targetPath, liveRoot, ancestorIdentities);
+              } finally {
+                await fd.close().catch(() => {});
+              }
+            }
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+              const raced = await statOptional(targetPath);
+              return {
+                op: input.op,
+                status: "conflict",
+                conflict: {
+                  code: "exists",
+                  message: `Entry already exists: ${input.name}`,
+                  existingEntry: raced ? await this.buildEntry(session, liveRoot.rootId, targetPath, raced) : undefined,
+                },
+                committedAt: new Date().toISOString(),
+              };
+            }
+            throw error;
           }
-          const created = await this.buildEntry(session, root.rootId, targetPath);
+
+          const created = await this.buildEntry(session, liveRoot.rootId, targetPath);
           return {
             op: input.op,
             status: "committed",
@@ -698,7 +794,6 @@ export class FilesystemService {
         }),
     );
 
-    // Reissue a fresh live handle when replaying a persisted committed receipt.
     if (receipt.status === "committed" && receipt.entry) {
       const targetPath = join(parentDir, input.name);
       const st = await statOptional(targetPath);
@@ -751,8 +846,27 @@ export class FilesystemService {
       input.op,
       "entry.rename",
       { sourcePath, expectedRev: input.expectedRev, name: input.name },
-      async () =>
+      async (updateEvidence) =>
         this.targetMutex.run(`dir:${parentDir}`, async () => {
+          // Re-verify confinement, root identity, protection, and write access INSIDE the lock!
+          await this.roots.assertConfinedNoSymlinkAncestors(session, sourcePath, { allowFinalSymlink: true });
+          if (this.roots.isProtectedFromDestruction(session, handle.canonicalPath)) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: { code: "protected_path", message: "Protected root or ancestor directory cannot be renamed" },
+              committedAt: new Date().toISOString(),
+            };
+          }
+          if (!this.roots.hasWriteAccess(session, parentDir)) {
+            return {
+              op: input.op,
+              status: "conflict",
+              conflict: { code: "boundary_denied", message: "Parent directory write access was revoked" },
+              committedAt: new Date().toISOString(),
+            };
+          }
+
           const srcStat = await statOptional(sourcePath);
           if (!srcStat) {
             return {
@@ -774,7 +888,9 @@ export class FilesystemService {
               committedAt: new Date().toISOString(),
             };
           }
+
           const destPath = join(parentDir, input.name);
+          let cleanupWarning: string | undefined;
           if (destPath !== sourcePath) {
             const existing = await statOptional(destPath);
             const isCaseOnlySameObject = existing !== null && isSameFilesystemObject(srcStat, existing);
@@ -790,11 +906,24 @@ export class FilesystemService {
                 committedAt: new Date().toISOString(),
               };
             }
-            if (!srcStat.isDirectory() && !isCaseOnlySameObject) {
-              // Atomic no-replace on regular files/links via link + unlink so racing files are NEVER overwritten!
+            await updateEvidence({
+              phase: "publishing",
+              targetPath: destPath,
+              priorTargetRev: isCaseOnlySameObject ? formatRevision(existing!) : null,
+              stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+            });
+
+            if (isCaseOnlySameObject) {
+              await rename(sourcePath, destPath);
+            } else if (!srcStat.isDirectory()) {
               try {
-                await link(sourcePath, destPath);
-                await unlink(sourcePath);
+                const pub = await publishFileNoReplace(sourcePath, destPath, {
+                  removeSource: true,
+                  mode: Number(srcStat.mode) & 0o777,
+                });
+                if (!pub.sourceRemoved && pub.sourceCleanupError) {
+                  cleanupWarning = `Renamed destination created, but original entry could not be unlinked: ${pub.sourceCleanupError}`;
+                }
               } catch (error) {
                 const code = (error as NodeJS.ErrnoException)?.code;
                 if (code === "EEXIST") {
@@ -810,27 +939,43 @@ export class FilesystemService {
                     committedAt: new Date().toISOString(),
                   };
                 }
-                if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
-                  if (await statOptional(destPath)) {
-                    const raced = await statOptional(destPath);
-                    return {
-                      op: input.op,
-                      status: "conflict",
-                      conflict: {
-                        code: "exists",
-                        message: `Destination already exists: ${input.name}`,
-                        existingEntry: raced ? await this.buildEntry(session, root.rootId, destPath, raced) : undefined,
-                      },
-                      committedAt: new Date().toISOString(),
-                    };
-                  }
-                  await rename(sourcePath, destPath);
-                } else {
-                  throw error;
+                if (code === "EOPNOTSUPP" || code === "ENOTSUP") {
+                  return {
+                    op: input.op,
+                    status: "conflict",
+                    conflict: {
+                      code: "unsupported",
+                      message: error instanceof Error ? error.message : "Filesystem does not support atomic no-replace rename",
+                    },
+                    committedAt: new Date().toISOString(),
+                  };
                 }
+                throw error;
               }
             } else {
-              await rename(sourcePath, destPath);
+              // Directory no-replace rename via OS-atomic mkdir + child move (NEVER overwrites a competing empty dir!).
+              try {
+                const pub = await publishDirectoryNoReplace(sourcePath, destPath, { expectedSrcStat: srcStat });
+                if (!pub.sourceRemoved && pub.sourceCleanupError) {
+                  cleanupWarning = `Renamed directory created, but original directory was not fully cleared: ${pub.sourceCleanupError}`;
+                }
+              } catch (error) {
+                const code = (error as NodeJS.ErrnoException)?.code;
+                if (code === "EEXIST") {
+                  const raced = await statOptional(destPath);
+                  return {
+                    op: input.op,
+                    status: "conflict",
+                    conflict: {
+                      code: "exists",
+                      message: `Destination already exists: ${input.name}`,
+                      existingEntry: raced ? await this.buildEntry(session, root.rootId, destPath, raced) : undefined,
+                    },
+                    committedAt: new Date().toISOString(),
+                  };
+                }
+                throw error;
+              }
             }
           }
           const entry = await this.buildEntry(session, root.rootId, destPath);
@@ -838,10 +983,11 @@ export class FilesystemService {
             op: input.op,
             status: "committed",
             entry,
+            ...(cleanupWarning ? { message: cleanupWarning } : {}),
             committedAt: new Date().toISOString(),
           };
         }),
-      { targetPath: join(parentDir, input.name) },
+      { targetPath: join(parentDir, input.name), phase: "staging" },
     );
   }
 
@@ -853,7 +999,14 @@ export class FilesystemService {
     sourceStat: BigIntStats;
     policy: ConflictPolicy;
   }): Promise<
-    | { action: "proceed"; destPath: string; replaceExisting: boolean }
+    | {
+        action: "proceed";
+        destPath: string;
+        replaceExisting: boolean;
+        existingCanonical?: string;
+        existingIdentity?: ObjectIdentity;
+        existingRev?: string;
+      }
     | { action: "skip" }
     | { action: "conflict"; conflict: MutationConflict }
   > {
@@ -905,7 +1058,30 @@ export class FilesystemService {
       };
     }
 
-    // policy === "replace": never merge file <-> directory or wipe non-empty directory.
+    // policy === "replace": verify protection and effective write access on the EXACT existing destination!
+    const existingCanonical = existing.isSymbolicLink() ? resolve(baseTarget) : await realpath(baseTarget);
+    if (this.roots.isProtectedFromDestruction(input.session, existingCanonical)) {
+      return {
+        action: "conflict",
+        conflict: {
+          code: "protected_path",
+          message: `Protected workspace or authorized root cannot be replaced: ${input.desiredName}`,
+          existingEntry: await this.buildEntry(input.session, input.destRootId, baseTarget, existing),
+        },
+      };
+    }
+    if (!this.roots.hasWriteAccess(input.session, existingCanonical)) {
+      return {
+        action: "conflict",
+        conflict: {
+          code: "boundary_denied",
+          message: `Destination is restricted to read-only access and cannot be replaced: ${input.desiredName}`,
+          existingEntry: await this.buildEntry(input.session, input.destRootId, baseTarget, existing),
+        },
+      };
+    }
+
+    // Never merge file <-> directory or wipe non-empty directory.
     const existingKind = entryKindFromStats(existing);
     const sourceKind = entryKindFromStats(input.sourceStat);
     if (existingKind !== sourceKind) {
@@ -931,16 +1107,24 @@ export class FilesystemService {
         };
       }
     }
-    return { action: "proceed", destPath: baseTarget, replaceExisting: true };
+    return {
+      action: "proceed",
+      destPath: baseTarget,
+      replaceExisting: true,
+      existingCanonical,
+      existingIdentity: { dev: String(existing.dev), ino: String(existing.ino) },
+      existingRev: formatRevision(existing),
+    };
   }
 
   /**
    * Copies a file or directory tree into a fresh destination path safely:
-   * - Never follows symlinks or crosses mount boundaries (`st.dev !== rootDev` or Linux nested bind-mounts).
-   * - Excludes FilePort private plugin data & staging artifacts.
-   * - Captures exact per-file snapshots (`revision`, `size`) for EVERY copied regular file so callers
-   *   (e.g. cross-volume EXDEV move/trash) can verify ALL descendants before deleting source!
-   * - Preserves directory and file permissions including `mode === 0` (`0o000`).
+   * - Never follows symlinks or crosses mount boundaries (`st.dev !== rootDev` or Linux nested bind-mounts on dirs OR files).
+   * - Excludes FilePort private plugin data & staging artifacts, with an optional narrow `allowSourcePrefix`
+   *   exclusively for verified trash restore payloads.
+   * - Records a full `CopiedTreeManifest` (directory membership, object identities, revisions, sizes, modes) so
+   *   cross-volume move/trash can verify BOTH source AND destination and NEVER delete uncopied descendants!
+   * - Preserves directory and file permissions fail-closed (no swallowed chmod failures).
    */
   async copyTreeSafe(input: {
     sourcePath: string;
@@ -950,7 +1134,11 @@ export class FilesystemService {
     counter: { count: number };
     shouldCancel: () => boolean;
     strictComplete?: boolean;
-  }): Promise<{ skippedCount: number; fileSnapshots: CopiedFileSnapshot[] }> {
+    /** Narrowly exempts a verified trash payload root prefix while still rejecting internal staging/meta files. */
+    allowSourcePrefix?: string;
+    /** Keep the top-level copied directory at 0o700 so publishDirectoryNoReplace can move children before applying final mode. */
+    deferRootDirMode?: boolean;
+  }): Promise<{ skippedCount: number; skippedReasons: string[]; manifest: CopiedTreeManifest }> {
     if (input.shouldCancel()) throw new Error("Operation cancelled");
     const srcStat = await lstat(input.sourcePath, { bigint: true });
     if (srcStat.isSymbolicLink()) {
@@ -961,28 +1149,48 @@ export class FilesystemService {
     }
 
     const rootDev = srcStat.dev;
-    const linuxMounts = await readLinuxMountpoints();
+    const linuxMounts = await readLinuxMountpoints({ required: Boolean(input.strictComplete) });
     const resolvedRoot = resolve(input.sourcePath);
+    const allowedPrefix = input.allowSourcePrefix ? resolve(input.allowSourcePrefix) : null;
     let skippedCount = 0;
-    const fileSnapshots: CopiedFileSnapshot[] = [];
+    const skippedReasons: string[] = [];
+    const directories: CopiedDirRecord[] = [];
+    const files: CopiedFileRecord[] = [];
 
-    const walk = async (src: string, dst: string, depth: number): Promise<void> => {
+    const recordSkip = (reason: string) => {
+      skippedCount += 1;
+      if (skippedReasons.length < 10 && !skippedReasons.includes(reason)) {
+        skippedReasons.push(reason);
+      }
+    };
+
+    const isExcludedForCopy = (candidatePath: string): boolean => {
+      const name = basename(candidatePath);
+      if (isInternalArtifactName(name)) return true;
+      const resolved = resolve(candidatePath);
+      if (allowedPrefix && isPathWithin(allowedPrefix, resolved)) {
+        return false;
+      }
+      return this.roots.isExcludedInternalPath(resolved, name);
+    };
+
+    const walk = async (src: string, dst: string, relPath: string, depth: number): Promise<boolean> => {
       if (input.shouldCancel()) throw new Error("Operation cancelled");
       if (depth > input.maxDepth) throw new Error(`Copy exceeded maximum path depth (${input.maxDepth})`);
-      if (this.roots.isExcludedInternalPath(src)) {
+      if (isExcludedForCopy(src)) {
         if (input.strictComplete) {
           throw new Error("Cannot move directory containing FilePort private plugin data");
         }
-        skippedCount += 1;
-        return;
+        recordSkip(`excluded:${basename(src)}`);
+        return false;
       }
       const st = await lstat(src, { bigint: true });
       if (st.isSymbolicLink()) {
         if (input.strictComplete) {
           throw new Error(`Cross-volume move cannot transfer symbolic link safely: ${basename(src)}`);
         }
-        skippedCount += 1;
-        return;
+        recordSkip(`symlink:${basename(src)}`);
+        return false;
       }
       const resolvedSrc = resolve(src);
       const isNestedMount =
@@ -991,8 +1199,8 @@ export class FilesystemService {
         if (input.strictComplete) {
           throw new Error(`Cross-volume move cannot cross nested mountpoint: ${basename(src)}`);
         }
-        skippedCount += 1;
-        return;
+        recordSkip(`mountpoint:${basename(src)}`);
+        return false;
       }
       input.counter.count += 1;
       if (input.counter.count > input.maxEntries) {
@@ -1000,36 +1208,71 @@ export class FilesystemService {
       }
       if (st.isDirectory()) {
         const dirMode = Number(st.mode) & 0o777;
-        // Create writable while populating children, then restore exact permissions (including 0o555/0o000).
         await mkdir(dst, { recursive: false, mode: 0o700 });
+        const dirRecord: CopiedDirRecord = {
+          relativePath: relPath,
+          sourcePath: src,
+          sourceDev: st.dev,
+          sourceIno: st.ino,
+          mode: dirMode,
+          copiedChildNames: [],
+        };
+        directories.push(dirRecord);
+
         const children = await readdir(src);
         for (const child of children) {
-          await walk(join(src, child), join(dst, child), depth + 1);
+          const childRel = relPath ? join(relPath, child) : child;
+          const copiedChild = await walk(join(src, child), join(dst, child), childRel, depth + 1);
+          if (copiedChild) {
+            dirRecord.copiedChildNames.push(child);
+          }
         }
-        if (process.platform !== "win32") {
-          await chmod(dst, dirMode).catch(() => {});
+        if (process.platform !== "win32" && !(depth === 0 && input.deferRootDirMode)) {
+          await chmod(dst, dirMode);
+          const postDirStat = await lstat(dst);
+          if ((postDirStat.mode & 0o777) !== dirMode) {
+            throw new Error(`Failed to preserve directory permissions on ${basename(dst)}`);
+          }
         }
-      } else if (st.isFile()) {
-        const copied = await copySingleFileAtomic(src, dst, Number(st.mode) & 0o777, {
+        return true;
+      }
+      if (st.isFile()) {
+        const fileMode = Number(st.mode) & 0o777;
+        const copied = await copySingleFileAtomic(src, dst, fileMode, {
           allowReplace: false,
           expectedSrcStat: st,
         });
-        fileSnapshots.push({
+        files.push({
+          relativePath: relPath,
           sourcePath: src,
-          destPath: dst,
-          revision: copied.sourcePostRev,
-          size: copied.size,
+          sourceDev: st.dev,
+          sourceIno: st.ino,
+          sourceRevision: copied.sourcePostRev,
+          destSize: copied.size,
+          mode: fileMode,
         });
-      } else {
-        if (input.strictComplete) {
-          throw new Error(`Cross-volume move cannot transfer special filesystem entry: ${basename(src)}`);
-        }
-        skippedCount += 1;
+        return true;
       }
+      if (input.strictComplete) {
+        throw new Error(`Cross-volume move cannot transfer special filesystem entry: ${basename(src)}`);
+      }
+      recordSkip(`special:${basename(src)}`);
+      return false;
     };
 
-    await walk(input.sourcePath, input.destPath, 0);
-    return { skippedCount, fileSnapshots };
+    await walk(input.sourcePath, input.destPath, "", 0);
+    return {
+      skippedCount,
+      skippedReasons,
+      manifest: {
+        rootKind: srcStat.isDirectory() ? "directory" : "file",
+        rootSourcePath: input.sourcePath,
+        rootSourceDev: rootDev,
+        rootDirMode: srcStat.isDirectory() ? Number(srcStat.mode) & 0o777 : undefined,
+        directories,
+        files,
+      },
+    };
   }
 
   private evictListingCacheIfNeeded(): void {
@@ -1052,29 +1295,172 @@ export class FilesystemService {
   }
 }
 
-export interface CopiedFileSnapshot {
-  sourcePath: string;
-  destPath: string;
-  revision: string;
-  size: number;
-}
-
-/** Verifies EVERY copied descendant regular file on source still matches its snapshot before source deletion. */
-export async function verifyCopiedFileSnapshots(snapshots: CopiedFileSnapshot[]): Promise<void> {
-  for (const snap of snapshots) {
-    const st = await statOptional(snap.sourcePath);
-    if (!st || !st.isFile() || formatRevision(st) !== snap.revision || Number(st.size) !== snap.size) {
-      throw new Error(`Descendant source file changed concurrently during cross-volume move: ${basename(snap.sourcePath)}`);
+/**
+ * Verifies BEFORE publishing that EVERY copied directory kept its exact `(dev, ino)` and exact
+ * child-name membership (no uncopied files appeared in nested directories!) AND EVERY copied
+ * file kept its exact `(dev, ino)`, revision, and size.
+ */
+export async function verifyCopiedTreeManifestOnSource(manifest: CopiedTreeManifest): Promise<void> {
+  for (const dir of manifest.directories) {
+    const st = await statOptional(dir.sourcePath);
+    if (!st || st.isSymbolicLink() || !st.isDirectory() || st.dev !== dir.sourceDev || st.ino !== dir.sourceIno) {
+      throw new Error(`Source directory changed concurrently during cross-volume move: ${basename(dir.sourcePath)}`);
+    }
+    const currentNames = await readdir(dir.sourcePath);
+    const copiedSet = new Set(dir.copiedChildNames);
+    for (const name of currentNames) {
+      if (!copiedSet.has(name)) {
+        throw new Error(
+          `Uncopied descendant appeared in source directory during cross-volume move: ${join(dir.relativePath || ".", name)}`,
+        );
+      }
+    }
+    if (currentNames.length !== copiedSet.size) {
+      throw new Error(`Source directory membership changed during cross-volume move: ${basename(dir.sourcePath)}`);
     }
   }
+  for (const file of manifest.files) {
+    const st = await statOptional(file.sourcePath);
+    if (
+      !st ||
+      st.isSymbolicLink() ||
+      !st.isFile() ||
+      st.dev !== file.sourceDev ||
+      st.ino !== file.sourceIno ||
+      formatRevision(st) !== file.sourceRevision ||
+      Number(st.size) !== file.destSize
+    ) {
+      throw new Error(`Descendant source file changed concurrently during cross-volume move: ${basename(file.sourcePath)}`);
+    }
+  }
+}
+
+/**
+ * Verifies AFTER publishing and BEFORE deleting source that EVERY directory and regular file in
+ * `manifest` is present at `publishedRootPath` with matching type and byte size.
+ */
+export async function verifyPublishedTreeManifestOnDestination(
+  manifest: CopiedTreeManifest,
+  publishedRootPath: string,
+): Promise<void> {
+  for (const dir of manifest.directories) {
+    const dstPath = dir.relativePath ? join(publishedRootPath, dir.relativePath) : publishedRootPath;
+    const st = await statOptional(dstPath);
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Published destination directory missing during verification: ${dir.relativePath || basename(publishedRootPath)}`);
+    }
+  }
+  for (const file of manifest.files) {
+    const dstPath = file.relativePath ? join(publishedRootPath, file.relativePath) : publishedRootPath;
+    const st = await statOptional(dstPath);
+    if (!st || st.isSymbolicLink() || !st.isFile() || Number(st.size) !== file.destSize) {
+      throw new Error(`Published destination file verification failed: ${file.relativePath || basename(publishedRootPath)}`);
+    }
+  }
+}
+
+/**
+ * Manifest-driven bottom-up source remover for cross-volume moves/trash:
+ * - NEVER enumerates and deletes arbitrary entries!
+ * - Unlinks ONLY files in `manifest.files` whose current `(dev, ino, revision, size)` STILL match the copied snapshot.
+ * - Removes ONLY directories in `manifest.directories` (deepest first) whose `(dev, ino)` still match AND that are completely empty.
+ * - Preserves every unexpected, newly-added, or modified descendant untouched and returns them in `preservedPaths`.
+ */
+export async function removeVerifiedManifestSource(
+  manifest: CopiedTreeManifest,
+  shouldAbort?: () => boolean,
+): Promise<ManifestCleanupResult> {
+  const preservedPaths: string[] = [];
+  const errors: string[] = [];
+  const linuxMounts = await readLinuxMountpoints({ required: true });
+  const rootResolved = resolve(manifest.rootSourcePath);
+
+  for (const file of manifest.files) {
+    if (shouldAbort?.()) {
+      errors.push("Cleanup aborted before all source files were removed");
+      break;
+    }
+    const label = file.relativePath || basename(file.sourcePath);
+    try {
+      const st = await statOptional(file.sourcePath);
+      if (!st) continue;
+      const resolvedFile = resolve(file.sourcePath);
+      if (resolvedFile !== rootResolved && linuxMounts.has(resolvedFile)) {
+        preservedPaths.push(label);
+        errors.push(`Refusing to unlink mounted file: ${label}`);
+        continue;
+      }
+      if (
+        st.isSymbolicLink() ||
+        !st.isFile() ||
+        st.dev !== file.sourceDev ||
+        st.ino !== file.sourceIno ||
+        formatRevision(st) !== file.sourceRevision ||
+        Number(st.size) !== file.destSize
+      ) {
+        preservedPaths.push(label);
+        continue;
+      }
+      await unlink(file.sourcePath);
+    } catch (error) {
+      preservedPaths.push(label);
+      errors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  for (let i = manifest.directories.length - 1; i >= 0; i -= 1) {
+    if (shouldAbort?.()) {
+      errors.push("Cleanup aborted before all source directories were removed");
+      break;
+    }
+    const dir = manifest.directories[i];
+    const label = dir.relativePath || basename(dir.sourcePath);
+    try {
+      const st = await statOptional(dir.sourcePath);
+      if (!st) continue;
+      const resolvedDir = resolve(dir.sourcePath);
+      if (resolvedDir !== rootResolved && linuxMounts.has(resolvedDir)) {
+        preservedPaths.push(label);
+        errors.push(`Refusing to remove mounted directory: ${label}`);
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== dir.sourceDev || st.ino !== dir.sourceIno) {
+        preservedPaths.push(label);
+        continue;
+      }
+      const remaining = await readdir(dir.sourcePath);
+      if (remaining.length > 0) {
+        for (const extra of remaining) {
+          const extraLabel = dir.relativePath ? join(dir.relativePath, extra) : extra;
+          if (!preservedPaths.includes(extraLabel)) {
+            preservedPaths.push(extraLabel);
+          }
+        }
+        continue;
+      }
+      await rmdir(dir.sourcePath);
+    } catch (error) {
+      preservedPaths.push(label);
+      errors.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  return {
+    fullyCleaned: preservedPaths.length === 0 && errors.length === 0,
+    preservedPaths,
+    errors,
+  };
 }
 
 function unescapeMountinfoToken(token: string): string {
   return token.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(Number.parseInt(oct, 8)));
 }
 
-/** Reads Linux `/proc/self/mountinfo` to detect nested bind-mounts that share `st_dev` with their parent. */
-export async function readLinuxMountpoints(): Promise<Set<string>> {
+/**
+ * Reads Linux `/proc/self/mountinfo` to detect nested bind-mounts (directories AND files) that share `st_dev`.
+ * When `options.required === true` on Linux, fails closed if `/proc/self/mountinfo` cannot be read.
+ */
+export async function readLinuxMountpoints(options: { required?: boolean } = {}): Promise<Set<string>> {
   const result = new Set<string>();
   if (process.platform !== "linux") return result;
   try {
@@ -1086,8 +1472,12 @@ export async function readLinuxMountpoints(): Promise<Set<string>> {
         result.add(resolve(unescapeMountinfoToken(fields[4])));
       }
     }
-  } catch {
-    // Ignore when /proc/self/mountinfo is unavailable in restricted sandboxes.
+  } catch (error) {
+    if (options.required) {
+      throw new Error(
+        `Cannot determine Linux mount boundaries (/proc/self/mountinfo unreadable): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   return result;
 }
@@ -1111,8 +1501,9 @@ export async function unlinkIfOwned(targetPath: string, expectedDev: bigint, exp
 }
 
 /**
- * Bottom-up safe tree removal that NEVER follows symlinks, NEVER crosses `st_dev` mount boundaries,
- * and NEVER descends into Linux nested bind-mounts (even when sharing `st_dev`).
+ * Bottom-up safe tree removal for owned staging/trash directories that NEVER follows symlinks,
+ * NEVER crosses `st_dev` mount boundaries, NEVER descends into Linux nested bind-mounts (files or dirs),
+ * and fails closed on Linux if `/proc/self/mountinfo` cannot be read!
  */
 export async function safeRemoveTree(
   rootPath: string,
@@ -1122,7 +1513,8 @@ export async function safeRemoveTree(
   const rootStat = await statOptional(rootPath);
   if (!rootStat) return;
   const dev = expectedDev ?? rootStat.dev;
-  const linuxMounts = await readLinuxMountpoints();
+  const linuxMounts = await readLinuxMountpoints({ required: true });
+  const rootResolved = resolve(rootPath);
 
   const removeNode = async (current: string, isRoot: boolean): Promise<void> => {
     if (shouldAbort?.()) throw new Error("Operation cancelled");
@@ -1131,14 +1523,14 @@ export async function safeRemoveTree(
     if (st.dev !== dev) {
       throw new Error(`Refusing to delete across mountpoint boundary: ${basename(current)}`);
     }
-    if (!isRoot && linuxMounts.has(resolve(current))) {
+    const resolvedCur = resolve(current);
+    if (!isRoot && resolvedCur !== rootResolved && linuxMounts.has(resolvedCur)) {
       throw new Error(`Refusing to delete nested mountpoint: ${basename(current)}`);
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
       await unlink(current);
       return;
     }
-    // Ensure owner read/write/exec on POSIX if removing a read-only copied directory we own.
     const children = await readdir(current);
     for (const child of children) {
       await removeNode(join(current, child), false);
@@ -1150,32 +1542,266 @@ export async function safeRemoveTree(
 }
 
 /**
- * Publishes `srcPath` to `destPath` without overwriting any existing entry at `destPath`.
- * Uses atomic POSIX `link` + `unlink`; throws `EEXIST` if a competing entry exists.
+ * Publishes `srcPath` to `destPath` WITHOUT EVER overwriting any competing entry at `destPath`:
+ * 1. Tries OS-atomic `link(srcPath, destPath)` -> throws `EEXIST` if destination exists, or `EXDEV` across volumes.
+ *    If `options.removeSource !== false`, unlinks `srcPath` and explicitly reports any unlink failure instead of swallowing it!
+ * 2. When hard links are unsupported on the same filesystem (`EPERM` / `ENOTSUP` / `ENOSYS`):
+ *    - For regular files, uses OS-atomic `open(destPath, "wx", mode)` (NEVER falls back to racy `rename`!),
+ *      copies & verifies source revision + permissions, and tracks source removal cleanly.
+ *    - For symbolic links / special entries, throws `EOPNOTSUPP` instead of calling racy `rename`.
  */
-export async function publishFileNoReplace(srcPath: string, destPath: string): Promise<void> {
+export async function publishFileNoReplace(
+  srcPath: string,
+  destPath: string,
+  options: { removeSource?: boolean; mode?: number } = {},
+): Promise<PublishResult> {
+  const removeSource = options.removeSource !== false;
   try {
     await link(srcPath, destPath);
-    await unlink(srcPath).catch(() => {});
-    return;
+    if (!removeSource) return { sourceRemoved: false };
+    try {
+      await unlink(srcPath);
+      return { sourceRemoved: true };
+    } catch (unlinkErr) {
+      if ((unlinkErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { sourceRemoved: true };
+      }
+      return {
+        sourceRemoved: false,
+        sourceCleanupError: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
+      };
+    }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST") throw error;
-    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV") throw error;
+    if (code === "EEXIST" || code === "EXDEV") throw error;
+    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS") throw error;
   }
-  if (await statOptional(destPath)) {
-    const err = new Error(`Destination already exists: ${basename(destPath)}`) as NodeJS.ErrnoException;
-    err.code = "EEXIST";
+
+  // Hard links unsupported on this filesystem: NEVER fall back to racy rename!
+  const srcStat = await lstat(srcPath, { bigint: true });
+  const destParentStat = await lstat(dirname(destPath), { bigint: true });
+  if (srcStat.dev !== destParentStat.dev) {
+    const exdev = new Error("Cross-device link not permitted") as NodeJS.ErrnoException;
+    exdev.code = "EXDEV";
+    throw exdev;
+  }
+  if (!srcStat.isFile()) {
+    const err = new Error(
+      `Filesystem does not support atomic no-replace publication for non-regular entry: ${basename(srcPath)}`,
+    ) as NodeJS.ErrnoException;
+    err.code = "EOPNOTSUPP";
     throw err;
   }
-  await rename(srcPath, destPath);
+
+  const effectiveMode = typeof options.mode === "number" ? options.mode & 0o777 : Number(srcStat.mode) & 0o777;
+  const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const reader = await open(srcPath, readFlags);
+  let writer: Awaited<ReturnType<typeof open>> | null = null;
+  let destIdentity: { dev: bigint; ino: bigint } | null = null;
+  try {
+    const preReaderStat = await reader.stat({ bigint: true });
+    if (!preReaderStat.isFile() || preReaderStat.dev !== srcStat.dev || preReaderStat.ino !== srcStat.ino) {
+      throw new Error(`Source file changed before exclusive publication: ${basename(srcPath)}`);
+    }
+    const sourcePreRev = formatRevision(preReaderStat);
+
+    // OS-atomic O_CREAT | O_EXCL (`wx`) — guaranteed never to overwrite any competing file!
+    writer = await open(destPath, "wx", 0o600);
+    const createdStat = await writer.stat({ bigint: true });
+    destIdentity = { dev: createdStat.dev, ino: createdStat.ino };
+
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await reader.read(buf, 0, buf.byteLength, offset);
+      if (bytesRead === 0) break;
+      let writtenTotal = 0;
+      while (writtenTotal < bytesRead) {
+        const res = await writer.write(buf, writtenTotal, bytesRead - writtenTotal, offset + writtenTotal);
+        if (res.bytesWritten <= 0) throw new Error("Short write during exclusive no-replace publication");
+        writtenTotal += res.bytesWritten;
+      }
+      offset += bytesRead;
+    }
+
+    const postReaderStat = await reader.stat({ bigint: true });
+    if (formatRevision(postReaderStat) !== sourcePreRev || Number(postReaderStat.size) !== offset) {
+      throw new Error(`Source file changed concurrently during exclusive publication: ${basename(srcPath)}`);
+    }
+
+    if (process.platform !== "win32") {
+      await writer.chmod(effectiveMode);
+      const postModeStat = await writer.stat();
+      if ((postModeStat.mode & 0o777) !== effectiveMode) {
+        throw new Error(`Failed to preserve permissions during exclusive publication of ${basename(destPath)}`);
+      }
+    }
+    await writer.sync();
+    await writer.close();
+    writer = null;
+    destIdentity = null;
+  } catch (error) {
+    if (writer) await writer.close().catch(() => {});
+    if (destIdentity) {
+      await unlinkIfOwned(destPath, destIdentity.dev, destIdentity.ino);
+    }
+    throw error;
+  } finally {
+    await reader.close().catch(() => {});
+  }
+
+  if (!removeSource) return { sourceRemoved: false };
+  try {
+    await unlink(srcPath);
+    return { sourceRemoved: true };
+  } catch (unlinkErr) {
+    if ((unlinkErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { sourceRemoved: true };
+    }
+    return {
+      sourceRemoved: false,
+      sourceCleanupError: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
+    };
+  }
+}
+
+/**
+ * Publishes directory `srcDir` into `destDir` WITHOUT EVER replacing an existing competing entry
+ * (including a competing empty directory, which POSIX `rename` would silently clobber!):
+ * - Throws `EXDEV` immediately if `srcDir` and `dirname(destDir)` are on different devices.
+ * - Atomically claims `destDir` via `mkdir(destDir, { recursive: false, mode: 0o700 })` (`EEXIST` on any competitor!).
+ * - Moves each direct child from `srcDir` into the newly-claimed empty `destDir`, restores `finalMode`,
+ *   and removes `srcDir` via `rmdir` (never deleting concurrently-added children in `srcDir`!).
+ */
+export async function publishDirectoryNoReplace(
+  srcDir: string,
+  destDir: string,
+  options: { finalMode?: number; expectedSrcStat?: BigIntStats } = {},
+): Promise<PublishResult> {
+  const srcStat = options.expectedSrcStat ?? (await lstat(srcDir, { bigint: true }));
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    throw new Error(`Source is not a regular directory: ${basename(srcDir)}`);
+  }
+  const destParentStat = await lstat(dirname(destDir), { bigint: true });
+  if (srcStat.dev !== destParentStat.dev) {
+    const exdev = new Error("Cross-device directory move") as NodeJS.ErrnoException;
+    exdev.code = "EXDEV";
+    throw exdev;
+  }
+
+  const targetMode = typeof options.finalMode === "number" ? options.finalMode & 0o777 : Number(srcStat.mode) & 0o777;
+  // OS-atomic exclusive directory creation — fails with EEXIST if ANY file, symlink, or empty dir exists!
+  await mkdir(destDir, { recursive: false, mode: 0o700 });
+
+  const movedChildren: Array<{ name: string; isDir: boolean }> = [];
+  const sourceCleanupErrors: string[] = [];
+
+  try {
+    const children = await readdir(srcDir);
+    for (const child of children) {
+      const srcChild = join(srcDir, child);
+      const dstChild = join(destDir, child);
+      const childStat = await lstat(srcChild, { bigint: true });
+      if (childStat.isDirectory()) {
+        // dstChild is inside our freshly claimed empty destDir.
+        await rename(srcChild, dstChild);
+        movedChildren.push({ name: child, isDir: true });
+      } else {
+        const pub = await publishFileNoReplace(srcChild, dstChild, {
+          removeSource: true,
+          mode: Number(childStat.mode) & 0o777,
+        });
+        if (!pub.sourceRemoved && pub.sourceCleanupError) {
+          sourceCleanupErrors.push(`${child}: ${pub.sourceCleanupError}`);
+        }
+        movedChildren.push({ name: child, isDir: false });
+      }
+    }
+
+    if (process.platform !== "win32") {
+      await chmod(destDir, targetMode);
+      const postModeStat = await lstat(destDir);
+      if ((postModeStat.mode & 0o777) !== targetMode) {
+        throw new Error(`Failed to preserve directory permissions on ${basename(destDir)}`);
+      }
+    }
+  } catch (error) {
+    // Roll back children we moved back into srcDir (without overwriting anything) and remove destDir if empty.
+    for (let i = movedChildren.length - 1; i >= 0; i -= 1) {
+      const item = movedChildren[i];
+      const srcChild = join(srcDir, item.name);
+      const dstChild = join(destDir, item.name);
+      if (!(await statOptional(srcChild))) {
+        if (item.isDir) {
+          await rename(dstChild, srcChild).catch(() => {});
+        } else {
+          await publishFileNoReplace(dstChild, srcChild, { removeSource: true }).catch(() => {});
+        }
+      }
+    }
+    await rmdir(destDir).catch(() => {});
+    throw error;
+  }
+
+  try {
+    await rmdir(srcDir);
+  } catch (rmdirErr) {
+    if ((rmdirErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      sourceCleanupErrors.push(rmdirErr instanceof Error ? rmdirErr.message : String(rmdirErr));
+    }
+  }
+
+  return sourceCleanupErrors.length === 0
+    ? { sourceRemoved: true }
+    : { sourceRemoved: false, sourceCleanupError: sourceCleanupErrors.join("; ") };
+}
+
+/**
+ * Restores a displaced replace backup back to `destPath` WITHOUT EVER overwriting a new competing entry
+ * that appeared at `destPath`. If rollback encounters a competing entry or fails, retains `backupPath` intact on disk!
+ */
+export async function rollbackBackupSafe(
+  backupPath: string,
+  destPath: string,
+  expectedBackupIdentity?: ObjectIdentity,
+): Promise<{ restored: boolean; retainedBackupPath?: string; reason?: string }> {
+  const bakStat = await statOptional(backupPath);
+  if (!bakStat) {
+    return { restored: false, reason: "backup_missing" };
+  }
+  if (
+    expectedBackupIdentity &&
+    (String(bakStat.dev) !== expectedBackupIdentity.dev || String(bakStat.ino) !== expectedBackupIdentity.ino)
+  ) {
+    return { restored: false, retainedBackupPath: backupPath, reason: "backup_identity_mismatch" };
+  }
+  try {
+    if (bakStat.isDirectory()) {
+      await publishDirectoryNoReplace(backupPath, destPath, { expectedSrcStat: bakStat });
+    } else {
+      const pub = await publishFileNoReplace(backupPath, destPath, {
+        removeSource: true,
+        mode: Number(bakStat.mode) & 0o777,
+      });
+      if (!pub.sourceRemoved && pub.sourceCleanupError) {
+        return { restored: true, retainedBackupPath: backupPath, reason: pub.sourceCleanupError };
+      }
+    }
+    return { restored: true };
+  } catch (error) {
+    return {
+      restored: false,
+      retainedBackupPath: backupPath,
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 /**
  * Copies a single file to `destPath` safely via an exclusive same-directory temp file:
  * - Opens source with `O_NOFOLLOW` and verifies `(dev, ino)` & pre/post revision stability.
- * - Preserves exact permissions including `mode === 0` (`0o000`).
- * - Publishes via atomic no-replace (`link` + `unlink`) unless `allowReplace: true`.
+ * - Preserves exact permissions fail-closed (verifies mode on descriptor before publishing!).
+ * - Publishes via OS-atomic no-replace (`publishFileNoReplace`) unless `allowReplace: true`.
  * - On error, unlinks the temp file ONLY if `(dev, ino)` matches our created file.
  */
 export async function copySingleFileAtomic(
@@ -1230,7 +1856,13 @@ export async function copySingleFileAtomic(
     }
 
     if (process.platform !== "win32") {
-      await writer.chmod(effectiveMode).catch(() => {});
+      await writer.chmod(effectiveMode);
+      const postModeStat = await writer.stat();
+      if ((postModeStat.mode & 0o777) !== effectiveMode) {
+        throw new Error(
+          `Failed to preserve file permissions on ${basename(destPath)} (expected ${effectiveMode.toString(8)}, got ${(postModeStat.mode & 0o777).toString(8)})`,
+        );
+      }
     }
     await writer.sync();
     await writer.close();
@@ -1239,7 +1871,10 @@ export async function copySingleFileAtomic(
     if (options.allowReplace) {
       await rename(tmpPath, destPath);
     } else {
-      await publishFileNoReplace(tmpPath, destPath);
+      const pub = await publishFileNoReplace(tmpPath, destPath, { removeSource: true, mode: effectiveMode });
+      if (!pub.sourceRemoved && tmpIdentity) {
+        await unlinkIfOwned(tmpPath, tmpIdentity.dev, tmpIdentity.ino);
+      }
     }
     tmpIdentity = null;
     return { sourcePreRev, sourcePostRev, size: offset };

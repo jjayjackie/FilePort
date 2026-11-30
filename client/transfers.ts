@@ -63,6 +63,16 @@ export interface TransferConflictPrompt {
   resolve(choice: ConflictPolicy): void;
 }
 
+export type TransferErrorCode =
+  | "keepBothDenied"
+  | "replaceDenied"
+  | "uploadFailed"
+  | "parentHandleUnavailable"
+  | "dirCollision"
+  | "checksumMismatch"
+  | "downloadPrepFailed"
+  | "targetDirUnavailable";
+
 export interface TransferItemState {
   id: string;
   direction: "upload" | "download";
@@ -73,6 +83,8 @@ export interface TransferItemState {
   totalBytes: number;
   serverTransferId?: string;
   error?: string;
+  errorCode?: TransferErrorCode;
+  errorParams?: Record<string, string | number>;
   conflict?: TransferConflictPrompt;
 }
 
@@ -216,7 +228,7 @@ export class TransferQueue {
 
       const parentCap = dirCaps.get(parentKey);
       if (!parentCap) {
-        failedDirs.set(dirRel, "Parent directory handle unavailable");
+        failedDirs.set(dirRel, "parentHandleUnavailable");
         continue;
       }
 
@@ -234,11 +246,8 @@ export class TransferQueue {
         } else if (receipt.status === "conflict" && receipt.conflict?.existingEntry?.kind === "directory") {
           dirCaps.set(dirRel, receipt.conflict.existingEntry.id);
         } else {
-          const reason =
-            receipt.conflict?.message ??
-            receipt.message ??
-            `Cannot create directory ${folderName} (collides with existing non-directory entry)`;
-          failedDirs.set(dirRel, reason);
+          const reason = receipt.conflict?.message ?? receipt.message;
+          failedDirs.set(dirRel, reason ?? `dirCollision:${folderName}`);
           this.items.unshift({
             id: randomUuidClient(),
             direction: "upload",
@@ -247,7 +256,9 @@ export class TransferQueue {
             phase: "failed",
             bytesTransferred: 0,
             totalBytes: 0,
-            error: reason,
+            ...(reason
+              ? { error: reason }
+              : { errorCode: "dirCollision" as const, errorParams: { name: folderName } }),
           });
         }
       } catch (error) {
@@ -298,6 +309,8 @@ export class TransferQueue {
 
       if (blockedReason || !parentCap) {
         // NEVER fall back to input.targetDirCap — mark the affected file failed explicitly!
+        const isParentCode = blockedReason === "parentHandleUnavailable";
+        const isDirCollision = blockedReason?.startsWith("dirCollision:");
         this.items.unshift({
           id: randomUuidClient(),
           direction: "upload",
@@ -306,7 +319,13 @@ export class TransferQueue {
           phase: "failed",
           bytesTransferred: 0,
           totalBytes: item.file.size,
-          error: blockedReason ?? `Target directory unavailable: ${parentKey || "/"}`,
+          ...(isParentCode
+            ? { errorCode: "parentHandleUnavailable" as const }
+            : isDirCollision
+              ? { errorCode: "dirCollision" as const, errorParams: { name: blockedReason!.slice("dirCollision:".length) } }
+              : blockedReason
+                ? { error: blockedReason }
+                : { errorCode: "targetDirUnavailable" as const, errorParams: { path: parentKey || "/" } }),
         });
         continue;
       }
@@ -379,13 +398,15 @@ export class TransferQueue {
         }
         if (choice === "keepBoth" && !prompt.canKeepBoth) {
           task.item.phase = "failed";
-          task.item.error = "Keeping a duplicate copy is not permitted for this conflict target";
+          task.item.error = undefined;
+          task.item.errorCode = "keepBothDenied";
           this.emit();
           return;
         }
         if (choice === "replace" && !prompt.canReplace) {
           task.item.phase = "failed";
-          task.item.error = "Replacement is not permitted for this conflict target";
+          task.item.error = undefined;
+          task.item.errorCode = "replaceDenied";
           this.emit();
           return;
         }
@@ -396,6 +417,8 @@ export class TransferQueue {
         task.item.bytesTransferred = 0;
         task.item.phase = "pending";
         task.item.error = undefined;
+        task.item.errorCode = undefined;
+        task.item.errorParams = undefined;
         this.pendingUploads.push(task);
         this.emit();
         this.pump();
@@ -404,6 +427,30 @@ export class TransferQueue {
     task.item.conflict = prompt;
     this.conflictUploads.set(task.item.id, task);
     this.emit();
+  }
+
+  /** Polls `transfer.status` while the server is committing a large cross-volume upload until a terminal outcome arrives. */
+  private async pollUntilCommitSettled(
+    task: UploadTask,
+    transferId: string,
+  ): Promise<RpcOutput<typeof transferStatus> | null> {
+    const MAX_POLLS = 600; // up to ~3 minutes for very large slow mounts
+    for (let i = 0; i < MAX_POLLS; i += 1) {
+      if (task.cancelled || this.disposed) return null;
+      const st = await task.rpc.transferStatus({ transfer: transferId }).catch(() => null);
+      if (!st) return null;
+      if (st.phase !== "committing") {
+        return st;
+      }
+      if (task.item.phase !== "committing") {
+        task.item.phase = "committing";
+        this.emit();
+      }
+      await new Promise<void>((r) => {
+        setTimeout(() => r(), 300);
+      });
+    }
+    return null;
   }
 
   private async runUploadTask(task: UploadTask): Promise<void> {
@@ -431,6 +478,14 @@ export class TransferQueue {
       });
 
       if (beginRes.status === "skipped") {
+        if (beginRes.receipt?.status === "committed") {
+          // Replayed settled commit from idempotent retry MUST render as committed, never skipped!
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        }
         task.item.phase = "skipped";
         this.emit();
         return;
@@ -535,22 +590,41 @@ export class TransferQueue {
         });
       } catch (finishErr) {
         if (task.cancelled || this.disposed) throw finishErr;
-        // Reconcile ambiguous upload.finish outcome via op.status and transfer.status BEFORE aborting!
-        const reconciledOp = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
-        if (reconciledOp?.found && reconciledOp.receipt) {
-          finishReceipt = reconciledOp.receipt;
+        // Reconcile slow cross-volume commits & RPC timeouts via transfer.status polling + op.status BEFORE aborting!
+        const polled = await this.pollUntilCommitSettled(task, transferId);
+        if (polled?.finalReceipt) {
+          finishReceipt = polled.finalReceipt;
+        } else if (polled?.phase === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
         } else {
-          const reconciledTransfer = await rpc.transferStatus({ transfer: transferId }).catch(() => null);
-          if (reconciledTransfer?.finalReceipt) {
-            finishReceipt = reconciledTransfer.finalReceipt;
-          } else if (reconciledTransfer?.phase === "committed") {
-            task.item.phase = "committed";
-            task.item.bytesTransferred = task.file.size;
-            this.emit();
-            if (!this.disposed) task.onDirectoryMutated?.();
-            return;
+          const reconciledOp = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
+          if (reconciledOp?.found && reconciledOp.receipt) {
+            finishReceipt = reconciledOp.receipt;
           } else {
             throw finishErr;
+          }
+        }
+      }
+
+      // Handle server soft-timeout handoff (`indeterminate` while server phase is `"committing"`).
+      if (finishReceipt.status === "indeterminate") {
+        const polled = await this.pollUntilCommitSettled(task, transferId);
+        if (polled?.finalReceipt) {
+          finishReceipt = polled.finalReceipt;
+        } else if (polled?.phase === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        } else {
+          const opAfter = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
+          if (opAfter?.found && opAfter.receipt && opAfter.receipt.status !== "indeterminate") {
+            finishReceipt = opAfter.receipt;
           }
         }
       }
@@ -568,7 +642,11 @@ export class TransferQueue {
 
       if (finishReceipt.status === "failed" || finishReceipt.status === "indeterminate") {
         task.item.phase = "failed";
-        task.item.error = finishReceipt.message ?? "Upload failed";
+        if (finishReceipt.message) {
+          task.item.error = finishReceipt.message;
+        } else {
+          task.item.errorCode = "uploadFailed";
+        }
         this.emit();
         return;
       }
@@ -578,7 +656,7 @@ export class TransferQueue {
       this.emit();
       if (!this.disposed) task.onDirectoryMutated?.();
     } catch (error) {
-      // One last check against op.status before aborting in case the server committed right as the transport dropped.
+      // Check op.status before aborting in case the server committed right as transport dropped.
       if (!task.cancelled && !this.disposed) {
         const opCheck = await rpc.opStatus({ session: task.session, op: task.op }).catch(() => null);
         if (opCheck?.found && opCheck.receipt?.status === "committed") {
@@ -590,7 +668,17 @@ export class TransferQueue {
         }
       }
       if (transferId) {
-        await rpc.transferAbort({ transfer: transferId }).catch(() => {});
+        // ALWAYS inspect transferAbort's returned TransferStatus — if commit won the race, honor committed!
+        const abortSt = await rpc.transferAbort({ transfer: transferId }).catch(() => null);
+        if (abortSt?.phase === "committed" || abortSt?.finalReceipt?.status === "committed") {
+          task.item.phase = "committed";
+          task.item.bytesTransferred = task.file.size;
+          task.item.error = undefined;
+          task.item.errorCode = undefined;
+          this.emit();
+          if (!this.disposed) task.onDirectoryMutated?.();
+          return;
+        }
       }
       task.item.phase = task.cancelled || this.disposed ? "aborted" : "failed";
       if (!task.cancelled && !this.disposed) {
@@ -680,7 +768,11 @@ export class TransferQueue {
           return { ok: false, reason: "cancelled" };
         }
         if (st.status === "failed") {
-          throw new Error(st.error ?? "Download preparation failed");
+          item.phase = "failed";
+          if (st.error) item.error = st.error;
+          else item.errorCode = "downloadPrepFailed";
+          this.emit();
+          return { ok: false, reason: st.error ?? "download_prep_failed" };
         }
         await new Promise<void>((r) => {
           setTimeout(() => r(), 150);
@@ -755,7 +847,11 @@ export class TransferQueue {
       }
 
       if (hasher.digestHex() !== prepared.sha256) {
-        throw new Error("Downloaded file SHA-256 checksum mismatch");
+        await writer.abort().catch(() => {});
+        item.phase = "failed";
+        item.errorCode = "checksumMismatch";
+        this.emit();
+        return { ok: false, reason: "checksum_mismatch" };
       }
       await writer.finish();
       item.phase = "committed";
@@ -786,7 +882,19 @@ export class TransferQueue {
     if (activeUpload) {
       activeUpload.cancelled = true;
       if (activeUpload.item.serverTransferId) {
-        void activeUpload.rpc.transferAbort({ transfer: activeUpload.item.serverTransferId }).catch(() => {});
+        void activeUpload.rpc
+          .transferAbort({ transfer: activeUpload.item.serverTransferId })
+          .then((st) => {
+            if (st.phase === "committed" || st.finalReceipt?.status === "committed") {
+              activeUpload.item.phase = "committed";
+              activeUpload.item.bytesTransferred = activeUpload.file.size;
+              activeUpload.item.error = undefined;
+              activeUpload.item.errorCode = undefined;
+              this.emit();
+              if (!this.disposed) activeUpload.onDirectoryMutated?.();
+            }
+          })
+          .catch(() => {});
       }
     }
     const conflictUpload = this.conflictUploads.get(id);

@@ -287,14 +287,13 @@ export function isUnsafeWindowsNamespace(candidate: string): boolean {
 }
 
 export function isAbsolutePathForFlavor(candidate: string, flavor: "posix" | "win32"): boolean {
-  const trimmed = candidate.trim();
-  if (!trimmed) return false;
+  if (!candidate) return false;
   if (flavor === "win32") {
-    if (isUnsafeWindowsNamespace(trimmed)) return false;
-    const back = trimmed.replaceAll("/", "\\");
+    if (isUnsafeWindowsNamespace(candidate)) return false;
+    const back = candidate.replaceAll("/", "\\");
     return /^[a-zA-Z]:\\/.test(back) || /^\\\\[^\\]+\\[^\\]+/.test(back);
   }
-  return trimmed.startsWith("/");
+  return candidate.startsWith("/");
 }
 
 /** Computes the parent directory using the target host's path flavor (NOT the local runner's OS). */
@@ -317,13 +316,15 @@ export function dirnameForFlavor(targetPath: string, flavor: "posix" | "win32"):
   return norm.slice(0, idx);
 }
 
-/** Normalizes POSIX or Windows path slashes for whole-segment prefix comparison. */
+/**
+ * Normalizes POSIX or Windows path slashes for whole-segment prefix comparison
+ * WITHOUT trimming significant leading/trailing spaces on real filesystem paths.
+ */
 export function normalizePrefixPath(raw: string, flavor: "posix" | "win32" = "posix"): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
+  if (!raw) return "";
   if (flavor === "win32") {
-    if (isUnsafeWindowsNamespace(trimmed)) return "";
-    const back = trimmed.replaceAll("/", "\\");
+    if (isUnsafeWindowsNamespace(raw)) return "";
+    const back = raw.replaceAll("/", "\\");
     if (back.startsWith("\\\\")) {
       const cleaned = back.replace(/^\\+/, "\\\\").replace(/\\+$/, "");
       return cleaned;
@@ -333,7 +334,7 @@ export function normalizePrefixPath(raw: string, flavor: "posix" | "win32" = "po
     }
     return back.replace(/\\+$/, "");
   }
-  const collapsed = trimmed.replace(/\/+/g, "/");
+  const collapsed = raw.replace(/\/+/g, "/");
   if (collapsed === "/") return "/";
   return collapsed.replace(/\/+$/, "");
 }

@@ -626,5 +626,87 @@ test("Round 2 client fixes: bubbling row-to-folder drop captures hovered target,
   assert.ok(roConflict);
   assert.equal(roConflict.canKeepBoth, false);
   assert.equal(roConflict.canReplace, false);
+  // Attempting disallowed replace sets localized errorCode instead of hardcoded English!
+  roConflict.resolve("replace");
+  assert.equal(q2.getSnapshot()[0]?.errorCode, "replaceDenied");
+  assert.equal(q2.getSnapshot()[0]?.error, undefined);
   q2.dispose();
+
+  // 5. Round 3: committing phase polling after uploadFinish timeout/indeterminate + abort race honoring committed + replayed committed beginUpload!
+  const q3 = new transfers.TransferQueue();
+  let statusPolls = 0;
+  let abortCalledForCommit = false;
+  const committingRpc: TransferRpcBindings = {
+    ...deniedRpc,
+    uploadBegin: async ({ name }) => {
+      if (name === "replayed.txt") {
+        return {
+          status: "skipped",
+          receipt: { op: randomUUID(), status: "committed", committedAt: new Date().toISOString() },
+        };
+      }
+      return { status: "ready", transfer: "c".repeat(64), nextOffset: 0 };
+    },
+    uploadPut: async (frame) => ({ nextOffset: frame.byteLength - 41 }),
+    uploadFinish: async ({ op }) => ({
+      op,
+      status: "indeterminate",
+      message: "Still committing",
+      committedAt: new Date().toISOString(),
+    }),
+    transferStatus: async ({ transfer }) => {
+      statusPolls += 1;
+      if (statusPolls === 1) {
+        return {
+          transfer,
+          direction: "upload",
+          phase: "committing",
+          acknowledgedOffset: 4,
+          totalSize: 4,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        };
+      }
+      return {
+        transfer,
+        direction: "upload",
+        phase: "committed",
+        acknowledgedOffset: 4,
+        totalSize: 4,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        finalReceipt: { op: randomUUID(), status: "committed", committedAt: new Date().toISOString() },
+      };
+    },
+    transferAbort: async ({ transfer }) => {
+      abortCalledForCommit = true;
+      return {
+        transfer,
+        direction: "upload",
+        phase: "committed",
+        acknowledgedOffset: 4,
+        totalSize: 4,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+    },
+  };
+  await q3.enqueueDroppedItems({
+    rpc: committingRpc,
+    session: "3".repeat(64),
+    targetDirCap: "0".repeat(64),
+    targetDisplayPath: "/ws",
+    dropped: [
+      { kind: "file", relativeSegments: ["replayed.txt"], file: makeFakeFile("replayed.txt", "done") },
+      { kind: "file", relativeSegments: ["slow-mount.txt"], file: makeFakeFile("slow-mount.txt", "slow") },
+    ],
+  });
+  for (let i = 0; i < 60; i += 1) {
+    const snap3 = q3.getSnapshot();
+    if (snap3.every((it) => it.phase === "committed")) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const snap3 = q3.getSnapshot();
+  assert.equal(snap3.find((i) => i.name === "replayed.txt")?.phase, "committed");
+  assert.equal(snap3.find((i) => i.name === "slow-mount.txt")?.phase, "committed");
+  assert.ok(statusPolls >= 2, "Expected TransferQueue to poll committing phase until committed");
+  assert.equal(abortCalledForCommit, false, "Must not abort while server is committing");
+  q3.dispose();
 });

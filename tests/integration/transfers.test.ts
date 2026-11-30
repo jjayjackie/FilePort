@@ -13,6 +13,7 @@ import {
 } from "../../shared/frames";
 import { HostSettingsSchema, type HostSettings } from "../../shared/schemas";
 import { FilePortService } from "../../server/service";
+import { resolvePluginDataDir } from "../../server/storage";
 import { createDirectoryTarArchive } from "../../server/tar";
 
 async function createTransferFixture(overrides?: Partial<HostSettings>) {
@@ -476,7 +477,7 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
     });
     assert.equal(done.status, "committed");
 
-    // Mismatched `op` on upload.finish MUST throw even after `finalReceipt` is cached!
+    // Mismatched `op` OR mismatched `sha256` on upload.finish MUST throw even after `finalReceipt` is cached!
     await assert.rejects(
       () =>
         fx.service.transfers.finishUpload({
@@ -487,10 +488,43 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
         }),
       /operation ID must match/i,
     );
+    await assert.rejects(
+      () =>
+        fx.service.transfers.finishUpload({
+          transfer: first.transfer!,
+          size: payload.byteLength,
+          sha256: "f".repeat(64),
+          op: dupOp,
+        }),
+      /SHA-256 digest does not match/i,
+    );
 
-    // 2. Restart recovery: interrupted in_flight without digest proof -> "indeterminate"; WITH matching digest -> "committed"!
+    // 2. Round 3 strict crash recovery:
+    //    - Unproven matching digest WITHOUT priorTargetRev/phase -> MUST return "indeterminate"!
+    //    - Proven new-target publish (`phase: "publishing"`, `priorTargetRev: null`, absent stage, matching digest) -> "committed"!
+    //    - ReserveTarPreparation release before markCreated NEVER unlinks pre-existing file on EEXIST!
+    const existingTar = join(fx.root, "do-not-delete-tar.tar");
+    await writeFile(existingTar, "KEEP-TAR", "utf8");
+    const tarPrep = await fx.service.transfers.reserveTarPreparation(existingTar);
+    await assert.rejects(
+      () =>
+        createDirectoryTarArchive({
+          sourceDir: fx.wsDir,
+          rootFolderName: "ws",
+          outputPath: existingTar,
+          maxEntries: 100,
+          maxBytes: 1024 * 1024,
+          maxDepth: 8,
+          onCreated: (id) => tarPrep.markCreated(id),
+        }),
+      /EEXIST/i,
+    );
+    await tarPrep.release();
+    assert.equal(await readFile(existingTar, "utf8"), "KEEP-TAR");
+
     const opUnknown = randomUUID();
-    const opVerified = randomUUID();
+    const opAmbiguousDigest = randomUUID();
+    const opProvenNewCommit = randomUUID();
     const verifiedTarget = join(fx.wsDir, "staged.txt");
     await fx.service.dispose();
 
@@ -507,13 +541,27 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
             recordedAtMs: Date.now(),
           },
           {
-            op: opVerified,
+            op: opAmbiguousDigest,
             scope: "upload",
-            requestHash: "b".repeat(64),
+            requestHash: "c".repeat(64),
             state: "in_flight",
             evidence: {
               targetPath: verifiedTarget,
               expectedSha256: expectedHash,
+            },
+            recordedAtMs: Date.now(),
+          },
+          {
+            op: opProvenNewCommit,
+            scope: "upload",
+            requestHash: "b".repeat(64),
+            state: "in_flight",
+            evidence: {
+              phase: "publishing",
+              targetPath: verifiedTarget,
+              expectedSha256: expectedHash,
+              priorTargetRev: null,
+              stagePath: join(fx.dataDir, "staging", "already-moved.tmp"),
             },
             recordedAtMs: Date.now(),
           },
@@ -530,10 +578,30 @@ test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish 
       await restarted.init();
       const recUnknown = await restarted.journal.lookup(opUnknown);
       assert.equal(recUnknown?.status, "indeterminate");
-      const recVerified = await restarted.journal.lookup(opVerified);
+      const recAmbiguous = await restarted.journal.lookup(opAmbiguousDigest);
+      assert.equal(recAmbiguous?.status, "indeterminate");
+      const recVerified = await restarted.journal.lookup(opProvenNewCommit);
       assert.equal(recVerified?.status, "committed");
     } finally {
       await restarted.dispose();
+    }
+
+    // 3. Stable default data directory resolves to $PASEO_HOME/plugin-data/file-port regardless of cwd!
+    const prevDataEnv = process.env.PASEO_PLUGIN_DATA_DIR;
+    const prevHomeEnv = process.env.PASEO_HOME;
+    const prevIdEnv = process.env.PASEO_PLUGIN_ID;
+    try {
+      delete process.env.PASEO_PLUGIN_DATA_DIR;
+      delete process.env.PASEO_PLUGIN_ID;
+      process.env.PASEO_HOME = join(fx.root, "fake-paseo-home");
+      assert.equal(resolvePluginDataDir(), join(fx.root, "fake-paseo-home", "plugin-data", "file-port"));
+    } finally {
+      if (prevDataEnv === undefined) delete process.env.PASEO_PLUGIN_DATA_DIR;
+      else process.env.PASEO_PLUGIN_DATA_DIR = prevDataEnv;
+      if (prevHomeEnv === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHomeEnv;
+      if (prevIdEnv === undefined) delete process.env.PASEO_PLUGIN_ID;
+      else process.env.PASEO_PLUGIN_ID = prevIdEnv;
     }
   } finally {
     await fx.cleanup();

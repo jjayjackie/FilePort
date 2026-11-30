@@ -79,12 +79,9 @@ function safeEqualStrings(left: string, right: string): boolean {
 
 /**
  * Interactive local desktop pairing & restart-safe HMAC-SHA256 proof verifier (store v2):
- * - Serializes ALL reads/writes of device secrets, epochs, and nonces under ONE mutex (`pairing-store`)
- *   so concurrent `verifyProof` and `revoke` never interleave and resurrect a revoked device!
- * - Writes each challenge to its own isolated owner-only file `pairing-code-<shortId>.txt`.
- * - Explicitly invalidates legacy v1 pairing stores on upgrade (`legacyRePairRequired: true`)
- *   because legacy v1 clients persisted secrets in browser storage.
- * - Never caches rejected `loadPromise`.
+ * - Fails closed on non-ENOENT read errors or corrupted store files (never overwrites intact pairings!).
+ * - Commits in-memory `devices` / `epoch` / `usedNonces` mutations ONLY AFTER `writePrivateJsonAtomic` succeeds.
+ * - Fails closed when strict owner-only directory/file permissions cannot be established and verified.
  */
 export class DesktopPairingService {
   private readonly filePath: string;
@@ -118,30 +115,43 @@ export class DesktopPairingService {
   }
 
   private async loadInternal(): Promise<void> {
-    const raw = await readPrivateJson<unknown>(this.filePath).catch(() => null);
-    const parsedV2 = PairingStoreV2Schema.safeParse(raw);
+    // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY on ENOENT).
+    const raw = await readPrivateJson<unknown>(this.filePath);
     const now = Date.now();
-    if (parsedV2.success) {
-      // Bump epoch across restarts so pre-restart proofs cannot be replayed.
-      this.epoch = parsedV2.data.epoch + 1;
-      for (const dev of parsedV2.data.devices) {
-        this.devices.set(dev.deviceId, dev);
-      }
-      for (const nonce of parsedV2.data.recentNonces) {
-        if (nonce.expiresAtMs > now) {
-          this.usedNonces.set(nonce.key, nonce.expiresAtMs);
+    if (raw !== null) {
+      const parsedV2 = PairingStoreV2Schema.safeParse(raw);
+      if (parsedV2.success) {
+        const nextEpoch = parsedV2.data.epoch + 1;
+        const nextDevices = new Map<string, PairedDeviceRecord>();
+        for (const dev of parsedV2.data.devices) {
+          nextDevices.set(dev.deviceId, dev);
         }
-      }
-      await this.persist();
-    } else {
-      const parsedV1 = PairingStoreLegacyV1Schema.safeParse(raw);
-      if (parsedV1.success) {
-        // Explicit v1 -> v2 upgrade: retire legacy pairings that may have lived in browser storage.
-        this.epoch = parsedV1.data.epoch + 1;
+        const nextNonces = new Map<string, number>();
+        for (const nonce of parsedV2.data.recentNonces) {
+          if (nonce.expiresAtMs > now) {
+            nextNonces.set(nonce.key, nonce.expiresAtMs);
+          }
+        }
+        await this.persistState(nextEpoch, nextDevices, nextNonces);
+        this.epoch = nextEpoch;
         this.devices.clear();
+        for (const [k, v] of nextDevices) this.devices.set(k, v);
         this.usedNonces.clear();
-        this.legacyRePairRequired = parsedV1.data.devices.length > 0;
-        await this.persist();
+        for (const [k, v] of nextNonces) this.usedNonces.set(k, v);
+      } else {
+        const parsedV1 = PairingStoreLegacyV1Schema.safeParse(raw);
+        if (parsedV1.success) {
+          const nextEpoch = parsedV1.data.epoch + 1;
+          const emptyDevices = new Map<string, PairedDeviceRecord>();
+          const emptyNonces = new Map<string, number>();
+          await this.persistState(nextEpoch, emptyDevices, emptyNonces);
+          this.epoch = nextEpoch;
+          this.devices.clear();
+          this.usedNonces.clear();
+          this.legacyRePairRequired = parsedV1.data.devices.length > 0;
+        } else {
+          throw new Error("Persisted desktop-pairing.json is corrupted; refusing to overwrite");
+        }
       }
     }
 
@@ -154,14 +164,23 @@ export class DesktopPairingService {
     }
   }
 
-  private async persist(): Promise<void> {
+  private async persistState(
+    nextEpoch: number,
+    nextDevices: Map<string, PairedDeviceRecord>,
+    nextNonces: Map<string, number>,
+  ): Promise<void> {
     const now = Date.now();
-    this.pruneNonces(now);
+    const activeNonces: Array<{ key: string; expiresAtMs: number }> = [];
+    for (const [key, expiresAtMs] of nextNonces) {
+      if (expiresAtMs > now) {
+        activeNonces.push({ key, expiresAtMs });
+      }
+    }
     const payload = {
       version: 2 as const,
-      epoch: this.epoch,
-      devices: [...this.devices.values()],
-      recentNonces: [...this.usedNonces.entries()].slice(-500).map(([key, expiresAtMs]) => ({ key, expiresAtMs })),
+      epoch: nextEpoch,
+      devices: [...nextDevices.values()],
+      recentNonces: activeNonces.slice(-500),
     };
     await writePrivateJsonAtomic(this.filePath, payload);
   }
@@ -211,12 +230,23 @@ export class DesktopPairingService {
       if (this.recentBegins.length >= MAX_CHALLENGES_PER_WINDOW) {
         throw new Error("Too many desktop pairing attempts; wait a few minutes and retry");
       }
-      this.recentBegins.push(now);
 
       const challengeId = randomCap();
       const challengeCode = generateChallengeCode();
       const challengeFilePath = join(this.dataDir, `pairing-code-${challengeId.slice(0, 12)}.txt`);
       const expiresAtMs = now + CHALLENGE_TTL_MS;
+
+      // Write & verify strict owner-only permissions BEFORE registering the challenge (fails closed!).
+      const fileBody = [
+        `FilePort Local Desktop Verification (${purpose.toUpperCase()})`,
+        `Code: ${challengeCode}`,
+        `Device: ${deviceLabel} (${deviceId})`,
+        `Expires: ${new Date(expiresAtMs).toISOString()}`,
+        "",
+      ].join("\n");
+      await writePrivateTextAtomic(challengeFilePath, fileBody);
+
+      this.recentBegins.push(now);
       this.challenges.set(challengeId, {
         challengeId,
         challengeCode,
@@ -227,16 +257,6 @@ export class DesktopPairingService {
         expiresAtMs,
         failedAttempts: 0,
       });
-
-      // Write the one-time challenge code ONLY to an isolated local owner-only file on L!
-      const fileBody = [
-        `FilePort Local Desktop Verification (${purpose.toUpperCase()})`,
-        `Code: ${challengeCode}`,
-        `Device: ${deviceLabel} (${deviceId})`,
-        `Expires: ${new Date(expiresAtMs).toISOString()}`,
-        "",
-      ].join("\n");
-      await writePrivateTextAtomic(challengeFilePath, fileBody);
 
       return {
         challengeId,
@@ -288,17 +308,22 @@ export class DesktopPairingService {
         throw new Error("Invalid pairing challenge code");
       }
 
-      this.challenges.delete(input.challengeId);
-      await rm(challenge.challengeFilePath, { force: true }).catch(() => {});
       const pairedAt = new Date().toISOString();
-      this.devices.set(input.deviceId, {
+      const nextDevices = new Map(this.devices);
+      nextDevices.set(input.deviceId, {
         deviceId: input.deviceId,
         deviceLabel: input.deviceLabel,
         deviceSecret: input.deviceSecret,
         pairedAt,
       });
+
+      // Persist atomically with owner-only permission verification BEFORE mutating in-memory `devices`!
+      await this.persistState(this.epoch, nextDevices, this.usedNonces);
+
+      this.challenges.delete(input.challengeId);
+      await rm(challenge.challengeFilePath, { force: true }).catch(() => {});
+      this.devices.set(input.deviceId, nextDevices.get(input.deviceId)!);
       this.legacyRePairRequired = false;
-      await this.persist();
       return { hostInstanceId, epoch: this.epoch, paired: true, pairedAt };
     });
   }
@@ -312,6 +337,7 @@ export class DesktopPairingService {
     await this.ensureLoaded();
     return this.mutex.run(STORE_MUTEX_KEY, async () => {
       let authorized = false;
+      let consumedChallenge: PendingChallenge | null = null;
       if (input.proof) {
         if (input.proof.deviceId !== input.deviceId) {
           throw new Error("Revocation proof device ID does not match target device");
@@ -334,8 +360,7 @@ export class DesktopPairingService {
           }
           throw new Error("Invalid revocation challenge code");
         }
-        this.challenges.delete(input.challengeId);
-        await rm(challenge.challengeFilePath, { force: true }).catch(() => {});
+        consumedChallenge = challenge;
         authorized = true;
       }
 
@@ -343,10 +368,18 @@ export class DesktopPairingService {
         throw new Error("Revoking a paired desktop device requires a valid proof or local recovery challenge");
       }
 
-      const existed = this.devices.delete(input.deviceId);
+      const existed = this.devices.has(input.deviceId);
       if (existed) {
-        this.epoch += 1;
-        await this.persist();
+        const nextDevices = new Map(this.devices);
+        nextDevices.delete(input.deviceId);
+        const nextEpoch = this.epoch + 1;
+        await this.persistState(nextEpoch, nextDevices, this.usedNonces);
+        this.devices.delete(input.deviceId);
+        this.epoch = nextEpoch;
+      }
+      if (consumedChallenge) {
+        this.challenges.delete(consumedChallenge.challengeId);
+        await rm(consumedChallenge.challengeFilePath, { force: true }).catch(() => {});
       }
       return { revoked: existed, epoch: this.epoch };
     });
@@ -391,8 +424,10 @@ export class DesktopPairingService {
     if (!safeEqualStrings(proof.signature, expectedSig)) {
       throw new Error("Invalid desktop action proof signature");
     }
+    const nextNonces = new Map(this.usedNonces);
+    nextNonces.set(nonceKey, now + NONCE_TTL_MS);
+    await this.persistState(this.epoch, this.devices, nextNonces);
     this.usedNonces.set(nonceKey, now + NONCE_TTL_MS);
-    await this.persist();
     return record;
   }
 

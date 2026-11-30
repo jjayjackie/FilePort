@@ -15,10 +15,11 @@ test("Linux /proc/self/mountinfo parser parses mountRoot, escaped spaces, IPv6 S
     "115 24 0:48 / /mnt/team-smb rw shared:58 - cifs //nas.local/projects rw,username=bob,password=TOPSECRET",
     "116 24 0:49 / /mnt/nfs-share rw shared:59 - nfs4 storage.local:/exports/code rw",
     "117 24 0:50 /sub/pkg /mnt/bind-ssh rw shared:60 - fuse.sshfs alice@build.example.com:/srv/projects rw",
+    "118 24 0:51 / /mnt/home-ssh rw shared:61 - fuse.sshfs alice@build.example.com: rw",
   ].join("\n");
 
   const mounts = parseLinuxMountInfo(sample);
-  assert.equal(mounts.length, 6);
+  assert.equal(mounts.length, 7);
 
   const sshfs = mounts.find((m) => m.localMountpoint === "/mnt/my build box");
   assert.ok(sshfs);
@@ -48,6 +49,12 @@ test("Linux /proc/self/mountinfo parser parses mountRoot, escaped spaces, IPv6 S
   const smb = mounts.find((m) => m.localMountpoint === "/mnt/team-smb");
   assert.equal(smb?.protocol, "smb");
   assert.equal(smb?.requiresExplicitMapping, true);
+
+  // Home-relative `alice@build.example.com:` MUST NOT assume remotePrefix "/"!
+  const homeSsh = mounts.find((m) => m.localMountpoint === "/mnt/home-ssh");
+  assert.ok(homeSsh);
+  assert.equal(homeSsh.remotePrefix, null);
+  assert.equal(homeSsh.requiresExplicitMapping, true);
 });
 
 test("Linux GIO parser separates remoteUri from localMountpoint and strips URI passwords/query/fragment", () => {
@@ -72,10 +79,11 @@ Mount(1): sftp URI only -> sftp://alice:TOP_PASS@staging.internal/srv?token=bad#
   assert.equal(mounts[0].localMountpoint, "/run/user/1000/gvfs/sftp:host=prod.internal,port=2222,user=deploy/opt/app");
   assert.equal(mounts[0].remoteUri, "sftp://deploy@prod.internal:2222/opt/app");
 
-  // URI-only mount MUST have localMountpoint: null and sanitized remoteUri
+  // URI-only mount MUST have localMountpoint: null, sanitized remoteUri, and NO fake kernel liveInstanceId
   assert.equal(mounts[1].localMountpoint, null);
   assert.equal(mounts[1].remoteUri, "sftp://alice@staging.internal/srv");
   assert.equal(mounts[1].supportsPosixCwd, false);
+  assert.equal(mounts[1].liveInstanceId, undefined);
 
   // Real indented `gio mount -li` output with malformed `%ZZ` in one block must isolate error & parse valid sibling!
   const realGio = `
@@ -99,12 +107,13 @@ test("macOS /sbin/mount parser recognizes macFUSE SSHFS, strips SMB passwords, a
   const sample = [
     "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
     "alice@build.example.com:/srv/projects on /Volumes/build-projects (macfuse, nodev, nosuid, synchronous)",
+    "alice@build.example.com: on /Volumes/build-home (macfuse, nodev, nosuid, synchronous)",
     "localhost:/fuse-t-export on /Volumes/my-ssh-box (nfs, nodev, nosuid, mounted by alice)",
     "//alice:SuperSecretPass@nas.local/CodeShare on /Volumes/CodeShare (smbfs, nodev, nosuid, mounted by alice)",
   ].join("\n");
 
   const mounts = parseDarwinMountOutput(sample);
-  assert.equal(mounts.length, 3);
+  assert.equal(mounts.length, 4);
   assert.equal(JSON.stringify(mounts).includes("SuperSecretPass"), false);
 
   const macfuse = mounts.find((m) => m.localMountpoint === "/Volumes/build-projects");
@@ -112,6 +121,11 @@ test("macOS /sbin/mount parser recognizes macFUSE SSHFS, strips SMB passwords, a
   assert.equal(macfuse?.remoteHost, "build.example.com");
   assert.equal(macfuse?.remotePrefix, "/srv/projects");
   assert.equal(macfuse?.requiresExplicitMapping, false);
+  assert.equal(macfuse?.liveInstanceId, undefined);
+
+  const macHome = mounts.find((m) => m.localMountpoint === "/Volumes/build-home");
+  assert.equal(macHome?.remotePrefix, null);
+  assert.equal(macHome?.requiresExplicitMapping, true);
 
   const fuseT = mounts.find((m) => m.localMountpoint === "/Volumes/my-ssh-box");
   assert.equal(fuseT?.protocol, "fuse-t");

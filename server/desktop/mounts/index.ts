@@ -46,12 +46,13 @@ export class MountDiscoveryService {
   }
 
   /**
-   * Revalidates live mount status directly from the OS mount table (never cached),
-   * verifying BOTH persistent `expectedMountIdentity` AND ephemeral `expectedLiveInstanceId`
-   * (e.g. Linux kernel mount ID) so unmount/remount swaps at the same path are rejected immediately!
+   * Resolves the most specific (longest-mountpoint) live OS mount covering `localTargetPath`
+   * directly from a fresh OS scan, then strictly verifies BOTH persistent `expectedMountIdentity`
+   * AND ephemeral `expectedLiveInstanceId` (requiring exact equality when captured — never passing
+   * if `liveInstanceId` is missing, and rejecting nested mounts that shadow the expected mount!).
    */
   async verifyLiveMount(
-    localPrefix: string,
+    localTargetPath: string,
     expectedMountIdentity?: string | null,
     expectedLiveInstanceId?: string | null,
   ): Promise<{
@@ -60,45 +61,54 @@ export class MountDiscoveryService {
     reason: string | null;
   }> {
     const { mounts } = await this.discover(true);
-    const normalizedLocal = resolve(localPrefix);
+    const normalizedLocal = resolve(localTargetPath);
 
-    const matching: DiscoveredMount[] = [];
+    const covering: DiscoveredMount[] = [];
     for (const mount of mounts) {
       if (!mount.localMountpoint) continue;
-      if (expectedMountIdentity && mount.mountId !== expectedMountIdentity) {
-        continue;
-      }
-      if (expectedLiveInstanceId && mount.liveInstanceId && mount.liveInstanceId !== expectedLiveInstanceId) {
-        continue;
-      }
       if (!mount.localMountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mount.localMountpoint)) {
         continue;
       }
       if (isPathWithin(mount.localMountpoint, normalizedLocal)) {
-        matching.push(mount);
+        covering.push(mount);
       }
     }
 
-    // Select the most specific (longest) covering mountpoint.
-    matching.sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0));
-    const best = matching[0];
-    if (best) {
-      const exists = await stat(normalizedLocal)
-        .then(() => access(normalizedLocal, constants.R_OK).then(() => true, () => false))
-        .catch(() => false);
-      if (!exists) {
-        return { live: false, mount: best, reason: "Mounted path is currently unreachable or unreadable" };
-      }
-      return { live: true, mount: best, reason: null };
+    // Select the most specific (longest) effective mount covering the FINAL target path FIRST!
+    covering.sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0));
+    const best = covering[0];
+    if (!best) {
+      return {
+        live: false,
+        mount: null,
+        reason:
+          expectedMountIdentity || expectedLiveInstanceId
+            ? "Expected mount instance is offline or was unmounted"
+            : "Mapped filesystem mount is not currently mounted on this desktop host",
+      };
     }
 
-    return {
-      live: false,
-      mount: null,
-      reason:
-        expectedMountIdentity || expectedLiveInstanceId
-          ? "Expected mount instance is offline or was remounted/replaced by a different mount"
-          : "Mapped filesystem mount is not currently mounted on this desktop host",
-    };
+    if (expectedMountIdentity && best.mountId !== expectedMountIdentity) {
+      return {
+        live: false,
+        mount: best,
+        reason: "Target path is covered by a different or nested filesystem mount than expected",
+      };
+    }
+    if (expectedLiveInstanceId && best.liveInstanceId !== expectedLiveInstanceId) {
+      return {
+        live: false,
+        mount: best,
+        reason: "Expected mount instance was remounted or its OS instance identity could not be verified",
+      };
+    }
+
+    const exists = await stat(normalizedLocal)
+      .then(() => access(normalizedLocal, constants.R_OK).then(() => true, () => false))
+      .catch(() => false);
+    if (!exists) {
+      return { live: false, mount: best, reason: "Mounted path is currently unreachable or unreadable" };
+    }
+    return { live: true, mount: best, reason: null };
   }
 }

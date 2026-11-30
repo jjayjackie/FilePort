@@ -101,14 +101,13 @@ const zodMod = await import("zod");
 const reactMod = await import("react");
 const reactJsxMod = await import("react/jsx-runtime");
 
-function evaluateCjsBundle(code, filename, resolveModule) {
+function evaluateCjsBundle(code, filename, resolveModule, options = {}) {
   const mod = { exports: {} };
   const sandbox = {
     module: mod,
     exports: mod.exports,
     require: resolveModule,
-    __filename: filename,
-    __dirname: targetDir,
+    ...(options.omitDirname ? {} : { __filename: filename, __dirname: targetDir }),
     process,
     Buffer,
     console,
@@ -133,12 +132,18 @@ function evaluateCjsBundle(code, filename, resolveModule) {
   return { exports: mod.exports, sandbox };
 }
 
-// 1. Evaluate compiled SERVER bundle and execute a real session.open + dir.list + wire.echo round trip!
-const { exports: serverExports } = evaluateCjsBundle(serverCode, "index.server.cjs", (spec) => {
-  if (spec === "@getpaseo/plugin") return paseoPlugin;
-  if (spec === "zod") return zodMod;
-  return nodeRequire(spec);
-});
+// 1. Evaluate compiled SERVER bundle mirroring Paseo v0.18.1's `require`-only bundle factory
+//    (NO `__dirname` injected and NO `PASEO_PLUGIN_DATA_DIR` override — uses `$PASEO_HOME/plugin-data/file-port`!).
+const { exports: serverExports } = evaluateCjsBundle(
+  serverCode,
+  "index.server.cjs",
+  (spec) => {
+    if (spec === "@getpaseo/plugin") return paseoPlugin;
+    if (spec === "zod") return zodMod;
+    return nodeRequire(spec);
+  },
+  { omitDirname: true },
+);
 const serverContribute = serverExports.default ?? serverExports;
 assert.equal(typeof serverContribute, "function", "Server bundle must export default contribute()");
 
@@ -146,14 +151,15 @@ const registeredHandlers = new Map();
 const tempRoot = await mkdtemp(join(tmpdir(), "fileport-bundle-eval-"));
 const tempWorkspace = join(tempRoot, "workspace");
 const tempPaseoHome = join(tempRoot, "paseo-home");
-const tempData = join(tempRoot, "plugin-data");
 await mkdir(tempWorkspace, { recursive: true });
 await mkdir(tempPaseoHome, { recursive: true });
 await writeFile(join(tempWorkspace, "hello.txt"), "bundle-eval-ok\n", "utf8");
 
 const prevDataDir = process.env.PASEO_PLUGIN_DATA_DIR;
 const prevPaseoHome = process.env.PASEO_HOME;
-process.env.PASEO_PLUGIN_DATA_DIR = tempData;
+const prevPluginId = process.env.PASEO_PLUGIN_ID;
+delete process.env.PASEO_PLUGIN_DATA_DIR;
+delete process.env.PASEO_PLUGIN_ID;
 process.env.PASEO_HOME = tempPaseoHome;
 
 let serverDispose = null;
@@ -230,6 +236,12 @@ try {
     path: tempWorkspace,
   });
   assert.equal(resolved.status, "ok");
+
+  // Confirm Paseo v0.18.1 `require`-only bundle factory used stable `$PASEO_HOME/plugin-data/file-port`!
+  const { stat } = await import("node:fs/promises");
+  const expectedStableDataDir = join(tempPaseoHome, "plugin-data", "file-port");
+  const stableStat = await stat(expectedStableDataDir);
+  assert.equal(stableStat.isDirectory(), true, "Expected stable $PASEO_HOME/plugin-data/file-port store");
 } finally {
   if (typeof serverDispose === "function") {
     await serverDispose();
@@ -238,6 +250,8 @@ try {
   else process.env.PASEO_PLUGIN_DATA_DIR = prevDataDir;
   if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
   else process.env.PASEO_HOME = prevPaseoHome;
+  if (prevPluginId === undefined) delete process.env.PASEO_PLUGIN_ID;
+  else process.env.PASEO_PLUGIN_ID = prevPluginId;
   await rm(tempRoot, { recursive: true, force: true });
 }
 

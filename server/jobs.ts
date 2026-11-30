@@ -1,5 +1,5 @@
-import { lstat, readdir, realpath, rename } from "node:fs/promises";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { chmod, lstat, readdir, realpath, rename } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type {
   ConflictPolicy,
   FileEntry,
@@ -12,12 +12,17 @@ import type {
 import {
   type FilesystemService,
   formatRevision,
+  publishDirectoryNoReplace,
   publishFileNoReplace,
+  readLinuxMountpoints,
+  removeVerifiedManifestSource,
+  rollbackBackupSafe,
   safeRemoveTree,
   statOptional,
-  verifyCopiedFileSnapshots,
+  verifyCopiedTreeManifestOnSource,
+  verifyPublishedTreeManifestOnDestination,
 } from "./filesystem";
-import type { OperationJournal } from "./journal";
+import type { ObjectIdentity, OperationJournal } from "./journal";
 import { isPathWithin, type RootManager } from "./roots";
 import { BACKUP_MARKER, ensurePrivateDir, KeyedMutex, randomCap, STAGING_PREFIX } from "./storage";
 import { createDirectoryTarArchive } from "./tar";
@@ -25,6 +30,7 @@ import type { TarPreparationReservation, TransferManager } from "./transfers";
 
 interface InternalJob {
   jobId: string;
+  op?: string;
   sessionId: string;
   watchedPaths: string[];
   grantGeneration: number;
@@ -49,16 +55,15 @@ const MAX_RUNNING_JOBS = 8;
 /**
  * Bounded, cancellable background job runner for recursive search, multi-entry copy/move,
  * and asynchronous tar/large-file download preparation.
- * - Enforces a strict running-job ceiling (`MAX_RUNNING_JOBS`) and shared live transfer quota for tar archives.
- * - Tracks ALL participating source and destination root paths and immediately cancels active jobs
- *   if ANY participating root is revoked or downgraded.
- * - Stages copies/cross-volume moves into private temp paths and NEVER deletes a competing destination
- *   or a verified destination copy if source cleanup fails partway.
+ * - Reserves `runningJobCount` synchronously BEFORE yielding and releases ONLY in the worker's `finally`.
+ * - Uses canonical-path idempotency keys and typed journal `resultData` so retries survive reconnects.
+ * - Uses manifest-driven cross-volume move cleanup and OS-atomic no-replace publication for both files and dirs.
  */
 export class JobManager {
   private readonly jobs = new Map<string, InternalJob>();
   private readonly opToJob = new Map<string, { jobId: string; requestHash: string }>();
   private readonly mutex = new KeyedMutex();
+  private runningJobCount = 0;
   private unsubscribeRevoke: (() => void) | null = null;
 
   constructor(
@@ -75,21 +80,24 @@ export class JobManager {
           job.watchedPaths.some((watched) => isPathWithin(canonicalPath, watched))
         ) {
           job.controller.abort();
-          job.status = "cancelled";
           job.error = "Root authorization revoked";
         }
       }
     });
   }
 
-  private assertRunningJobCapacity(): void {
-    let running = 0;
-    for (const job of this.jobs.values()) {
-      if (job.status === "running") running += 1;
-    }
-    if (running >= MAX_RUNNING_JOBS) {
+  /** Synchronously reserves one running-job slot; must be released ONLY when the worker exits! */
+  private reserveRunningJobSlot(): () => void {
+    if (this.runningJobCount >= MAX_RUNNING_JOBS) {
       throw new Error(`Maximum concurrent background jobs reached (${MAX_RUNNING_JOBS}); wait or cancel an active job`);
     }
+    this.runningJobCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.runningJobCount = Math.max(0, this.runningJobCount - 1);
+    };
   }
 
   private evictCompletedJobsIfNeeded(): void {
@@ -99,6 +107,9 @@ export class JobManager {
       .sort((a, b) => a.updatedAtMs - b.updatedAtMs);
     for (const j of finished.slice(0, Math.max(1, this.jobs.size - MAX_JOBS + 1))) {
       this.jobs.delete(j.jobId);
+      if (j.op && this.opToJob.get(j.op)?.jobId === j.jobId) {
+        this.opToJob.delete(j.op);
+      }
     }
   }
 
@@ -116,10 +127,11 @@ export class JobManager {
     if (!authorizingRoot) {
       throw new Error("Search root lies outside authorized roots");
     }
+    await this.roots.verifyRootIdentity(authorizingRoot);
     const st = await lstat(startDir, { bigint: true });
     if (!st.isDirectory()) throw new Error("Search root must be a directory");
 
-    this.assertRunningJobCapacity();
+    const releaseSlot = this.reserveRunningJobSlot();
     this.evictCompletedJobsIfNeeded();
     const jobId = randomCap();
     const controller = new AbortController();
@@ -147,9 +159,11 @@ export class JobManager {
     const maxEntries = settings.maxRecursiveEntries;
     const maxDepth = settings.maxPathSegments;
     const startDev = st.dev;
+    const resolvedStart = resolve(startDir);
 
     void (async () => {
       try {
+        const linuxMounts = await readLinuxMountpoints();
         const queue: Array<{ dirPath: string; depth: number }> = [{ dirPath: startDir, depth: 0 }];
         while (queue.length > 0 && !controller.signal.aborted) {
           const next = queue.shift()!;
@@ -176,6 +190,12 @@ export class JobManager {
             const childStat = await statOptional(fullPath).catch(() => null);
             if (!childStat) continue;
 
+            // Respect BOTH st_dev AND Linux same-device bind-mounts (for both files and directories)!
+            const resolvedChild = resolve(fullPath);
+            const isNestedMount =
+              childStat.dev !== startDev || (resolvedChild !== resolvedStart && linuxMounts.has(resolvedChild));
+            if (isNestedMount) continue;
+
             if (name.toLowerCase().includes(needle)) {
               const entry = await this.fsService.buildEntry(session, authorizingRoot.rootId, fullPath, childStat);
               const rel = relative(startDir, fullPath).split(sep).join("/");
@@ -187,12 +207,7 @@ export class JobManager {
               });
               job.processedCount = job.searchHits.length;
             }
-            if (
-              childStat.isDirectory() &&
-              !childStat.isSymbolicLink() &&
-              childStat.dev === startDev &&
-              next.depth + 1 <= maxDepth
-            ) {
+            if (childStat.isDirectory() && !childStat.isSymbolicLink() && next.depth + 1 <= maxDepth) {
               queue.push({ dirPath: fullPath, depth: next.depth + 1 });
             }
           }
@@ -205,17 +220,13 @@ export class JobManager {
         job.error = error instanceof Error ? error.message : String(error);
       } finally {
         job.updatedAtMs = Date.now();
+        releaseSlot();
       }
     })();
 
     return { jobId };
   }
 
-  /**
-   * Prepares a directory `.tar` archive (or regular file) asynchronously so large operations
-   * never exceed Paseo's 30-second RPC deadline and remain cancellable while enforcing shared
-   * transfer concurrency and live staged-byte quotas from the very first byte written!
-   */
   async startDownloadPrepare(input: {
     session: string;
     entry: string;
@@ -234,7 +245,7 @@ export class JobManager {
       throw new Error("Entry changed on disk since it was listed; refresh and retry");
     }
 
-    this.assertRunningJobCapacity();
+    const releaseSlot = this.reserveRunningJobSlot();
     this.evictCompletedJobsIfNeeded();
     const jobId = randomCap();
     const controller = new AbortController();
@@ -285,7 +296,6 @@ export class JobManager {
         const archivePath = join(stagingDir, `${STAGING_PREFIX}tar-${jobId.slice(0, 16)}.tar`);
         const folderName = basename(handle.canonicalPath) || "archive";
 
-        // Reserve 1 concurrency slot + register staging path BEFORE writing a single byte!
         prep = await this.transfers.reserveTarPreparation(archivePath);
         const tarRes = await createDirectoryTarArchive({
           sourceDir: handle.canonicalPath,
@@ -295,6 +305,7 @@ export class JobManager {
           maxBytes: settings.maxStagedBytes,
           maxDepth: settings.maxPathSegments,
           shouldExclude: (abs, name) => this.roots.isExcludedInternalPath(abs, name),
+          onCreated: (id) => prep!.markCreated(id),
           onBytesWritten: (delta) => prep!.chargeBytes(delta),
           signal: controller.signal,
         });
@@ -313,7 +324,7 @@ export class JobManager {
           totalSize: tarRes.totalSize,
           sha256: tarRes.sha256,
         });
-        prep = null; // Slot, bytes, and stage ownership transferred to DownloadLease.
+        prep = null;
         job.scannedCount = tarRes.entryCount;
         job.processedCount = tarRes.entryCount;
         job.preparedDownload = prepared;
@@ -324,6 +335,7 @@ export class JobManager {
         job.error = error instanceof Error ? error.message : String(error);
       } finally {
         job.updatedAtMs = Date.now();
+        releaseSlot();
       }
     })();
 
@@ -347,9 +359,22 @@ export class JobManager {
       throw new Error("Destination directory is read-only");
     }
 
+    // Reconnect-safe canonical idempotency key (hashes workspace + canonical source paths, NOT ephemeral session/caps!).
+    const sourcePathsForHash: string[] = [];
+    const watchedPaths: string[] = [destDir];
+    for (const entryCap of input.entries) {
+      try {
+        const src = this.roots.requireHandle(input.session, entryCap);
+        sourcePathsForHash.push(src.handle.canonicalPath);
+        watchedPaths.push(src.handle.canonicalPath);
+      } catch {
+        sourcePathsForHash.push(`invalid:${entryCap}`);
+      }
+    }
+
     const requestHash = this.journal.hashRequest(`job.${input.mode}`, {
-      session: input.session,
-      entries: input.entries,
+      workspacePath: destResolved.session.workspaceGrant.canonicalPath,
+      sourcePaths: sourcePathsForHash,
       destDir,
       policy: input.policy,
     });
@@ -357,86 +382,110 @@ export class JobManager {
     const admitted = await this.mutex.run(`op:${input.op}`, async (): Promise<{
       reusedJobId?: string;
       job?: InternalJob;
+      releaseSlot?: () => void;
     }> => {
-      // Honor `op` ID idempotently!
       const existingOp = this.opToJob.get(input.op);
       if (existingOp) {
         if (existingOp.requestHash !== requestHash) {
           throw new Error(`Operation ID ${input.op} was already used with a different ${input.mode} payload`);
         }
-        if (this.jobs.has(existingOp.jobId)) {
+        const existingJob = this.jobs.get(existingOp.jobId);
+        if (existingJob && existingJob.sessionId === input.session) {
           return { reusedJobId: existingOp.jobId };
         }
       }
-      const persisted = await this.journal.lookup(input.op, requestHash);
+
+      const persisted = await this.journal.lookupRecord(input.op, requestHash);
       if (persisted) {
+        const reissuedItems: FileEntry[] = [];
+        const committedPaths = persisted.resultData?.jobResult?.committedPaths ?? [];
+        for (const committedPath of committedPaths) {
+          const st = await statOptional(committedPath).catch(() => null);
+          if (st && this.roots.findAuthorizingRoot(destResolved.session, committedPath)) {
+            reissuedItems.push(
+              await this.fsService.buildEntry(destResolved.session, destResolved.root.rootId, committedPath, st),
+            );
+          }
+        }
+        if (reissuedItems.length === 0 && persisted.receipt.entry) {
+          const fallbackPath = persisted.receipt.entry.displayPath;
+          const st = await statOptional(fallbackPath).catch(() => null);
+          if (st && this.roots.findAuthorizingRoot(destResolved.session, fallbackPath)) {
+            reissuedItems.push(
+              await this.fsService.buildEntry(destResolved.session, destResolved.root.rootId, fallbackPath, st),
+            );
+          }
+        }
+        const replayedConflicts =
+          persisted.resultData?.jobResult?.conflicts ??
+          (persisted.receipt.conflict ? [persisted.receipt.conflict] : []);
+
         const replayJobId = randomCap();
+        this.evictCompletedJobsIfNeeded();
         this.jobs.set(replayJobId, {
           jobId: replayJobId,
+          op: input.op,
           sessionId: input.session,
           watchedPaths: [destDir],
           grantGeneration: this.roots.getGrantGeneration(),
           kind: input.mode,
-          status: persisted.status === "committed" ? "completed" : "failed",
+          status: persisted.receipt.status === "committed" ? "completed" : "failed",
           controller: new AbortController(),
           scannedCount: 0,
-          processedCount: input.entries.length,
+          processedCount: reissuedItems.length,
           totalCount: input.entries.length,
           truncated: false,
           searchHits: [],
-          committedItems: persisted.entry ? [persisted.entry] : [],
-          conflicts: persisted.conflict ? [persisted.conflict] : [],
-          error: persisted.message,
+          committedItems: reissuedItems,
+          conflicts: replayedConflicts,
+          error: persisted.receipt.message,
           updatedAtMs: Date.now(),
         });
         this.opToJob.set(input.op, { jobId: replayJobId, requestHash });
         return { reusedJobId: replayJobId };
       }
 
-      this.assertRunningJobCapacity();
-      this.evictCompletedJobsIfNeeded();
+      // Reserve running slot SYNCHRONOUSLY BEFORE any await so concurrent different op IDs cannot exceed MAX_RUNNING_JOBS!
+      const releaseSlot = this.reserveRunningJobSlot();
+      try {
+        this.evictCompletedJobsIfNeeded();
+        await this.journal.beginIntent(input.op, `job.${input.mode}`, requestHash, { phase: "staging" });
 
-      const watchedPaths: string[] = [destDir];
-      for (const entryCap of input.entries) {
-        try {
-          const src = this.roots.requireHandle(input.session, entryCap);
-          watchedPaths.push(src.handle.canonicalPath);
-        } catch {
-          // Invalid handles will be reported cleanly as per-item conflicts during execution.
-        }
+        const jobId = randomCap();
+        const controller = new AbortController();
+        const job: InternalJob = {
+          jobId,
+          op: input.op,
+          sessionId: input.session,
+          watchedPaths,
+          grantGeneration: this.roots.getGrantGeneration(),
+          kind: input.mode,
+          status: "running",
+          controller,
+          scannedCount: 0,
+          processedCount: 0,
+          totalCount: input.entries.length,
+          truncated: false,
+          searchHits: [],
+          committedItems: [],
+          conflicts: [],
+          updatedAtMs: Date.now(),
+        };
+        this.jobs.set(jobId, job);
+        this.opToJob.set(input.op, { jobId, requestHash });
+        return { job, releaseSlot };
+      } catch (error) {
+        releaseSlot();
+        throw error;
       }
-
-      await this.journal.beginIntent(input.op, `job.${input.mode}`, requestHash);
-
-      const jobId = randomCap();
-      const controller = new AbortController();
-      const job: InternalJob = {
-        jobId,
-        sessionId: input.session,
-        watchedPaths,
-        grantGeneration: this.roots.getGrantGeneration(),
-        kind: input.mode,
-        status: "running",
-        controller,
-        scannedCount: 0,
-        processedCount: 0,
-        totalCount: input.entries.length,
-        truncated: false,
-        searchHits: [],
-        committedItems: [],
-        conflicts: [],
-        updatedAtMs: Date.now(),
-      };
-      this.jobs.set(jobId, job);
-      this.opToJob.set(input.op, { jobId, requestHash });
-      return { job };
     });
 
-    if (admitted.reusedJobId || !admitted.job) {
+    if (admitted.reusedJobId || !admitted.job || !admitted.releaseSlot) {
       return { jobId: admitted.reusedJobId! };
     }
 
     const job = admitted.job;
+    const releaseSlot = admitted.releaseSlot;
     const jobId = job.jobId;
     const controller = job.controller;
     const settings = this.getHostSettings();
@@ -502,7 +551,7 @@ export class JobManager {
           }
 
           await this.fsService.targetMutex.run(`entry:${destDir}:${sourceName}`, async () => {
-            // Re-verify confinement and write access immediately before any filesystem mutation!
+            if (controller.signal.aborted) return;
             await this.roots.assertConfinedNoSymlinkAncestors(session, destDir);
             if (!this.roots.hasWriteAccess(session, destDir)) {
               job.conflicts.push({ code: "boundary_denied", message: "Destination write access was revoked" });
@@ -533,34 +582,97 @@ export class JobManager {
             }
 
             let replaceBackup: string | null = null;
+            let replaceBackupIdentity: ObjectIdentity | undefined;
             let stageDest: string | null = null;
             let publishedDest = false;
 
+            const createDisplacedBackup = async (): Promise<boolean> => {
+              if (!decision.replaceExisting) return true;
+              const liveDestStat = await statOptional(decision.destPath);
+              if (!liveDestStat) return true;
+              const liveDestCanonical = liveDestStat.isSymbolicLink()
+                ? resolve(decision.destPath)
+                : await realpath(decision.destPath);
+              if (this.roots.isProtectedFromDestruction(session, liveDestCanonical)) {
+                job.conflicts.push({
+                  code: "protected_path",
+                  message: `Protected workspace or authorized root cannot be replaced: ${sourceName}`,
+                });
+                return false;
+              }
+              if (!this.roots.hasWriteAccess(session, liveDestCanonical)) {
+                job.conflicts.push({
+                  code: "boundary_denied",
+                  message: `Destination write access was revoked before replace: ${sourceName}`,
+                });
+                return false;
+              }
+              if (
+                decision.existingIdentity &&
+                (String(liveDestStat.dev) !== decision.existingIdentity.dev ||
+                  String(liveDestStat.ino) !== decision.existingIdentity.ino)
+              ) {
+                job.conflicts.push({
+                  code: "revision_mismatch",
+                  message: `Destination changed concurrently before replace: ${sourceName}`,
+                });
+                return false;
+              }
+              replaceBackup = join(destDir, `.${sourceName}${BACKUP_MARKER}${randomCap().slice(0, 8)}`);
+              replaceBackupIdentity = { dev: String(liveDestStat.dev), ino: String(liveDestStat.ino) };
+              await this.journal.updateIntentEvidence(input.op, {
+                phase: "backup_created",
+                targetPath: decision.destPath,
+                priorTargetRev: formatRevision(liveDestStat),
+                priorTargetIdentity: replaceBackupIdentity,
+                backupPath: replaceBackup,
+                backupIdentity: replaceBackupIdentity,
+              });
+              await rename(decision.destPath, replaceBackup);
+              return true;
+            };
+
             try {
               if (input.mode === "move") {
-                if (decision.replaceExisting) {
-                  replaceBackup = join(destDir, `.${sourceName}${BACKUP_MARKER}${randomCap().slice(0, 8)}`);
-                  await this.journal.updateIntentEvidence(input.op, {
-                    targetPath: decision.destPath,
-                    backupPath: replaceBackup,
-                  });
-                  await rename(decision.destPath, replaceBackup);
-                }
+                if (!(await createDisplacedBackup())) return;
 
                 let movedSameVolume = false;
                 try {
-                  if (!decision.replaceExisting && !srcStat.isDirectory()) {
-                    await publishFileNoReplace(sourcePath, decision.destPath);
-                  } else {
-                    if (!decision.replaceExisting && (await statOptional(decision.destPath))) {
-                      const err = new Error(`Destination already exists: ${sourceName}`) as NodeJS.ErrnoException;
-                      err.code = "EEXIST";
-                      throw err;
-                    }
+                  if (decision.replaceExisting) {
+                    await this.journal.updateIntentEvidence(input.op, {
+                      phase: "publishing",
+                      targetPath: decision.destPath,
+                      stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+                    });
                     await rename(sourcePath, decision.destPath);
+                    movedSameVolume = true;
+                    publishedDest = true;
+                  } else if (!srcStat.isDirectory()) {
+                    const pub = await publishFileNoReplace(sourcePath, decision.destPath, {
+                      removeSource: true,
+                      mode: Number(srcStat.mode) & 0o777,
+                    });
+                    movedSameVolume = true;
+                    publishedDest = true;
+                    if (!pub.sourceRemoved && pub.sourceCleanupError) {
+                      job.conflicts.push({
+                        code: "partial_cleanup",
+                        message: `Moved ${sourceName} to destination, but original file could not be unlinked: ${pub.sourceCleanupError}`,
+                      });
+                    }
+                  } else {
+                    const pub = await publishDirectoryNoReplace(sourcePath, decision.destPath, {
+                      expectedSrcStat: srcStat,
+                    });
+                    movedSameVolume = true;
+                    publishedDest = true;
+                    if (!pub.sourceRemoved && pub.sourceCleanupError) {
+                      job.conflicts.push({
+                        code: "partial_cleanup",
+                        message: `Moved directory ${sourceName}, but some original entries remain: ${pub.sourceCleanupError}`,
+                      });
+                    }
                   }
-                  movedSameVolume = true;
-                  publishedDest = true;
                 } catch (error) {
                   const code = (error as NodeJS.ErrnoException)?.code;
                   if (code === "EEXIST" && !decision.replaceExisting) {
@@ -570,11 +682,18 @@ export class JobManager {
                     });
                     return;
                   }
+                  if (code === "EOPNOTSUPP") {
+                    job.conflicts.push({
+                      code: "unsupported",
+                      message: error instanceof Error ? error.message : `Atomic no-replace move unsupported for ${sourceName}`,
+                    });
+                    return;
+                  }
                   if (code !== "EXDEV") throw error;
                 }
 
                 if (!movedSameVolume) {
-                  // Cross-volume EXDEV move: copy completely into an owned hidden stage in destDir first!
+                  // Cross-volume EXDEV move: copy completely into an owned hidden stage with full manifest!
                   stageDest = join(destDir, `${STAGING_PREFIX}mv-${process.pid}-${randomCap().slice(0, 10)}`);
                   const srcRev = formatRevision(srcStat);
                   const copyRes = await this.fsService.copyTreeSafe({
@@ -585,29 +704,53 @@ export class JobManager {
                     counter,
                     shouldCancel: () => controller.signal.aborted,
                     strictComplete: true,
+                    deferRootDirMode: srcStat.isDirectory() && !decision.replaceExisting,
                   });
                   if (copyRes.skippedCount > 0) {
                     throw new Error("Cross-volume move skipped entries; refusing to delete source");
                   }
-                  // Verify top-level AND every single copied descendant file remained unchanged before publishing!
+                  // Verify top-level AND full directory membership + every descendant file on source BEFORE publishing!
                   const postSrcStat = await statOptional(sourcePath);
                   if (!postSrcStat || formatRevision(postSrcStat) !== srcRev) {
                     throw new Error("Source changed concurrently during cross-volume move; original preserved");
                   }
-                  await verifyCopiedFileSnapshots(copyRes.fileSnapshots);
+                  await verifyCopiedTreeManifestOnSource(copyRes.manifest);
 
-                  // Re-check source & destination write authority right before atomic publish & source cleanup!
                   if (
+                    controller.signal.aborted ||
                     !this.roots.hasWriteAccess(session, destDir) ||
                     !this.roots.hasWriteAccess(session, sourceParentDir)
                   ) {
-                    throw new Error("Write authority revoked before cross-volume move commit");
+                    throw new Error("Write authority revoked or cancelled before cross-volume move commit");
                   }
+                  await this.roots.assertConfinedNoSymlinkAncestors(session, destDir);
 
-                  // Publish owned stageDest -> decision.destPath atomically (no-replace when !replaceExisting)!
-                  if (!decision.replaceExisting && srcStat.isFile()) {
+                  const stageStat = await lstat(stageDest, { bigint: true });
+                  await this.journal.updateIntentEvidence(input.op, {
+                    phase: "publishing",
+                    targetPath: decision.destPath,
+                    stagePath: stageDest,
+                    stageIdentity: { dev: String(stageStat.dev), ino: String(stageStat.ino) },
+                  });
+
+                  if (decision.replaceExisting) {
+                    await rename(stageDest, decision.destPath);
+                    if (
+                      srcStat.isDirectory() &&
+                      copyRes.manifest.rootDirMode !== undefined &&
+                      process.platform !== "win32"
+                    ) {
+                      await chmod(decision.destPath, copyRes.manifest.rootDirMode);
+                    }
+                  } else if (srcStat.isFile()) {
                     try {
-                      await publishFileNoReplace(stageDest, decision.destPath);
+                      const pub = await publishFileNoReplace(stageDest, decision.destPath, {
+                        removeSource: true,
+                        mode: Number(srcStat.mode) & 0o777,
+                      });
+                      if (!pub.sourceRemoved) {
+                        await safeRemoveTree(stageDest).catch(() => {});
+                      }
                     } catch (err) {
                       if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
                         job.conflicts.push({
@@ -619,32 +762,55 @@ export class JobManager {
                       throw err;
                     }
                   } else {
-                    if (!decision.replaceExisting && (await statOptional(decision.destPath))) {
-                      job.conflicts.push({
-                        code: "exists",
-                        message: `Competing entry appeared at destination: ${sourceName}`,
+                    try {
+                      await publishDirectoryNoReplace(stageDest, decision.destPath, {
+                        finalMode: copyRes.manifest.rootDirMode,
                       });
-                      return;
+                    } catch (err) {
+                      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+                        job.conflicts.push({
+                          code: "exists",
+                          message: `Competing entry appeared at destination: ${sourceName}`,
+                        });
+                        return;
+                      }
+                      throw err;
                     }
-                    await rename(stageDest, decision.destPath);
                   }
                   stageDest = null;
                   publishedDest = true;
 
-                  // Remove displaced backup now that destination is committed!
                   if (replaceBackup) {
                     await safeRemoveTree(replaceBackup).catch(() => {});
                     replaceBackup = null;
                   }
 
-                  // Delete source cleanly using safeRemoveTree. Once destination is published,
-                  // NEVER delete or roll back the verified destination copy if source cleanup fails!
+                  // Verify published destination BEFORE touching source, then run manifest-driven source cleanup!
                   try {
-                    await safeRemoveTree(sourcePath, srcStat.dev, () => controller.signal.aborted);
+                    await verifyPublishedTreeManifestOnDestination(copyRes.manifest, decision.destPath);
+                    const cleanup = await removeVerifiedManifestSource(
+                      copyRes.manifest,
+                      () => controller.signal.aborted,
+                    );
+                    if (!cleanup.fullyCleaned) {
+                      const summaryParts: string[] = [];
+                      if (cleanup.preservedPaths.length > 0) {
+                        summaryParts.push(
+                          `preserved ${cleanup.preservedPaths.length} changed/uncopied source entry(ies): ${cleanup.preservedPaths.slice(0, 3).join(", ")}`,
+                        );
+                      }
+                      if (cleanup.errors.length > 0) {
+                        summaryParts.push(cleanup.errors.slice(0, 2).join("; "));
+                      }
+                      job.conflicts.push({
+                        code: "partial_cleanup",
+                        message: `Destination copy committed safely, but move was partial (${summaryParts.join("; ")})`,
+                      });
+                    }
                   } catch (cleanupError) {
                     const msg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
                     job.conflicts.push({
-                      code: "boundary_denied",
+                      code: "partial_cleanup",
                       message: `Destination copy committed safely, but source cleanup did not finish: ${msg}`,
                     });
                   }
@@ -652,27 +818,46 @@ export class JobManager {
               } else {
                 // Copy mode: stage completely into unique owned temp path BEFORE touching decision.destPath!
                 stageDest = join(destDir, `${STAGING_PREFIX}cp-${process.pid}-${randomCap().slice(0, 10)}`);
-                await this.fsService.copyTreeSafe({
+                const copyRes = await this.fsService.copyTreeSafe({
                   sourcePath,
                   destPath: stageDest,
                   maxDepth: settings.maxPathSegments,
                   maxEntries: settings.maxRecursiveEntries,
                   counter,
                   shouldCancel: () => controller.signal.aborted,
+                  deferRootDirMode: srcStat.isDirectory() && !decision.replaceExisting,
+                });
+
+                // Commit-point cancellation, confinement, and authority recheck AFTER staging completes!
+                if (controller.signal.aborted) return;
+                await this.roots.assertConfinedNoSymlinkAncestors(session, destDir);
+                if (!this.roots.hasWriteAccess(session, destDir)) {
+                  job.conflicts.push({ code: "boundary_denied", message: "Destination write access was revoked" });
+                  controller.abort();
+                  return;
+                }
+
+                if (!(await createDisplacedBackup())) return;
+
+                const stageStat = await lstat(stageDest, { bigint: true });
+                await this.journal.updateIntentEvidence(input.op, {
+                  phase: "publishing",
+                  targetPath: decision.destPath,
+                  stagePath: stageDest,
+                  stageIdentity: { dev: String(stageStat.dev), ino: String(stageStat.ino) },
                 });
 
                 if (decision.replaceExisting) {
-                  replaceBackup = join(destDir, `.${sourceName}${BACKUP_MARKER}${randomCap().slice(0, 8)}`);
-                  await this.journal.updateIntentEvidence(input.op, {
-                    targetPath: decision.destPath,
-                    backupPath: replaceBackup,
-                  });
-                  await rename(decision.destPath, replaceBackup);
-                }
-
-                if (!decision.replaceExisting && srcStat.isFile()) {
+                  await rename(stageDest, decision.destPath);
+                } else if (srcStat.isFile()) {
                   try {
-                    await publishFileNoReplace(stageDest, decision.destPath);
+                    const pub = await publishFileNoReplace(stageDest, decision.destPath, {
+                      removeSource: true,
+                      mode: Number(srcStat.mode) & 0o777,
+                    });
+                    if (!pub.sourceRemoved) {
+                      await safeRemoveTree(stageDest).catch(() => {});
+                    }
                   } catch (err) {
                     if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
                       job.conflicts.push({
@@ -684,17 +869,32 @@ export class JobManager {
                     throw err;
                   }
                 } else {
-                  if (!decision.replaceExisting && (await statOptional(decision.destPath))) {
-                    job.conflicts.push({
-                      code: "exists",
-                      message: `Competing entry appeared at destination: ${sourceName}`,
+                  try {
+                    await publishDirectoryNoReplace(stageDest, decision.destPath, {
+                      finalMode: copyRes.manifest.rootDirMode,
                     });
-                    return;
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+                      job.conflicts.push({
+                        code: "exists",
+                        message: `Competing entry appeared at destination: ${sourceName}`,
+                      });
+                      return;
+                    }
+                    throw err;
                   }
-                  await rename(stageDest, decision.destPath);
                 }
                 stageDest = null;
                 publishedDest = true;
+
+                // Surface skipped symlinks/mounts/special/excluded entries clearly instead of silently dropping them!
+                if (copyRes.skippedCount > 0) {
+                  const detail = copyRes.skippedReasons.slice(0, 3).join(", ");
+                  job.conflicts.push({
+                    code: "skipped_entry",
+                    message: `Copied ${sourceName} with ${copyRes.skippedCount} skipped entry(ies)${detail ? ` (${detail})` : ""}`,
+                  });
+                }
               }
 
               if (replaceBackup) {
@@ -702,13 +902,16 @@ export class JobManager {
                 replaceBackup = null;
               }
             } catch (error) {
-              // ONLY remove OUR owned temp staging path (`stageDest`) — NEVER delete `decision.destPath`
-              // which may be a competing file or an already-verified published copy!
               if (stageDest) {
                 await safeRemoveTree(stageDest).catch(() => {});
+                stageDest = null;
               }
               if (replaceBackup && !publishedDest) {
-                await rename(replaceBackup, decision.destPath).catch(() => {});
+                // Non-clobbering backup restore: retains replaceBackup on disk if a competing entry appeared!
+                const rb = await rollbackBackupSafe(replaceBackup, decision.destPath, replaceBackupIdentity);
+                if (rb.restored) {
+                  replaceBackup = null;
+                }
               }
               throw error;
             } finally {
@@ -728,28 +931,51 @@ export class JobManager {
         }
         job.status = controller.signal.aborted ? "cancelled" : "completed";
         await this.journal
-          .recordSettled(input.op, `job.${input.mode}`, requestHash, {
-            op: input.op,
-            status: job.status === "completed" ? "committed" : "failed",
-            entry: job.committedItems[0],
-            conflict: job.conflicts[0],
-            message: job.error,
-            committedAt: new Date().toISOString(),
-          })
+          .recordSettled(
+            input.op,
+            `job.${input.mode}`,
+            requestHash,
+            {
+              op: input.op,
+              status: job.status === "completed" ? "committed" : "failed",
+              entry: job.committedItems[0],
+              conflict: job.conflicts[0],
+              message: job.error,
+              committedAt: new Date().toISOString(),
+            },
+            {
+              jobResult: {
+                committedPaths: job.committedItems.map((item) => item.displayPath),
+                conflicts: job.conflicts,
+              },
+            },
+          )
           .catch(() => {});
       } catch (error) {
         job.status = controller.signal.aborted ? "cancelled" : "failed";
         job.error = error instanceof Error ? error.message : String(error);
         await this.journal
-          .recordSettled(input.op, `job.${input.mode}`, requestHash, {
-            op: input.op,
-            status: "failed",
-            message: job.error,
-            committedAt: new Date().toISOString(),
-          })
+          .recordSettled(
+            input.op,
+            `job.${input.mode}`,
+            requestHash,
+            {
+              op: input.op,
+              status: "failed",
+              message: job.error,
+              committedAt: new Date().toISOString(),
+            },
+            {
+              jobResult: {
+                committedPaths: job.committedItems.map((item) => item.displayPath),
+                conflicts: job.conflicts,
+              },
+            },
+          )
           .catch(() => {});
       } finally {
         job.updatedAtMs = Date.now();
+        releaseSlot();
       }
     })();
 
@@ -801,10 +1027,8 @@ export class JobManager {
     if (!job || job.sessionId !== input.session) {
       throw new Error("Job not found");
     }
+    // Abort controller ONLY — the background worker's `finally` releases `runningJobCount` when it actually exits!
     job.controller.abort();
-    if (job.status === "running") {
-      job.status = "cancelled";
-    }
     return this.getStatus({ session: input.session, jobId: input.jobId, limit: 100 });
   }
 

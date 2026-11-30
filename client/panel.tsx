@@ -39,6 +39,7 @@ import {
   encodeRelativePathForMarkdown,
   escapeMarkdownLinkLabel,
   formatByteSize,
+  formatSshUri,
   isSafeSshHost,
 } from "../shared/frames";
 import {
@@ -51,13 +52,20 @@ import {
   type FileEntry,
   type HostCapabilities,
   type LinkTargetKind,
+  type MutationConflict,
   type RootGrant,
   type RootMode,
   type SearchHit,
   type SortDirection,
   type SortField,
 } from "../shared/schemas";
-import { TrashModal, TransferQueueModal, useOpenPaseoTerminalAtDir, useTransferRpc } from "./actions";
+import {
+  conflictLabelKey,
+  TrashModal,
+  TransferQueueModal,
+  useOpenPaseoTerminalAtDir,
+  useTransferRpc,
+} from "./actions";
 import { randomUuidClient } from "./crypto";
 import { messages } from "./messages";
 import { useTransferQueue } from "./transfers";
@@ -335,11 +343,16 @@ export function FilePortPanel({
   const loadGenRef = useRef(0);
   const currentDirPathRef = useRef<string | null>(null);
   const currentDirCapRef = useRef<string | null>(null);
+  const uploadRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (uploadRefreshTimerRef.current) {
+        clearTimeout(uploadRefreshTimerRef.current);
+        uploadRefreshTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -418,6 +431,8 @@ export function FilePortPanel({
   const activeSearchJobRef = useRef<{ session: string; jobId: string } | null>(null);
   const searchGenRef = useRef(0);
   const searchPaginatedRef = useRef(false);
+  const searchLoadedCountRef = useRef(0);
+  searchLoadedCountRef.current = searchHits.length;
 
   const containerRef = useRef<unknown>(null);
 
@@ -706,7 +721,7 @@ export function FilePortPanel({
     (dropped: DroppedUploadItem[], targetCap?: string, targetPath?: string) => {
       if (!sessionId || !currentDir || dropped.length === 0) return;
       const originSession = sessionId;
-      const originDirCap = currentDir.dir;
+      const originDirPath = currentDir.displayPath;
       const destCap = targetCap ?? currentDir.dir;
       const destPath = targetPath ?? currentDir.displayPath;
       void queue.enqueueDroppedItems({
@@ -716,14 +731,29 @@ export function FilePortPanel({
         targetDisplayPath: destPath,
         dropped,
         onDirectoryMutated: () => {
-          // Guard against refreshing after switching sessions or navigating to a different folder!
+          // Compare stable `(originSession, originDirPath)` (NOT ephemeral dirCap!) and coalesce batch refreshes.
           if (
-            mountedRef.current &&
-            activeSessionRef.current === originSession &&
-            currentDirCapRef.current === originDirCap
+            !mountedRef.current ||
+            activeSessionRef.current !== originSession ||
+            currentDirPathRef.current !== originDirPath
           ) {
-            void loadDirectory(originSession, originDirCap, { pushHistory: false, bypassCache: true });
+            return;
           }
+          if (uploadRefreshTimerRef.current) {
+            clearTimeout(uploadRefreshTimerRef.current);
+          }
+          uploadRefreshTimerRef.current = setTimeout(() => {
+            uploadRefreshTimerRef.current = null;
+            const liveCap = currentDirCapRef.current;
+            if (
+              mountedRef.current &&
+              liveCap &&
+              activeSessionRef.current === originSession &&
+              currentDirPathRef.current === originDirPath
+            ) {
+              void loadDirectory(originSession, liveCap, { pushHistory: false, bypassCache: true });
+            }
+          }, 120);
         },
       });
     },
@@ -855,8 +885,8 @@ export function FilePortPanel({
       }
 
       // Case B: Remote SSH host -> create expiring single-use handoff request targeting L.
+      // Do NOT guess or send `"posix"` shell flavor from R; L's desktop-owner mapping controls shell flavor!
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
-      const remoteShellFlavor = remoteFlavor === "posix" ? ("posix" as const) : ("unknown" as const);
       const req = storePendingHandoffRequest({
         desktopHostId: preferredDesktopHostId,
         remoteHostId: host.id,
@@ -864,7 +894,6 @@ export function FilePortPanel({
         remotePath: targetPath,
         remoteParentDir: parentDirPath,
         remoteFlavor,
-        remoteShellFlavor,
         entryKind,
         action,
       });
@@ -884,7 +913,6 @@ export function FilePortPanel({
         remotePath: req.remotePath,
         remoteParentDir: req.remoteParentDir,
         remoteFlavor: req.remoteFlavor,
-        remoteShellFlavor: req.remoteShellFlavor,
         entryKind: req.entryKind,
         action: req.action,
       });
@@ -916,11 +944,15 @@ export function FilePortPanel({
     ],
   );
 
-  // Route "Bind local mount…" to the local desktop host L (never opening R's own Connections screen as L!).
+  // Route "Bind local mount…" strictly to the explicitly selected local desktop host L (never open R's Connections!).
   const triggerBindLocalMount = useCallback(
     async (remoteTargetPath: string) => {
+      if (!prefsReady || !preferredDesktopHostId) {
+        toast.show(t("connections.selectDesktopFirst"), { variant: "warning" });
+        return;
+      }
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
-      if (!preferredDesktopHostId || host.id === preferredDesktopHostId) {
+      if (host.id === preferredDesktopHostId) {
         openScreen({
           screenId: "connections",
           params: {
@@ -939,7 +971,6 @@ export function FilePortPanel({
         remotePath: remoteTargetPath,
         remoteParentDir: remoteTargetPath,
         remoteFlavor,
-        remoteShellFlavor: remoteFlavor === "posix" ? "posix" : "unknown",
         entryKind: "directory",
         action: "reveal",
         bindOnly: true,
@@ -955,9 +986,11 @@ export function FilePortPanel({
         remoteHostId: req.remoteHostId,
         remoteHostName: req.remoteHostName,
         remotePath: req.remotePath,
+        remoteParentDir: req.remoteParentDir,
         remoteFlavor: req.remoteFlavor,
         entryKind: "directory",
         action: "reveal",
+        bindOnly: true,
       });
       try {
         await copyText(locator);
@@ -974,6 +1007,7 @@ export function FilePortPanel({
       openScreen,
       prefSameWindowHandoff,
       preferredDesktopHostId,
+      prefsReady,
       t,
       toast,
     ],
@@ -1036,6 +1070,14 @@ export function FilePortPanel({
     [callJobStatus],
   );
 
+  const formatConflictText = useCallback(
+    (conflict: MutationConflict | undefined, fallback: string): string => {
+      if (!conflict) return fallback;
+      return t(conflictLabelKey(conflict.code));
+    },
+    [t],
+  );
+
   const handleCreateSubmit = async (name: string) => {
     if (!sessionId || !createDialog) return;
     try {
@@ -1050,7 +1092,7 @@ export function FilePortPanel({
         setCreateDialog(null);
         refreshCurrent();
       } else {
-        toast.error(receipt.conflict?.message ?? t("common.jobFailed", { reason: "Create" }));
+        toast.error(formatConflictText(receipt.conflict, t("common.createFailed")));
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -1071,7 +1113,7 @@ export function FilePortPanel({
         setRenameDialog(null);
         refreshCurrent();
       } else {
-        toast.error(receipt.conflict?.message ?? t("common.jobFailed", { reason: "Rename" }));
+        toast.error(formatConflictText(receipt.conflict, t("common.renameFailed")));
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -1088,7 +1130,7 @@ export function FilePortPanel({
           op: randomUuidClient(),
         });
         if (res.conflicts.length > 0) {
-          toast.error(res.conflicts[0].message);
+          toast.error(formatConflictText(res.conflicts[0], t("common.jobFailed", { reason: t("toolbar.trash") })));
         }
         if (res.trashed.length > 0) {
           if (selectedEntry && targets.some((tItem) => tItem.id === selectedEntry.id)) {
@@ -1100,14 +1142,14 @@ export function FilePortPanel({
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callTrashPut, refreshCurrent, selectedEntry, sessionId, toast],
+    [callTrashPut, formatConflictText, refreshCurrent, selectedEntry, sessionId, t, toast],
   );
 
   const handlePasteClipboard = useCallback(
     async (destDirCap: string) => {
       if (!sessionId || !clipboard || clipboard.entries.length === 0) return;
       if (clipboard.hostId !== host.id) {
-        toast.error(t("common.jobFailed", { reason: "Cross-host paste is not supported; download & upload instead" }));
+        toast.error(t("common.crossHostPasteUnsupported"));
         return;
       }
       try {
@@ -1123,10 +1165,10 @@ export function FilePortPanel({
         if (!finalSt) return;
         const hadConflicts = Boolean(finalSt.conflicts && finalSt.conflicts.length > 0);
         if (hadConflicts) {
-          toast.error(finalSt.conflicts![0].message);
+          toast.error(formatConflictText(finalSt.conflicts![0], t("common.jobFailed", { reason: t("menu.copy") })));
         }
         if (finalSt.status === "failed") {
-          toast.error(t("common.jobFailed", { reason: finalSt.error ?? "Failed" }));
+          toast.error(t("common.jobFailed", { reason: finalSt.error ?? t("transfer.phase.failed") }));
         } else if (finalSt.status === "cancelled") {
           toast.show(t("transfer.cancelled"), { variant: "warning" });
         } else if (clipboard.mode === "cut" && !hadConflicts) {
@@ -1138,33 +1180,45 @@ export function FilePortPanel({
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callEntryCopy, callEntryMove, clipboard, host.id, monitorJobToCompletion, refreshCurrent, sessionId, t, toast],
+    [
+      callEntryCopy,
+      callEntryMove,
+      clipboard,
+      formatConflictText,
+      host.id,
+      monitorJobToCompletion,
+      refreshCurrent,
+      sessionId,
+      t,
+      toast,
+    ],
   );
 
   const handleDuplicateEntry = useCallback(
-    async (target: FileEntry) => {
-      if (!sessionId || !currentDir) return;
+    async (target: FileEntry, destinationCap?: string) => {
+      const destCap = destinationCap ?? currentDir?.dir;
+      if (!sessionId || !destCap) return;
       try {
         const { jobId } = await callEntryCopy({
           session: sessionId,
           entries: [target.id],
-          destination: currentDir.dir,
+          destination: destCap,
           policy: "keepBoth",
           op: randomUuidClient(),
         });
         const finalSt = await monitorJobToCompletion(sessionId, jobId);
         if (!finalSt) return;
         if (finalSt.conflicts && finalSt.conflicts.length > 0) {
-          toast.error(finalSt.conflicts[0].message);
+          toast.error(formatConflictText(finalSt.conflicts[0], t("common.duplicateFailed")));
         } else if (finalSt.status === "failed") {
-          toast.error(t("common.jobFailed", { reason: finalSt.error ?? "Duplicate failed" }));
+          toast.error(finalSt.error ? t("common.jobFailed", { reason: finalSt.error }) : t("common.duplicateFailed"));
         }
         refreshCurrent();
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       }
     },
-    [callEntryCopy, currentDir, monitorJobToCompletion, refreshCurrent, sessionId, t, toast],
+    [callEntryCopy, currentDir?.dir, formatConflictText, monitorJobToCompletion, refreshCurrent, sessionId, t, toast],
   );
 
   const handleDownload = useCallback(
@@ -1195,6 +1249,10 @@ export function FilePortPanel({
         toast.error(t("transfer.downloadLimitWarning"));
       } else if (res.reason === "unsupported") {
         toast.error(t("transfer.nativeTransferUnsupported"));
+      } else if (res.reason === "checksum_mismatch") {
+        toast.error(t("transfer.error.checksumMismatch"));
+      } else if (res.reason === "download_prep_failed") {
+        toast.error(t("transfer.error.downloadPrepFailed"));
       } else {
         toast.error(t("transfer.failed", { reason: res.reason }));
       }
@@ -1221,23 +1279,31 @@ export function FilePortPanel({
   const handleStartSearch = async () => {
     if (!sessionId || !currentDir || !searchQuery.trim()) return;
     cancelActiveSearch();
-    searchGenRef.current += 1;
+    const gen = ++searchGenRef.current;
+    const originSession = sessionId;
     searchPaginatedRef.current = false;
     try {
       const { jobId } = await callSearchStart({
-        session: sessionId,
+        session: originSession,
         dir: currentDir.dir,
         query: searchQuery.trim(),
         hidden: showHidden,
         op: randomUuidClient(),
       });
-      activeSearchJobRef.current = { session: sessionId, jobId };
+      // Reject and immediately cancel superseded search jobs if a newer search started or session changed!
+      if (!mountedRef.current || gen !== searchGenRef.current || activeSessionRef.current !== originSession) {
+        void callJobCancel({ session: originSession, jobId }).catch(() => {});
+        return;
+      }
+      activeSearchJobRef.current = { session: originSession, jobId };
       setSearchJobId(jobId);
       setSearchHits([]);
       setSearchNextCursor(null);
       setSearchMeta({ running: true, scanned: 0, truncated: false });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (mountedRef.current && gen === searchGenRef.current) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
     }
   };
 
@@ -1277,6 +1343,9 @@ export function FilePortPanel({
           if (!searchPaginatedRef.current) {
             setSearchHits(st.searchHits ?? []);
             setSearchNextCursor(st.nextCursor ?? null);
+          } else if (st.processedCount > searchLoadedCountRef.current) {
+            // Keep pagination reachable when a running search discovers additional matches beyond the loaded slice!
+            setSearchNextCursor((prev) => prev ?? String(searchLoadedCountRef.current));
           }
           setSearchMeta({
             running: st.status === "running",
@@ -1541,7 +1610,7 @@ export function FilePortPanel({
           group: "organize",
           label: t("menu.duplicate"),
           icon: "CopyPlus",
-          onPress: () => void handleDuplicateEntry(target),
+          onPress: () => void handleDuplicateEntry(target, selectedParentCap ?? currentDir?.dir),
         });
         items.push({
           id: "cut",
@@ -1600,8 +1669,11 @@ export function FilePortPanel({
         });
       }
       if (absPath && capabilities?.pathFlavor === "posix" && capabilities.hostname && isSafeSshHost(capabilities.hostname)) {
-        const cleanPath = absPath.startsWith("/") ? absPath : `/${absPath}`;
-        const sshUri = `sftp://${capabilities.hostname}${cleanPath}`;
+        const sshUri = formatSshUri({
+          scheme: "sftp",
+          host: capabilities.hostname,
+          remotePath: absPath,
+        });
         items.push({
           id: "copy-ssh-uri",
           group: "paths",
@@ -1668,7 +1740,11 @@ export function FilePortPanel({
 
   // Active transfer summary bar (tracks skipped separately from committed!)
   const activeTransfers = transferItems.filter(
-    (item) => item.phase === "pending" || item.phase === "transferring" || item.phase === "conflict",
+    (item) =>
+      item.phase === "pending" ||
+      item.phase === "transferring" ||
+      item.phase === "committing" ||
+      item.phase === "conflict",
   );
   const completedTransfers = transferItems.filter((item) => item.phase === "committed").length;
   const skippedTransfers = transferItems.filter((item) => item.phase === "skipped").length;
@@ -1973,9 +2049,25 @@ export function FilePortPanel({
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <Icon name={entryIconName(hit.entry)} size={13} color={c.accent} />
-                    <Text numberOfLines={1} style={[tx.body, { fontWeight: "600" }]}>
+                    <Text numberOfLines={1} style={[tx.body, { flex: 1, fontWeight: "600" }]}>
                       {hit.entry.name}
                     </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t("menu.title")}: ${hit.entry.name}`}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        setSelectedEntry(hit.entry);
+                        setSelectedParentPath(hit.parentDisplayPath);
+                        setSelectedParentCap(hit.parentCap);
+                        setMenuTarget(hit.entry);
+                        setMenuOpen(true);
+                      }}
+                      hitSlop={6}
+                      style={{ padding: 2 }}
+                    >
+                      <Icon name="MoreHorizontal" size={13} color={c.foregroundMuted} />
+                    </Pressable>
                   </View>
                   <Text numberOfLines={1} style={tx.monoMuted}>
                     {hit.relativePath}

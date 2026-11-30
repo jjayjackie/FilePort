@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -26,15 +26,45 @@ export interface DesktopLaunchEnvironment {
   platform: NodeJS.Platform;
   hasGuiSession: () => boolean;
   isExecutableAvailable: (executable: string) => Promise<boolean>;
-  /** Resolves a bare executable name to a trusted absolute path independent of `forbiddenDir`. */
+  /** Resolves a bare executable name to a verified absolute path independent of `forbiddenDir`. */
   resolveExecutablePath?: (executable: string, forbiddenDir?: string) => Promise<string | null>;
   exec: CommandExecutor;
 }
 
-function getTrustedWindowsSystemRoot(): string {
-  const raw = process.env.SystemRoot?.trim() || process.env.windir?.trim();
+function getTrustedWindowsSystemRoot(envVars: NodeJS.ProcessEnv = process.env): string {
+  const raw = envVars.SystemRoot?.trim() || envVars.windir?.trim();
   if (raw && /^[a-zA-Z]:\\/.test(raw)) return raw;
   return "C:\\Windows";
+}
+
+/**
+ * Returns the allowlist of trusted Windows installation roots from which executables may be resolved.
+ * Rejects arbitrary writable user directories or PATH-injected locations.
+ */
+export function getTrustedWindowsInstallRoots(envVars: NodeJS.ProcessEnv = process.env): string[] {
+  const roots: string[] = [];
+  const pushValid = (p: string | undefined) => {
+    const trimmed = p?.trim();
+    if (trimmed && /^[a-zA-Z]:\\/.test(trimmed)) roots.push(trimmed);
+  };
+  const sysRoot = getTrustedWindowsSystemRoot(envVars);
+  pushValid(sysRoot);
+  pushValid(envVars.ProgramFiles);
+  pushValid(envVars["ProgramFiles(x86)"]);
+  const localAppData = envVars.LOCALAPPDATA?.trim();
+  if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
+    roots.push(join(localAppData, "Microsoft", "WindowsApps"));
+  }
+  return roots;
+}
+
+export function isTrustedWindowsInstallPath(
+  candidatePath: string,
+  envVars: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!/^[a-zA-Z]:\\/.test(candidatePath)) return false;
+  const trustedRoots = getTrustedWindowsInstallRoots(envVars);
+  return trustedRoots.some((root) => isPathWithin(root, candidatePath, "win32"));
 }
 
 function defaultTrustedWindowsPath(executable: string): string {
@@ -42,6 +72,7 @@ function defaultTrustedWindowsPath(executable: string): string {
   const sysRoot = getTrustedWindowsSystemRoot();
   if (lower === "explorer.exe") return `${sysRoot}\\explorer.exe`;
   if (lower === "powershell.exe") return `${sysRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  if (lower === "ssh.exe") return `${sysRoot}\\System32\\OpenSSH\\ssh.exe`;
   if (lower === "wt.exe") {
     const localAppData = process.env.LOCALAPPDATA?.trim();
     if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
@@ -53,14 +84,16 @@ function defaultTrustedWindowsPath(executable: string): string {
 }
 
 /**
- * Resolves a Windows executable to an absolute trusted path WITHOUT searching untrusted `cwd`
- * (mitigating Node/libuv Windows `CreateProcessW` `cwd`-first search behavior).
+ * Resolves a Windows executable to a verified absolute path inside trusted Windows install roots
+ * WITHOUT searching untrusted `cwd` or accepting arbitrary writable PATH directories!
  */
 export async function resolveTrustedWindowsExecutable(
   executable: string,
   forbiddenDir?: string,
+  envVars: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  const sysRoot = getTrustedWindowsSystemRoot();
+  const sysRoot = getTrustedWindowsSystemRoot(envVars);
+  const programFiles = envVars.ProgramFiles?.trim();
   const lower = executable.toLowerCase();
   const directCandidates: string[] = [];
 
@@ -68,12 +101,20 @@ export async function resolveTrustedWindowsExecutable(
     directCandidates.push(join(sysRoot, "explorer.exe"), join(sysRoot, "System32", "explorer.exe"));
   } else if (lower === "powershell.exe") {
     directCandidates.push(join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+  } else if (lower === "ssh.exe") {
+    directCandidates.push(join(sysRoot, "System32", "OpenSSH", "ssh.exe"));
+    if (programFiles && /^[a-zA-Z]:\\/.test(programFiles)) {
+      directCandidates.push(
+        join(programFiles, "OpenSSH", "ssh.exe"),
+        join(programFiles, "Git", "usr", "bin", "ssh.exe"),
+      );
+    }
   } else if (lower === "wt.exe") {
-    const localAppData = process.env.LOCALAPPDATA?.trim();
+    const localAppData = envVars.LOCALAPPDATA?.trim();
     if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
       directCandidates.push(join(localAppData, "Microsoft", "WindowsApps", "wt.exe"));
     }
-  } else if (isAbsolute(executable)) {
+  } else if (/^[a-zA-Z]:\\/.test(executable) && isTrustedWindowsInstallPath(executable, envVars)) {
     directCandidates.push(executable);
   }
 
@@ -85,7 +126,7 @@ export async function resolveTrustedWindowsExecutable(
     if (ok) return candidate;
   }
 
-  // Fallback: run `System32\where.exe` with `cwd: sysRoot` (NEVER untrusted user dir) and reject anything under forbiddenDir.
+  // Fallback: run `System32\where.exe` with `cwd: sysRoot` and strictly accept ONLY candidates in trusted install roots!
   const whereExe = join(sysRoot, "System32", "where.exe");
   try {
     const { stdout } = await execFileAsync(whereExe, [executable], {
@@ -98,10 +139,48 @@ export async function resolveTrustedWindowsExecutable(
       const candidate = rawLine.trim();
       if (!candidate || !/^[a-zA-Z]:\\/.test(candidate)) continue;
       if (forbiddenDir && isPathWithin(forbiddenDir, candidate, "win32")) continue;
+      if (!isTrustedWindowsInstallPath(candidate, envVars)) continue;
       return candidate;
     }
   } catch {
-    // Executable not found on PATH.
+    // Executable not found on trusted PATH locations.
+  }
+  return null;
+}
+
+/**
+ * Resolves a POSIX executable to a verified absolute path by scanning ONLY absolute `PATH` entries
+ * (strictly ignoring empty entries, `"."`, or relative PATH entries, and rejecting `forbiddenDir`).
+ */
+export async function resolveTrustedPosixExecutable(
+  executable: string,
+  forbiddenDir?: string,
+  pathEnv: string = process.env.PATH ?? "",
+): Promise<string | null> {
+  if (!executable || executable.includes("\0")) return null;
+  if (isAbsolute(executable)) {
+    if (forbiddenDir && isPathWithin(forbiddenDir, executable, "linux")) return null;
+    const st = await stat(executable).catch(() => null);
+    if (!st || !st.isFile()) return null;
+    return access(executable, constants.X_OK)
+      .then(() => executable)
+      .catch(() => null);
+  }
+  if (executable.includes("/") || executable.includes("\\")) return null;
+
+  const pathDirs = pathEnv.split(":");
+  for (const rawDir of pathDirs) {
+    // Strictly ignore empty entries (which POSIX shells treat as `.`) and any non-absolute entries!
+    if (!rawDir || !rawDir.startsWith("/")) continue;
+    const absDir = resolve(rawDir);
+    if (forbiddenDir && isPathWithin(forbiddenDir, absDir, "linux")) continue;
+    const candidate = join(absDir, executable);
+    const st = await stat(candidate).catch(() => null);
+    if (!st || !st.isFile()) continue;
+    const ok = await access(candidate, constants.X_OK)
+      .then(() => true)
+      .catch(() => false);
+    if (ok) return candidate;
   }
   return null;
 }
@@ -113,7 +192,7 @@ async function resolveWindowsExecForEnv(
 ): Promise<string | null> {
   if (env.resolveExecutablePath) {
     const resolved = await env.resolveExecutablePath(executable, forbiddenDir);
-    if (!resolved) return null;
+    if (!resolved || !/^[a-zA-Z]:\\/.test(resolved)) return null;
     if (forbiddenDir && isPathWithin(forbiddenDir, resolved, "win32")) return null;
     return resolved;
   }
@@ -123,18 +202,28 @@ async function resolveWindowsExecForEnv(
   return null;
 }
 
+async function resolvePosixExecForEnv(
+  env: DesktopLaunchEnvironment,
+  executable: string,
+  forbiddenDir?: string,
+): Promise<string | null> {
+  if (env.resolveExecutablePath) {
+    const resolved = await env.resolveExecutablePath(executable, forbiddenDir);
+    if (!resolved || !resolved.startsWith("/")) return null;
+    if (forbiddenDir && isPathWithin(forbiddenDir, resolved, "linux")) return null;
+    return resolved;
+  }
+  if (await env.isExecutableAvailable(executable)) {
+    return executable.startsWith("/") ? executable : `/usr/bin/${executable}`;
+  }
+  return null;
+}
+
 async function defaultResolveExecutablePath(executable: string, forbiddenDir?: string): Promise<string | null> {
   if (process.platform === "win32") {
     return resolveTrustedWindowsExecutable(executable, forbiddenDir);
   }
-  if (isAbsolute(executable)) {
-    return access(executable, constants.X_OK)
-      .then(() => executable)
-      .catch(() => null);
-  }
-  return execFileAsync("/usr/bin/which", [executable], { timeout: 1500, maxBuffer: 64 * 1024 })
-    .then(({ stdout }) => stdout.trim().split(/\r?\n/)[0]?.trim() || null)
-    .catch(() => null);
+  return resolveTrustedPosixExecutable(executable, forbiddenDir);
 }
 
 async function defaultIsExecutableAvailable(executable: string): Promise<boolean> {
@@ -144,13 +233,15 @@ async function defaultIsExecutableAvailable(executable: string): Promise<boolean
 
 /**
  * Separates short-lived synchronous IPC probes (like `gdbus`) from interactive GUI spawns.
- * Interactive GUI terminals and file managers launch detached (`unref()`) so they are NEVER
- * terminated by an 8-second RPC timeout.
- * On Windows, refuses to spawn a bare relative executable name when `cwd` is specified.
+ * Always refuses bare non-absolute executable names on ALL platforms so verified paths match executed binaries.
  */
 async function defaultExec(cmd: ExecCommand): Promise<void> {
-  if (process.platform === "win32" && !/^[a-zA-Z]:\\/.test(cmd.command)) {
-    throw new Error(`Refusing to execute non-absolute Windows command path: ${cmd.command}`);
+  if (process.platform === "win32") {
+    if (!/^[a-zA-Z]:\\/.test(cmd.command)) {
+      throw new Error(`Refusing to execute non-absolute Windows command path: ${cmd.command}`);
+    }
+  } else if (!cmd.command.startsWith("/")) {
+    throw new Error(`Refusing to execute non-absolute POSIX command path: ${cmd.command}`);
   }
   if (cmd.detached) {
     await new Promise<void>((resolveLaunch, rejectLaunch) => {
@@ -175,33 +266,63 @@ async function defaultExec(cmd: ExecCommand): Promise<void> {
   });
 }
 
+let cachedDarwinManagerName: string | null | undefined;
+
+function probeDarwinLaunchctlManagerName(): string | null {
+  if (process.platform !== "darwin") return null;
+  if (cachedDarwinManagerName !== undefined) return cachedDarwinManagerName;
+  try {
+    const out = execFileSync("/bin/launchctl", ["managername"], {
+      timeout: 1000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    cachedDarwinManagerName = out.trim() || null;
+  } catch {
+    cachedDarwinManagerName = null;
+  }
+  return cachedDarwinManagerName;
+}
+
+/**
+ * Strictly establishes whether an interactive desktop GUI session exists for the daemon process.
+ * Fails closed (`false`) for background LaunchDaemons, SSH-only shells, Windows services, and headless containers!
+ */
 export function detectInteractiveGuiSession(
   platform: NodeJS.Platform,
   envVars: NodeJS.ProcessEnv = process.env,
+  darwinManagerNameOverride?: string | null,
 ): boolean {
   if (platform === "linux") {
     return Boolean(envVars.DISPLAY?.trim() || envVars.WAYLAND_DISPLAY?.trim());
   }
   if (platform === "darwin") {
-    if (envVars.SSH_CONNECTION && !envVars.TERM_PROGRAM && !envVars.__CF_USER_TEXT_ENCODING) {
+    const managerName =
+      darwinManagerNameOverride !== undefined
+        ? darwinManagerNameOverride
+        : envVars === process.env && process.platform === "darwin"
+          ? probeDarwinLaunchctlManagerName()
+          : undefined;
+    if (managerName !== undefined) {
+      if (managerName === null) return false;
+      return managerName.trim() === "Aqua";
+    }
+    // Synthetic env fallback (unit tests on non-macOS hosts): fail closed unless an explicit Aqua/GUI indicator is set.
+    if (envVars.SSH_CONNECTION && !envVars.TERM_PROGRAM && !envVars.Apple_PubSub_Socket_Render) {
       return false;
     }
-    return true;
+    return Boolean(
+      envVars.TERM_PROGRAM?.trim() ||
+        envVars.Apple_PubSub_Socket_Render?.trim() ||
+        envVars.SECURITYSESSIONID?.trim(),
+    );
   }
   if (platform === "win32") {
-    const sessionName = envVars.SESSIONNAME?.trim().toLowerCase() ?? "";
-    if (sessionName === "services") return false;
-    const username = (envVars.USERNAME?.trim() ?? "").toUpperCase();
-    if (
-      !sessionName &&
-      (username === "SYSTEM" ||
-        username === "LOCAL SERVICE" ||
-        username === "NETWORK SERVICE" ||
-        username.endsWith("$"))
-    ) {
-      return false;
-    }
-    return true;
+    const sessionName = envVars.SESSIONNAME?.trim() ?? "";
+    if (!sessionName) return false;
+    const lower = sessionName.toLowerCase();
+    if (lower === "services") return false;
+    return lower === "console" || lower.startsWith("rdp-tcp#");
   }
   return false;
 }
@@ -286,7 +407,7 @@ export async function detectAvailableTerminals(env: DesktopLaunchEnvironment): P
   if (env.platform === "linux") {
     const out: string[] = [];
     for (const term of LINUX_TERMINALS) {
-      if (await env.isExecutableAvailable(term.bin)) out.push(term.id);
+      if (await resolvePosixExecForEnv(env, term.bin)) out.push(term.id);
     }
     return out;
   }
@@ -300,9 +421,9 @@ export function escapeWindowsTerminalArg(arg: string): string {
 
 /**
  * Builds the exact OpenSSH argv array for an interactive remote terminal.
- * Strictly gates POSIX `cd '...' && exec "$SHELL" -l` on `remoteFlavor === "posix"` AND
- * `remoteShellFlavor === "posix"`. For Windows/cmd/PowerShell/unknown remote shells, launches
- * clean interactive `ssh -t [-p port] [user@]host` without injecting POSIX shell syntax!
+ * Defaults missing `remoteShellFlavor` to `"unknown"` (plain interactive `ssh -t [user@]host`) and
+ * ONLY emits POSIX `cd '...' && exec "$SHELL" -l` when the desktop owner's mapping explicitly confirmed
+ * `remoteFlavor === "posix"` AND `remoteShellFlavor === "posix"`!
  */
 export function buildSshArgv(input: {
   host: string;
@@ -311,6 +432,7 @@ export function buildSshArgv(input: {
   remoteDir: string;
   remoteFlavor?: PlatformFlavor;
   remoteShellFlavor?: RemoteShellFlavor;
+  sshExecutable?: string;
 }): { argv: string[]; displayPreview: string; autoCdApplied: boolean } {
   if (!isSafeSshHost(input.host)) {
     throw new Error("Invalid SSH host for remote terminal launch");
@@ -327,23 +449,28 @@ export function buildSshArgv(input: {
   }
   const dest = input.user ? `${input.user}@${input.host}` : input.host;
   const flavor = input.remoteFlavor ?? "posix";
-  const shellFlavor = input.remoteShellFlavor ?? (flavor === "posix" ? "posix" : "unknown");
+  const shellFlavor: RemoteShellFlavor = input.remoteShellFlavor ?? "unknown";
   const canPosixAutoCd = flavor === "posix" && shellFlavor === "posix";
 
-  const argv = ["ssh", "-t"];
+  const sshBin = input.sshExecutable ?? "ssh";
+  const argv = [sshBin, "-t"];
+  const previewArgv = ["ssh", "-t"];
   if (input.port && input.port !== 22) {
     argv.push("-p", String(input.port));
+    previewArgv.push("-p", String(input.port));
   }
   argv.push(dest);
+  previewArgv.push(dest);
 
   if (canPosixAutoCd) {
     const remoteCmd = `cd ${quotePosixSingleArg(input.remoteDir)} && exec "$SHELL" -l`;
     argv.push(remoteCmd);
-    const preview = argv.map((arg, idx) => (idx === argv.length - 1 ? quotePosixSingleArg(arg) : arg)).join(" ");
+    previewArgv.push(remoteCmd);
+    const preview = previewArgv.map((arg, idx) => (idx === previewArgv.length - 1 ? quotePosixSingleArg(arg) : arg)).join(" ");
     return { argv, displayPreview: safeTruncate(preview, 1024), autoCdApplied: true };
   }
 
-  const baseCmd = argv.join(" ");
+  const baseCmd = previewArgv.join(" ");
   return {
     argv,
     displayPreview: safeTruncate(`${baseCmd} (manual cd: ${input.remoteDir})`, 1024),
@@ -353,7 +480,7 @@ export function buildSshArgv(input: {
 
 /**
  * Reveals a verified local file/directory (or sanitized GVFS `sftp://` URI on Linux)
- * without EVER executing a selected file.
+ * using verified absolute executable paths without EVER executing a selected file.
  */
 export async function launchRevealInFileManager(
   env: DesktopLaunchEnvironment,
@@ -370,9 +497,10 @@ export async function launchRevealInFileManager(
     if (env.platform !== "linux") {
       throw new Error("URI-only SFTP reveal is only supported on Linux GVFS");
     }
-    if (await env.isExecutableAvailable("gdbus")) {
+    const gdbusPath = await resolvePosixExecForEnv(env, "gdbus");
+    if (gdbusPath) {
       await env.exec({
-        command: "gdbus",
+        command: gdbusPath,
         args: [
           "call",
           "--session",
@@ -414,10 +542,12 @@ export async function launchRevealInFileManager(
 
   if (env.platform === "linux") {
     const fileUri = pathToFileURL(absPath).href;
-    if (await env.isExecutableAvailable("gdbus")) {
+    const containingDir = verifiedEntryKind === "directory" ? absPath : dirname(absPath);
+    const gdbusPath = await resolvePosixExecForEnv(env, "gdbus", containingDir);
+    if (gdbusPath) {
       try {
         await env.exec({
-          command: "gdbus",
+          command: gdbusPath,
           args: [
             "call",
             "--session",
@@ -437,8 +567,11 @@ export async function launchRevealInFileManager(
         // Fall through to opening containing directory ONLY (never passing a file to xdg-open).
       }
     }
-    const containingDir = verifiedEntryKind === "directory" ? absPath : dirname(absPath);
-    await env.exec({ command: "xdg-open", args: [containingDir], detached: true });
+    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", containingDir);
+    if (!xdgOpenPath) {
+      throw new Error("Neither gdbus nor xdg-open is available in trusted absolute PATH locations");
+    }
+    await env.exec({ command: xdgOpenPath, args: [containingDir], detached: true });
     return { effectiveAction: "open-containing-folder", targetLabel: "Open containing folder" };
   }
 
@@ -446,9 +579,8 @@ export async function launchRevealInFileManager(
 }
 
 /**
- * Opens an allowlisted native OS terminal at the verified local directory.
- * On Windows, resolves the terminal executable to a trusted absolute path OUTSIDE `localDir`
- * before spawning with `cwd: absDir` (defeating Node/libuv's Windows `cwd`-first search!).
+ * Opens an allowlisted native OS terminal at the verified local directory,
+ * always executing the exact verified absolute executable path outside `localDir`.
  */
 export async function launchNativeTerminalAtDir(
   env: DesktopLaunchEnvironment,
@@ -470,7 +602,6 @@ export async function launchNativeTerminalAtDir(
     if (preferredTerminalId !== "powershell") {
       const wtPath = await resolveWindowsExecForEnv(env, "wt.exe", absDir);
       if (wtPath) {
-        // `-d .` inherits OS-set `cwd` while trusted absolute `wtPath` prevents `cwd` executable hijacking!
         await env.exec({ command: wtPath, args: ["new-tab", "-d", "."], cwd: absDir, detached: true });
         return { targetLabel: "Windows Terminal" };
       }
@@ -488,19 +619,21 @@ export async function launchNativeTerminalAtDir(
         ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
         : LINUX_TERMINALS;
     for (const term of candidates) {
-      if (await env.isExecutableAvailable(term.bin)) {
-        await env.exec({ command: term.bin, args: term.cwdArgs(absDir), cwd: absDir, detached: true });
+      const binPath = await resolvePosixExecForEnv(env, term.bin, absDir);
+      if (binPath) {
+        await env.exec({ command: binPath, args: term.cwdArgs(absDir), cwd: absDir, detached: true });
         return { targetLabel: term.label };
       }
     }
-    throw new Error("No supported Linux terminal emulator found in PATH");
+    throw new Error("No supported Linux terminal emulator found in trusted absolute PATH locations");
   }
 
   throw new Error(`Native terminal launch is not supported on platform: ${env.platform}`);
 }
 
 /**
- * Opens an allowlisted native OS terminal running OpenSSH into the remote host/directory.
+ * Opens an allowlisted native OS terminal running OpenSSH into the remote host/directory,
+ * resolving BOTH the terminal emulator AND the `ssh` binary to verified absolute trusted paths!
  */
 export async function launchNativeSshTerminal(
   env: DesktopLaunchEnvironment,
@@ -517,31 +650,41 @@ export async function launchNativeSshTerminal(
   if (!env.hasGuiSession()) {
     throw new Error("No interactive desktop GUI session is available on this host");
   }
-  const { argv, displayPreview } = buildSshArgv(ssh);
 
   if (env.platform === "win32") {
     const wtPath = await resolveWindowsExecForEnv(env, "wt.exe");
-    if (wtPath) {
-      const wtSafeArgs = argv.map(escapeWindowsTerminalArg);
-      await env.exec({
-        command: wtPath,
-        args: ["new-tab", "--", ...wtSafeArgs],
-        cwd: getTrustedWindowsSystemRoot(),
-        detached: true,
-      });
-      return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
+    if (!wtPath) {
+      throw new Error("Windows Terminal (wt.exe) is required to launch native SSH sessions safely");
     }
-    throw new Error("Windows Terminal (wt.exe) is required to launch native SSH sessions safely");
+    const sshPath = await resolveWindowsExecForEnv(env, "ssh.exe");
+    if (!sshPath) {
+      throw new Error("Trusted OpenSSH client (ssh.exe) was not found in Windows installation directories");
+    }
+    const { argv, displayPreview } = buildSshArgv({ ...ssh, sshExecutable: sshPath });
+    const wtSafeArgs = argv.map(escapeWindowsTerminalArg);
+    await env.exec({
+      command: wtPath,
+      args: ["new-tab", "--", ...wtSafeArgs],
+      cwd: getTrustedWindowsSystemRoot(),
+      detached: true,
+    });
+    return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
   }
 
   if (env.platform === "linux") {
+    const sshPath = await resolvePosixExecForEnv(env, "ssh");
+    if (!sshPath) {
+      throw new Error("OpenSSH client (ssh) was not found in trusted absolute PATH locations");
+    }
+    const { argv, displayPreview } = buildSshArgv({ ...ssh, sshExecutable: sshPath });
     const candidates =
       preferredTerminalId && preferredTerminalId !== "auto"
         ? LINUX_TERMINALS.filter((t) => t.id === preferredTerminalId)
         : LINUX_TERMINALS;
     for (const term of candidates) {
-      if (await env.isExecutableAvailable(term.bin)) {
-        await env.exec({ command: term.bin, args: term.execArgs(argv), detached: true });
+      const binPath = await resolvePosixExecForEnv(env, term.bin);
+      if (binPath) {
+        await env.exec({ command: binPath, args: term.execArgs(argv), detached: true });
         return { targetLabel: `${term.label} (SSH)`, preview: displayPreview };
       }
     }
@@ -549,6 +692,8 @@ export async function launchNativeSshTerminal(
   }
 
   if (env.platform === "darwin") {
+    const sshPath = (await resolvePosixExecForEnv(env, "ssh")) ?? "/usr/bin/ssh";
+    const { argv, displayPreview } = buildSshArgv({ ...ssh, sshExecutable: sshPath });
     const app = preferredTerminalId === "iTerm" ? "iTerm" : "Terminal";
     const script =
       app === "iTerm"

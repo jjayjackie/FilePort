@@ -128,7 +128,17 @@ export const HostCapabilitiesSchema = z.strictObject({
 export type HostCapabilities = z.infer<typeof HostCapabilitiesSchema>;
 
 export const MutationConflictSchema = z.strictObject({
-  code: z.enum(["exists", "revision_mismatch", "type_mismatch", "protected_path", "boundary_denied", "not_found"]),
+  code: z.enum([
+    "exists",
+    "revision_mismatch",
+    "type_mismatch",
+    "protected_path",
+    "boundary_denied",
+    "not_found",
+    "skipped_entry",
+    "partial_cleanup",
+    "unsupported",
+  ]),
   message: z.string().min(1).max(512),
   existingEntry: EntrySchema.optional(),
 });
@@ -160,6 +170,7 @@ export type TrashItem = z.infer<typeof TrashItemSchema>;
 export const TransferPhaseSchema = z.enum([
   "pending",
   "transferring",
+  "committing",
   "conflict",
   "committed",
   "skipped",
@@ -248,7 +259,7 @@ export const MountMappingSchema = z.strictObject({
   remoteHostLabel: z.string().min(1).max(256),
   remotePrefix: PathStringSchema,
   remoteFlavor: PlatformFlavorSchema,
-  remoteShellFlavor: RemoteShellFlavorSchema.default("posix"),
+  remoteShellFlavor: RemoteShellFlavorSchema.default("unknown"),
   localPrefix: PathStringSchema,
   protocol: MountProtocolSchema,
   mountIdentity: z.string().max(256).nullable(),

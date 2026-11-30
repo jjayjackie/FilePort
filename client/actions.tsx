@@ -25,11 +25,19 @@ import {
   wireEcho,
 } from "../shared/contracts";
 import { formatByteSize } from "../shared/frames";
-import type { RootGrant, TransferPhase, TrashItem } from "../shared/schemas";
+import type { MutationConflict, RootGrant, TransferPhase, TrashItem } from "../shared/schemas";
 import { randomUuidClient } from "./crypto";
 import { messages } from "./messages";
-import type { TransferItemState, TransferRpcBindings } from "./transfers";
+import type { TransferErrorCode, TransferItemState, TransferRpcBindings } from "./transfers";
 import { Badge, Button, ConfirmDialog, Divider, useText } from "./ui";
+
+export function conflictLabelKey(code: MutationConflict["code"]): `conflict.${MutationConflict["code"]}` {
+  return `conflict.${code}`;
+}
+
+export function transferErrorLabelKey(code: TransferErrorCode): `transfer.error.${TransferErrorCode}` {
+  return `transfer.error.${code}`;
+}
 
 /**
  * Binds all transfer & job RPCs against the active surface's `PluginRpcProvider`.
@@ -90,48 +98,63 @@ export function useTransferRpc(): TransferRpcBindings {
 }
 
 /**
- * Creates a Paseo integrated terminal at the exact target `cwd`, tracks the pending focus ID
- * in React state so `useTerminals` updates arriving before or after `create()` reliably trigger
- * `ref.focus()`, and prevents duplicate concurrent creates.
+ * Creates Paseo integrated terminals at target `cwd`s in FIFO order (queueing rapid clicks
+ * instead of dropping them) and tracks ONLY the latest user focus intent so an older terminal
+ * arriving after a newer one can NEVER steal focus back!
  */
 export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
   const paseo = usePaseo();
   const terminals = useTerminals({ hosts: [hostId] });
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
-  const [pendingFocusIds, setPendingFocusIds] = useState<string[]>([]);
-  const creatingRef = useRef(false);
+  const [latestPendingFocusId, setLatestPendingFocusId] = useState<string | null>(null);
+  const latestRequestSeqRef = useRef(0);
+  const createQueueRef = useRef<Array<{ cwd: string; seq: number }>>([]);
+  const drainingRef = useRef(false);
 
   useEffect(() => {
-    if (pendingFocusIds.length === 0) return;
-    const matched = pendingFocusIds
-      .map((id) => terminals.find((ref) => ref.id === id))
-      .filter((ref): ref is (typeof terminals)[number] => Boolean(ref));
-    if (matched.length === 0) return;
-    const matchedIds = new Set(matched.map((ref) => ref.id));
-    setPendingFocusIds((prev) => prev.filter((id) => !matchedIds.has(id)));
-    // Focus the most recently requested arrived terminal cleanly.
-    const latest = matched[matched.length - 1];
-    paseo.terminals.ref(latest).focus();
-  }, [paseo, pendingFocusIds, terminals]);
+    if (!latestPendingFocusId) return;
+    const match = terminals.find((ref) => ref.id === latestPendingFocusId);
+    if (!match) return;
+    setLatestPendingFocusId(null);
+    paseo.terminals.ref(match).focus();
+  }, [latestPendingFocusId, paseo, terminals]);
+
+  const drainQueue = useCallback(async () => {
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    try {
+      while (createQueueRef.current.length > 0) {
+        const next = createQueueRef.current.shift()!;
+        const handle = await paseo.terminals.create({ workspaceId, cwd: next.cwd });
+        // Only focus if this create is still the user's most recent terminal focus request!
+        if (next.seq !== latestRequestSeqRef.current) continue;
+        const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
+        if (immediate) {
+          setLatestPendingFocusId(null);
+          paseo.terminals.ref(immediate).focus();
+        } else {
+          setLatestPendingFocusId(handle.id);
+        }
+      }
+    } finally {
+      drainingRef.current = false;
+    }
+  }, [paseo, workspaceId]);
 
   return useCallback(
     async (cwd: string) => {
-      if (creatingRef.current) return;
-      creatingRef.current = true;
-      try {
-        const handle = await paseo.terminals.create({ workspaceId, cwd });
-        const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
-        if (immediate) {
-          paseo.terminals.ref(immediate).focus();
-        } else {
-          setPendingFocusIds((prev) => (prev.includes(handle.id) ? prev : [...prev, handle.id]));
-        }
-      } finally {
-        creatingRef.current = false;
+      const seq = ++latestRequestSeqRef.current;
+      // Clear stale pending focus so an older terminal arriving before this one finishes never steals focus.
+      setLatestPendingFocusId(null);
+      if (createQueueRef.current.length < 4) {
+        createQueueRef.current.push({ cwd, seq });
+      } else {
+        createQueueRef.current[createQueueRef.current.length - 1] = { cwd, seq };
       }
+      await drainQueue();
     },
-    [paseo, workspaceId],
+    [drainQueue],
   );
 }
 
@@ -217,7 +240,9 @@ export function TrashModal({
         onMutated();
         await load(undefined, false);
       } else {
-        toast.error(receipt.conflict?.message ?? receipt.message ?? t("common.errorPrefix", { message: "Restore" }));
+        toast.error(
+          receipt.conflict ? t(conflictLabelKey(receipt.conflict.code)) : receipt.message ?? t("common.restoreFailed"),
+        );
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -464,7 +489,13 @@ export function TransferQueueModal({
                         ? "warning"
                         : "accent";
                 const cancellable =
-                  item.phase === "pending" || item.phase === "transferring" || item.phase === "conflict";
+                  item.phase === "pending" ||
+                  item.phase === "transferring" ||
+                  item.phase === "committing" ||
+                  item.phase === "conflict";
+                const errorDisplay = item.errorCode
+                  ? t(transferErrorLabelKey(item.errorCode), item.errorParams)
+                  : item.error;
                 return (
                   <View
                     key={item.id}
@@ -502,8 +533,8 @@ export function TransferQueueModal({
                       {formatByteSize(item.bytesTransferred)} / {formatByteSize(item.totalBytes)} ·{" "}
                       {t(phaseLabelKey(item.phase))}
                     </Text>
-                    {item.error ? (
-                      <Text style={{ color: c.statusDanger, fontSize: 11 }}>{item.error}</Text>
+                    {errorDisplay ? (
+                      <Text style={{ color: c.statusDanger, fontSize: 11 }}>{errorDisplay}</Text>
                     ) : null}
                     {item.conflict ? (
                       <View style={{ gap: 6, marginTop: 4 }}>

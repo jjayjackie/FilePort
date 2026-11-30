@@ -8,13 +8,17 @@ import { canonicalRequestHashClient, hmacSha256HexClient } from "../../client/cr
 import { HostSettingsSchema, type DesktopProof, type DiscoveredMount } from "../../shared/schemas";
 import {
   buildSshArgv,
+  detectInteractiveGuiSession,
+  isTrustedWindowsInstallPath,
   launchNativeSshTerminal,
   launchNativeTerminalAtDir,
+  resolveTrustedPosixExecutable,
   type DesktopLaunchEnvironment,
   type ExecCommand,
 } from "../../server/desktop/launch";
 import { desktopOpen } from "../../shared/contracts";
 import { FilePortService } from "../../server/service";
+import { parseWindowsIcaclsPrincipals, parseWindowsWhoamiCsv } from "../../server/storage";
 
 function makeBoundProof(input: {
   deviceId: string;
@@ -412,11 +416,21 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       user: "alice",
       port: 2222,
       remoteDir: "/srv/projects/o'malley; $bad",
+      remoteShellFlavor: "posix",
     });
     assert.equal(
       directArgv.argv[directArgv.argv.length - 1],
       "cd '/srv/projects/o'\\''malley; $bad' && exec \"$SHELL\" -l",
     );
+    // Omitting remoteShellFlavor MUST default to "unknown" (plain interactive ssh -t, no auto-cd)!
+    const defaultShellArgv = buildSshArgv({
+      host: "build.example.com",
+      user: "alice",
+      port: 2222,
+      remoteDir: "/srv/projects/o'malley; $bad",
+    });
+    assert.equal(defaultShellArgv.autoCdApplied, false);
+    assert.deepEqual(defaultShellArgv.argv, ["ssh", "-t", "-p", "2222", "alice@build.example.com"]);
     await desktopService.desktopResolver.openAction({
       deviceId,
       actionToken: sshRes.actionToken!,
@@ -540,13 +554,16 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
     detached: true,
   });
 
-  // Windows Terminal SSH escapes `;` -> `\;` for POSIX remote shells
+  // Windows Terminal SSH escapes `;` -> `\;` for POSIX remote shells and uses trusted absolute ssh.exe!
   const wtSshEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
-    isExecutableAvailable: async (bin) => bin === "wt.exe",
-    resolveExecutablePath: async (bin) =>
-      bin === "wt.exe" ? "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe" : null,
+    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "ssh.exe",
+    resolveExecutablePath: async (bin) => {
+      if (bin === "wt.exe") return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+      if (bin === "ssh.exe") return "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+      return null;
+    },
     exec: async (cmd) => {
       executed.push(cmd);
     },
@@ -563,6 +580,7 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   assert.equal(sshCmd.command, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
   assert.equal(sshCmd.args[0], "new-tab");
   assert.equal(sshCmd.args[1], "--");
+  assert.equal(sshCmd.args[2], "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
   const lastArg = sshCmd.args[sshCmd.args.length - 1];
   assert.ok(lastArg.includes("\\;"), `Expected escaped semicolon in wt.exe SSH arg, got: ${lastArg}`);
 
@@ -647,10 +665,10 @@ test("Linux local_workspace authenticates via RootManager cap, rejects unmapped 
       actionToken: res.actionToken!,
     });
     assert.equal(opened.effectiveAction, "open-containing-folder");
-    assert.equal(executed[0].command, "xdg-open");
+    assert.equal(executed[0].command, "/usr/bin/xdg-open");
     assert.deepEqual(executed[0].args, [root]);
 
-    // Linux terminal launch uses kitty --directory detached
+    // Linux terminal launch uses verified absolute /usr/bin/kitty --directory detached
     const termRes = await svc.desktopResolver.resolveAction({
       deviceId: "dev-linux-1",
       mode: "local_workspace",
@@ -664,7 +682,7 @@ test("Linux local_workspace authenticates via RootManager cap, rejects unmapped 
       actionToken: termRes.actionToken!,
       terminalId: "kitty",
     });
-    assert.equal(executed[1].command, "kitty");
+    assert.equal(executed[1].command, "/usr/bin/kitty");
     assert.deepEqual(executed[1].args, ["--directory", root]);
     assert.equal(executed[1].detached, true);
     // Validate output strictly against desktopOpen.output schema (detail <= 512 chars!)
@@ -805,6 +823,196 @@ test("pairing v2 serializes concurrent verifyProof + revoke across restart and i
     assert.equal((await svc2.pairing.getStatus("dev-concurrent-B")).paired, true);
     await svc2.dispose();
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 3 desktop hardening: mapping controls SSH shell, nested mount detection on final target, stale candidate re-prompts, strict headless detection, trusted executable resolution, and fail-closed corrupt stores", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r3-desktop-")));
+  const mountRoot = join(root, "mnt-a");
+  const nestedMount = join(mountRoot, "nested");
+  const dataDir = join(root, "data");
+  await mkdir(nestedMount, { recursive: true });
+  await writeFile(join(mountRoot, "top.txt"), "top", "utf8");
+  await writeFile(join(nestedMount, "inner.txt"), "inner", "utf8");
+
+  let includeNestedMount = true;
+  let outerLiveInstanceId: string | undefined = "linux-mnt-500";
+  const discoverMounts = async (): Promise<DiscoveredMount[]> => {
+    const list: DiscoveredMount[] = [
+      {
+        mountId: "mnt_outer",
+        liveInstanceId: outerLiveInstanceId,
+        protocol: "sshfs",
+        localMountpoint: mountRoot,
+        remoteUri: null,
+        remoteHost: "srv.example.com",
+        remoteUser: "alice",
+        remotePort: 22,
+        remotePrefix: "/srv",
+        mountRoot: "/",
+        fsType: "fuse.sshfs",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    if (includeNestedMount) {
+      list.push({
+        mountId: "mnt_nested_other",
+        liveInstanceId: "linux-mnt-999",
+        protocol: "sshfs",
+        localMountpoint: nestedMount,
+        remoteUri: null,
+        remoteHost: "other.example.com",
+        remoteUser: "bob",
+        remotePort: 22,
+        remotePrefix: "/other",
+        mountRoot: "/",
+        fsType: "fuse.sshfs",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      });
+    }
+    return list;
+  };
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => mountRoot,
+    mountDiscover: discoverMounts,
+    launchEnv: {
+      platform: process.platform === "win32" ? "win32" : "linux",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    },
+  });
+
+  try {
+    await svc.init();
+    const list0 = await svc.mappings.list();
+    await svc.mappings.save(list0.revision, {
+      id: "map-outer",
+      desktopHostId: "srv_L",
+      remoteHostId: "srv_R",
+      remoteHostLabel: "Remote R",
+      remotePrefix: "/srv",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "unknown",
+      localPrefix: mountRoot,
+      protocol: "sshfs",
+      mountIdentity: "mnt_outer",
+      sshHost: "srv.example.com",
+      sshUser: "alice",
+      sshPort: 22,
+      enabled: true,
+    });
+
+    // 1. HIGH #13: Remote handoff requesting `remoteShellFlavor: "posix"` CANNOT override L's saved `"unknown"` mapping!
+    const sshRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r3",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/top.txt",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(sshRes.status, "matched");
+    assert.equal(sshRes.sshCommandPreview?.includes("$SHELL"), false);
+
+    // 2. HIGH #14: Nested mount covering final file inside mapping prefix MUST reject as mount_offline!
+    const nestedRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r3",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/nested/inner.txt",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(nestedRes.status, "mount_offline");
+
+    // Missing liveInstanceId when token captured expectedLiveInstanceId MUST fail at open time!
+    includeNestedMount = false;
+    const okRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r3",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/top.txt",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(okRes.status, "matched");
+    outerLiveInstanceId = undefined;
+    await assert.rejects(
+      () => svc.desktopResolver.openAction({ deviceId: "dev-r3", actionToken: okRes.actionToken! }),
+      /instance|remounted|mount/i,
+    );
+    outerLiveInstanceId = "linux-mnt-500";
+
+    // 3. MEDIUM #23: Stale preferredLocalPath MUST return `ambiguous` instead of silently picking `[0]`!
+    const stalePref = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r3",
+      remoteHostId: "srv_R",
+      remoteHostName: "srv.example.com",
+      remotePath: "/srv/top.txt",
+      remoteFlavor: "posix",
+      action: "reveal",
+      preferredLocalPath: join(root, "does-not-match"),
+    });
+    assert.equal(stalePref.status, "ambiguous");
+
+    // 4. MEDIUM #24: Strict headless detection fails closed on macOS Background/empty env and Windows empty SESSIONNAME!
+    assert.equal(detectInteractiveGuiSession("darwin", {}, "Background"), false);
+    assert.equal(detectInteractiveGuiSession("darwin", {}, "Aqua"), true);
+    assert.equal(detectInteractiveGuiSession("darwin", {}), false);
+    assert.equal(detectInteractiveGuiSession("win32", { USERNAME: "alice" }), false);
+    assert.equal(detectInteractiveGuiSession("win32", { SESSIONNAME: "Services", USERNAME: "alice" }), false);
+    assert.equal(detectInteractiveGuiSession("win32", { SESSIONNAME: "Console", USERNAME: "alice" }), true);
+    assert.equal(detectInteractiveGuiSession("win32", { SESSIONNAME: "RDP-Tcp#3", USERNAME: "alice" }), true);
+
+    // 5. HIGH #16 & #29: Production executable resolvers ignore relative PATH entries & reject untrusted Windows dirs!
+    const fakeEnvWin = {
+      SystemRoot: "C:\\Windows",
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+    };
+    assert.equal(isTrustedWindowsInstallPath("C:\\Windows\\System32\\OpenSSH\\ssh.exe", fakeEnvWin), true);
+    assert.equal(isTrustedWindowsInstallPath("C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe", fakeEnvWin), true);
+    assert.equal(isTrustedWindowsInstallPath("C:\\Temp\\evil-wt.exe", fakeEnvWin), false);
+    assert.equal(isTrustedWindowsInstallPath("C:\\Users\\alice\\Downloads\\ssh.exe", fakeEnvWin), false);
+
+    if (process.platform !== "win32") {
+      // Relative "." and empty PATH entries MUST NEVER resolve an executable!
+      const resolvedRel = await resolveTrustedPosixExecutable("sh", undefined, ".:relative/bin:");
+      assert.equal(resolvedRel, null);
+      const resolvedAbs = await resolveTrustedPosixExecutable("sh", undefined, ".:/bin:/usr/bin");
+      assert.ok(resolvedAbs && resolvedAbs.startsWith("/"));
+    }
+
+    // 6. HIGH #12: Windows whoami/icacls parsers accurately identify foreign ACEs!
+    const parsedId = parseWindowsWhoamiCsv('"HOST\\alice","S-1-5-21-100-200-300-1001"\r\n');
+    assert.deepEqual(parsedId, { accountName: "HOST\\alice", sid: "S-1-5-21-100-200-300-1001" });
+    const principals = parseWindowsIcaclsPrincipals(
+      "C:\\data\\secret HOST\\alice:(OI)(CI)(F)\r\n               BUILTIN\\Users:(RX)\r\n\r\nSuccessfully processed 1 files\r\n",
+      "C:\\data\\secret",
+    );
+    assert.deepEqual(principals, ["HOST\\alice", "BUILTIN\\Users"]);
+
+    // 7. MEDIUM #22: Corrupted mount-mappings.json fails closed instead of silently loading an empty store!
+    await svc.dispose();
+    await writeFile(join(dataDir, "mount-mappings.json"), "{corrupt-json", "utf8");
+    const brokenSvc = new FilePortService({
+      dataDir,
+      resolveWorkspaceDirectory: async () => mountRoot,
+    });
+    await assert.rejects(() => brokenSvc.mappings.list(), /JSON|corrupt/i);
+    await brokenSvc.dispose();
+  } finally {
+    await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });

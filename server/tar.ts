@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { constants, lstat, open, readdir, rm } from "node:fs/promises";
+import { constants, lstat, open, readdir } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { join, posix, resolve } from "node:path";
+import { readLinuxMountpoints, unlinkIfOwned } from "./filesystem";
 
 const BLOCK_SIZE = 512;
 
@@ -86,10 +87,11 @@ async function writeFullBuffer(fd: FileHandle, chunk: Buffer, position: number):
 /**
  * Streams a directory into a POSIX ustar `.tar` file using explicit exclusive `FileHandle`
  * creation (`wx`, `0o600`):
- * - Zero `WriteStream` `open`-event races or unhandled EventEmitter errors
- * - NEVER unlinks a pre-existing file at `outputPath` if `wx` creation fails
- * - Charges live byte quotas via `onBytesWritten` as chunks are written
- * - Uses `O_NOFOLLOW` + `(dev, ino)` verification on source files and respects mount boundaries.
+ * - NEVER unlinks a pre-existing file at `outputPath` if `wx` creation fails (calls `onCreated` with `(dev, ino)`
+ *   only after exclusive creation succeeds and cleans up exclusively via `unlinkIfOwned`).
+ * - Charges live byte quotas via `onBytesWritten` as chunks are written.
+ * - Uses `O_NOFOLLOW` + `(dev, ino)` verification on source files and enforces BOTH `st_dev` AND Linux
+ *   `/proc/self/mountinfo` bind-mount boundaries on directories AND files!
  */
 export async function createDirectoryTarArchive(input: {
   sourceDir: string;
@@ -99,6 +101,7 @@ export async function createDirectoryTarArchive(input: {
   maxBytes: number;
   maxDepth: number;
   shouldExclude?: (absPath: string, name: string) => boolean;
+  onCreated?: (identity: { dev: bigint; ino: bigint }) => void;
   onBytesWritten?: (deltaBytes: number) => void;
   signal?: AbortSignal;
 }): Promise<TarArchiveResult> {
@@ -110,9 +113,11 @@ export async function createDirectoryTarArchive(input: {
 
   checkCancelled();
 
-  // Exclusively create the output file FIRST — only remove it on error if WE actually created it!
+  // Exclusively create the output file FIRST — record its exact (dev, ino) ONLY after creation succeeds!
   let outHandle: FileHandle | null = await open(input.outputPath, "wx", 0o600);
-  const ownedOutput = true;
+  const createdStat = await outHandle.stat({ bigint: true });
+  const ownedIdentity = { dev: createdStat.dev, ino: createdStat.ino };
+  input.onCreated?.(ownedIdentity);
 
   const hash = createHash("sha256");
   let totalSize = 0;
@@ -199,6 +204,8 @@ export async function createDirectoryTarArchive(input: {
       throw new Error("Archive source must be a regular directory");
     }
     const rootDev = rootStat.dev;
+    const resolvedRoot = resolve(input.sourceDir);
+    const linuxMounts = await readLinuxMountpoints();
 
     const walk = async (absDir: string, relDir: string, depth: number): Promise<void> => {
       checkCancelled();
@@ -207,7 +214,8 @@ export async function createDirectoryTarArchive(input: {
       }
       const dirStat = await lstat(absDir, { bigint: true });
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
-      if (dirStat.dev !== rootDev) {
+      const resolvedDir = resolve(absDir);
+      if (dirStat.dev !== rootDev || (resolvedDir !== resolvedRoot && linuxMounts.has(resolvedDir))) {
         skippedSpecialCount += 1;
         return;
       }
@@ -230,6 +238,11 @@ export async function createDirectoryTarArchive(input: {
         const st = await lstat(childAbs, { bigint: true }).catch(() => null);
         if (!st) continue;
         if (st.isSymbolicLink()) {
+          skippedSpecialCount += 1;
+          continue;
+        }
+        const resolvedChild = resolve(childAbs);
+        if (st.dev !== rootDev || (resolvedChild !== resolvedRoot && linuxMounts.has(resolvedChild))) {
           skippedSpecialCount += 1;
           continue;
         }
@@ -271,9 +284,7 @@ export async function createDirectoryTarArchive(input: {
       await outHandle.close().catch(() => {});
       outHandle = null;
     }
-    if (ownedOutput) {
-      await rm(input.outputPath, { force: true }).catch(() => {});
-    }
+    await unlinkIfOwned(input.outputPath, ownedIdentity.dev, ownedIdentity.ino);
     throw error;
   }
 }

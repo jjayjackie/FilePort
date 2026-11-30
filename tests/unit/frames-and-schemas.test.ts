@@ -186,6 +186,16 @@ test("Markdown escaping, POSIX quoting, SSH host checks, SSH URIs, and byte form
     formatSshUri({ host: "2001:db8::1", user: "alice", port: 2222, remotePath: "/srv/my proj/a b.ts" }),
     "ssh://alice@[2001:db8::1]:2222/srv/my%20proj/a%20b.ts",
   );
+  assert.equal(
+    formatSshUri({ scheme: "sftp", host: "2001:db8::1", remotePath: "/srv/dir #1/file?x=1%20 .txt" }),
+    "sftp://[2001:db8::1]/srv/dir%20%231/file%3Fx%3D1%2520%20.txt",
+  );
+  // POSIX path normalization MUST preserve significant trailing spaces!
+  const trailingSpaceHit = matchRemotePrefix("/srv/projects", "/srv/projects/notes ", "posix", "posix");
+  assert.equal(trailingSpaceHit.matched, true);
+  assert.deepEqual(trailingSpaceHit.relativeSegments, ["notes "]);
+  assert.equal(matchRemotePrefix("/srv/projects", "/srv/projects/notes ", "posix", "win32").matched, false);
+
   assert.equal(formatByteSize(0), "0 B");
   assert.equal(formatByteSize(1536), "1.50 KiB");
 });

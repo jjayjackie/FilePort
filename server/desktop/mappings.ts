@@ -12,9 +12,9 @@ const MappingsFileSchema = z.strictObject({
 });
 
 /**
- * Owner-only persistent mount mappings store on the local desktop daemon, with optimistic
- * revision checking, absolute-path validation, and transactional memory updates (in-memory
- * state is ONLY committed AFTER atomic disk persistence succeeds!).
+ * Owner-only persistent mount mappings store on the local desktop daemon:
+ * - Fails closed on non-ENOENT read errors or corrupted JSON (never silently wipes intact mappings!).
+ * - Optimistic revision checking, absolute-path validation, and transactional in-memory commits.
  */
 export class MountMappingStore {
   private readonly filePath: string;
@@ -42,13 +42,16 @@ export class MountMappingStore {
   }
 
   private async loadInternal(): Promise<void> {
-    const raw = await readPrivateJson<unknown>(this.filePath).catch(() => null);
+    // Propagate I/O or JSON syntax errors (readPrivateJson returns null ONLY for ENOENT).
+    const raw = await readPrivateJson<unknown>(this.filePath);
+    if (raw === null) return;
     const parsed = MappingsFileSchema.safeParse(raw);
-    if (parsed.success) {
-      this.counter = parsed.data.counter;
-      this.mappings = parsed.data.mappings;
-      this.revision = parsed.data.revision || this.computeRevision(this.counter, this.mappings);
+    if (!parsed.success) {
+      throw new Error(`Persisted mount-mappings.json is corrupted: ${parsed.error.message}`);
     }
+    this.counter = parsed.data.counter;
+    this.mappings = parsed.data.mappings;
+    this.revision = parsed.data.revision || this.computeRevision(this.counter, this.mappings);
   }
 
   private computeRevision(counter: number, mappings: MountMapping[]): string {
@@ -65,7 +68,6 @@ export class MountMappingStore {
       mappings: nextMappings,
     };
     await writePrivateJsonAtomic(this.filePath, payload);
-    // Commit in-memory state ONLY after atomic disk write succeeded!
     this.counter = nextCounter;
     this.revision = nextRevision;
     this.mappings = nextMappings;

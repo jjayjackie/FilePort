@@ -126,13 +126,35 @@
     "phase": {
       "pending": "Pending",
       "transferring": "Transferring",
+      "committing": "Committing…",
       "conflict": "Conflict",
       "committed": "Completed",
       "skipped": "Skipped",
       "aborted": "Cancelled",
       "expired": "Expired",
       "failed": "Failed"
+    },
+    "error": {
+      "keepBothDenied": "Keeping a duplicate copy is not permitted for this conflict target.",
+      "replaceDenied": "Replacement is not permitted for this conflict target.",
+      "uploadFailed": "Upload failed.",
+      "parentHandleUnavailable": "Parent directory handle is unavailable.",
+      "dirCollision": "Cannot create folder {{name}} because a non-directory entry already exists.",
+      "checksumMismatch": "Downloaded file SHA-256 checksum mismatch.",
+      "downloadPrepFailed": "Download preparation failed.",
+      "targetDirUnavailable": "Target directory {{path}} is unavailable."
     }
+  },
+  "conflict": {
+    "exists": "An entry with the same name already exists.",
+    "revision_mismatch": "The target changed on disk since it was last listed.",
+    "type_mismatch": "Target type does not match the source entry.",
+    "protected_path": "This protected root or system path cannot be modified.",
+    "boundary_denied": "Access denied or directory is read-only.",
+    "not_found": "The target entry no longer exists.",
+    "skipped_entry": "Completed with some skipped entries (symlinks, mounts, or special files).",
+    "partial_cleanup": "Destination saved, but source cleanup was partial (changed or uncopied items were preserved).",
+    "unsupported": "This filesystem does not support the requested atomic operation."
   },
   "preview": {
     "title": "Inspector",
@@ -259,6 +281,13 @@
     "stopSearch": "Stop",
     "clearSearch": "Clear",
     "jobRunning": "Running operation…",
-    "jobFailed": "Operation failed: {{reason}}"
+    "jobFailed": "Operation failed: {{reason}}",
+    "crossHostPasteUnsupported": "Cross-host paste is not supported; download and upload instead.",
+    "createFailed": "Could not create entry.",
+    "renameFailed": "Could not rename entry.",
+    "duplicateFailed": "Could not duplicate entry.",
+    "restoreFailed": "Could not restore trash item.",
+    "revisionConflict": "Mappings changed on disk; reload and retry.",
+    "noGuiSession": "No interactive desktop GUI session detected on this host."
   }
 }

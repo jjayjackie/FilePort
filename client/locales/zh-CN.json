@@ -126,13 +126,35 @@
     "phase": {
       "pending": "等待中",
       "transferring": "传输中",
+      "committing": "正在提交…",
       "conflict": "存在冲突",
       "committed": "已完成",
       "skipped": "已跳过",
       "aborted": "已取消",
       "expired": "已过期",
       "failed": "失败"
+    },
+    "error": {
+      "keepBothDenied": "当前冲突目标不允许保留副本。",
+      "replaceDenied": "当前冲突目标不允许覆盖替换。",
+      "uploadFailed": "上传失败。",
+      "parentHandleUnavailable": "父目录句柄不可用。",
+      "dirCollision": "无法创建文件夹 {{name}}，因为同名非目录条目已存在。",
+      "checksumMismatch": "下载文件的 SHA-256 校验和不匹配。",
+      "downloadPrepFailed": "下载准备失败。",
+      "targetDirUnavailable": "目标目录 {{path}} 不可用。"
     }
+  },
+  "conflict": {
+    "exists": "目标位置已存在同名条目。",
+    "revision_mismatch": "目标自上次列表以来已在磁盘上发生变化。",
+    "type_mismatch": "目标类型与源条目不匹配。",
+    "protected_path": "受保护的根目录或系统路径不可修改。",
+    "boundary_denied": "权限不足或目标目录为只读。",
+    "not_found": "目标条目已不存在。",
+    "skipped_entry": "操作已完成，但跳过了部分条目（符号链接、挂载点或特殊文件）。",
+    "partial_cleanup": "目标已安全提交，但源端清理未完全结束（已保留变更或未复制的条目）。",
+    "unsupported": "当前文件系统不支持该原子操作。"
   },
   "preview": {
     "title": "属性与预览",
@@ -259,6 +281,13 @@
     "stopSearch": "停止",
     "clearSearch": "清除",
     "jobRunning": "正在执行操作…",
-    "jobFailed": "操作失败：{{reason}}"
+    "jobFailed": "操作失败：{{reason}}",
+    "crossHostPasteUnsupported": "不支持跨主机直接粘贴，请先下载后再上传。",
+    "createFailed": "无法创建条目。",
+    "renameFailed": "无法重命名条目。",
+    "duplicateFailed": "无法创建副本。",
+    "restoreFailed": "无法还原回收站条目。",
+    "revisionConflict": "挂载映射在磁盘上已变更，请刷新后重试。",
+    "noGuiSession": "当前主机未检测到交互式桌面图形会话。"
   }
 }

@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { homedir, userInfo } from "node:os";
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { canonicalJson } from "../shared/frames";
@@ -10,6 +11,13 @@ const execFileAsync = promisify(execFile);
 
 export const STAGING_PREFIX = ".fileport-stage-";
 export const BACKUP_MARKER = ".fileport-bak-";
+
+export class OwnerOnlyPermissionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OwnerOnlyPermissionError";
+  }
+}
 
 export function randomCap(): string {
   return randomBytes(32).toString("hex");
@@ -56,11 +64,12 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Resolves the private plugin data directory with deterministic per-installation isolation:
+ * Resolves the stable private plugin data directory without relying on daemon `cwd` or `__dirname`
+ * (Paseo v0.18.1's compiled plugin bundle factory passes only `require` and inherits daemon `cwd`):
  * 1. Explicit `overrideDir` (tests / callers)
- * 2. `PASEO_PLUGIN_DATA_DIR` environment variable (CI / host-provided isolated store)
- * 3. `$PASEO_HOME/plugin-data/<namespace>` where `<namespace>` uses `PASEO_PLUGIN_ID` if set,
- *    or hashes the installation's own directory path so multiple copies never share secrets or stages.
+ * 2. `PASEO_PLUGIN_DATA_DIR` environment variable (CI / multi-instance isolated store)
+ * 3. `$PASEO_HOME/plugin-data/<pluginId>` where `<pluginId>` defaults to `"file-port"`, preserving
+ *    upgrade continuity across daemon restarts and working directory changes.
  */
 export function resolvePluginDataDir(overrideDir?: string): string {
   if (overrideDir && overrideDir.trim()) return resolve(overrideDir.trim());
@@ -69,84 +78,261 @@ export function resolvePluginDataDir(overrideDir?: string): string {
 
   const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
   const rawPluginId = process.env.PASEO_PLUGIN_ID?.trim();
-  if (rawPluginId && /^[a-z][a-z0-9._-]*$/.test(rawPluginId)) {
-    return join(paseoHome, "plugin-data", rawPluginId);
-  }
-  // Derive deterministic installation fingerprint from module directory (CJS `__dirname`) or cwd.
-  const installAnchor =
-    typeof __dirname === "string" && __dirname.length > 0 ? resolve(__dirname) : resolve(process.cwd());
-  const installHash = sha256Hex(installAnchor).slice(0, 12);
-  return join(paseoHome, "plugin-data", `file-port-${installHash}`);
+  const pluginNamespace = rawPluginId && /^[a-z][a-z0-9._-]*$/.test(rawPluginId) ? rawPluginId : "file-port";
+  return join(paseoHome, "plugin-data", pluginNamespace);
 }
 
-async function applyWindowsOwnerOnlyAcl(targetPath: string, isDirectory: boolean): Promise<void> {
+/**
+ * Returns the active plugin data directory plus the default and any legacy hashed
+ * `$PASEO_HOME/plugin-data/file-port*` directories so RootManager always excludes
+ * both current and legacy FilePort private state from browsing or mutation.
+ */
+export async function getAllPluginDataExclusionDirs(activeDataDir: string): Promise<string[]> {
+  const dirs = new Set<string>();
+  const addWithCanonical = async (p: string) => {
+    const resolved = resolve(p);
+    dirs.add(resolved);
+    const canon = await realpath(resolved).catch(() => null);
+    if (canon) dirs.add(canon);
+  };
+
+  await addWithCanonical(activeDataDir);
+
+  const paseoHome = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  const pluginDataRoot = join(paseoHome, "plugin-data");
+  await addWithCanonical(join(pluginDataRoot, "file-port"));
+
+  const entries = await readdir(pluginDataRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name === "file-port" || /^file-port-[0-9a-f]{12}$/.test(entry.name)) {
+      await addWithCanonical(join(pluginDataRoot, entry.name));
+    }
+  }
+  return [...dirs];
+}
+
+interface WindowsIdentity {
+  accountName: string;
+  sid: string;
+}
+
+let cachedWindowsIdentity: WindowsIdentity | null = null;
+
+/** Parses `whoami /user /fo csv /nh` stdout into `{ accountName, sid }`. */
+export function parseWindowsWhoamiCsv(stdout: string): WindowsIdentity | null {
+  const line = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!line) return null;
+  const match = /^"([^"]+)","(S-1-[0-9-]+)"$/.exec(line);
+  if (!match) return null;
+  return { accountName: match[1], sid: match[2] };
+}
+
+/** Parses `icacls <path>` output into the list of ACE principals present on the object. */
+export function parseWindowsIcaclsPrincipals(stdout: string, queriedPath: string): string[] {
+  const lines = stdout.split(/\r?\n/);
+  const principals: string[] = [];
+  const prefixLower = queriedPath.toLowerCase();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (rawLine.trim() === "") break;
+    let body = rawLine;
+    if (i === 0) {
+      if (body.toLowerCase().startsWith(prefixLower)) {
+        body = body.slice(queriedPath.length);
+      } else {
+        const trimmed = body.trim();
+        const colonIdx = trimmed.indexOf(":(");
+        if (colonIdx > 0) {
+          const before = trimmed.slice(0, colonIdx);
+          const lastGap = before.lastIndexOf("  ");
+          if (lastGap >= 0) {
+            body = trimmed.slice(lastGap);
+          }
+        }
+      }
+    }
+    const trimmed = body.trim();
+    const aceIdx = trimmed.indexOf(":(");
+    if (aceIdx <= 0) continue;
+    const principal = trimmed.slice(0, aceIdx).trim();
+    if (principal) principals.push(principal);
+  }
+  return principals;
+}
+
+function isMatchingWindowsOwnerPrincipal(principal: string, identity: WindowsIdentity): boolean {
+  const lower = principal.toLowerCase();
+  const acctLower = identity.accountName.toLowerCase();
+  const sidLower = identity.sid.toLowerCase();
+  if (lower === acctLower || lower === sidLower || lower === `*${sidLower}`) return true;
+  // Also handle localized/unqualified account match when domain matches the exact resolved account.
+  return false;
+}
+
+async function resolveWindowsIdentity(systemRoot: string): Promise<WindowsIdentity> {
+  if (cachedWindowsIdentity) return cachedWindowsIdentity;
+  const whoamiExe = join(systemRoot, "System32", "whoami.exe");
+  const { stdout } = await execFileAsync(whoamiExe, ["/user", "/fo", "csv", "/nh"], {
+    cwd: systemRoot,
+    timeout: 5000,
+    windowsHide: true,
+  });
+  const parsed = parseWindowsWhoamiCsv(stdout);
+  if (!parsed) {
+    throw new OwnerOnlyPermissionError("Failed to resolve Windows account SID via whoami.exe");
+  }
+  cachedWindowsIdentity = parsed;
+  return parsed;
+}
+
+async function enforceAndVerifyWindowsOwnerOnlyAcl(targetPath: string, isDirectory: boolean): Promise<void> {
   if (process.platform !== "win32") return;
+  const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+  const icaclsExe = join(systemRoot, "System32", "icacls.exe");
+  let canonical: string;
   try {
-    const username = userInfo().username;
-    if (!username || /[\\/:*?"<>|]/.test(username)) return;
-    const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
-    const icaclsExe = join(systemRoot, "System32", "icacls.exe");
-    const grantSpec = isDirectory ? `${username}:(OI)(CI)F` : `${username}:F`;
-    await execFileAsync(icaclsExe, [targetPath, "/inheritance:r", "/grant:r", grantSpec], {
+    canonical = await realpath(targetPath);
+  } catch (error) {
+    throw new OwnerOnlyPermissionError(
+      `Cannot canonicalize private path for ACL verification: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  let identity: WindowsIdentity;
+  try {
+    identity = await resolveWindowsIdentity(systemRoot);
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Unable to resolve owner SID for private storage: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const grantSpec = isDirectory ? `*${identity.sid}:(OI)(CI)F` : `*${identity.sid}:F`;
+  try {
+    await execFileAsync(icaclsExe, [canonical, "/inheritance:r", "/grant:r", grantSpec], {
       cwd: systemRoot,
-      timeout: 3000,
+      timeout: 5000,
       windowsHide: true,
     });
-  } catch {
-    // Best-effort hardening when icacls or userInfo is restricted in constrained environments.
+
+    const query1 = await execFileAsync(icaclsExe, [canonical], {
+      cwd: systemRoot,
+      timeout: 5000,
+      windowsHide: true,
+    });
+    let principals = parseWindowsIcaclsPrincipals(query1.stdout, canonical);
+    const foreign = [...new Set(principals.filter((p) => !isMatchingWindowsOwnerPrincipal(p, identity)))];
+    if (foreign.length > 0) {
+      for (const fp of foreign) {
+        const removeArg = fp.startsWith("S-1-") ? `*${fp}` : fp;
+        await execFileAsync(icaclsExe, [canonical, "/remove", removeArg], {
+          cwd: systemRoot,
+          timeout: 5000,
+          windowsHide: true,
+        });
+      }
+      const query2 = await execFileAsync(icaclsExe, [canonical], {
+        cwd: systemRoot,
+        timeout: 5000,
+        windowsHide: true,
+      });
+      principals = parseWindowsIcaclsPrincipals(query2.stdout, canonical);
+    }
+
+    const hasOwner = principals.some((p) => isMatchingWindowsOwnerPrincipal(p, identity));
+    const remainingForeign = principals.filter((p) => !isMatchingWindowsOwnerPrincipal(p, identity));
+    if (!hasOwner || remainingForeign.length > 0) {
+      throw new OwnerOnlyPermissionError(
+        `Windows ACL verification failed for private path (foreign ACEs: ${remainingForeign.join(", ") || "none"})`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Failed to enforce Windows owner-only ACL: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
+async function enforceAndVerifyPosixOwnerOnly(
+  targetPath: string,
+  isDirectory: boolean,
+  handle?: FileHandle,
+): Promise<void> {
+  if (process.platform === "win32") return;
+  const expectedMode = isDirectory ? 0o700 : 0o600;
+  try {
+    if (handle) {
+      await handle.chmod(expectedMode);
+    } else {
+      await chmod(targetPath, expectedMode);
+    }
+    const st = handle ? await handle.stat() : await lstat(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new OwnerOnlyPermissionError("Private storage target must not be a symbolic link");
+    }
+    if (isDirectory ? !st.isDirectory() : !st.isFile()) {
+      throw new OwnerOnlyPermissionError("Private storage target has unexpected filesystem type");
+    }
+    if ((st.mode & 0o077) !== 0) {
+      throw new OwnerOnlyPermissionError(
+        `Private storage permissions remain accessible to group/other (mode ${(st.mode & 0o777).toString(8)})`,
+      );
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new OwnerOnlyPermissionError("Private storage target is not owned by the current daemon user");
+    }
+  } catch (error) {
+    if (error instanceof OwnerOnlyPermissionError) throw error;
+    throw new OwnerOnlyPermissionError(
+      `Failed to enforce owner-only permissions: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Creates (if absent) and verifies that `dirPath` is a non-symlink directory with strict owner-only
+ * permissions (`0700` owned by current UID on POSIX; verified SID-only DACL on Windows).
+ * Fails closed (`OwnerOnlyPermissionError`) whenever permissions cannot be established and verified.
+ */
 export async function ensurePrivateDir(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const preStat = await lstat(dirPath);
+  if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
+    throw new OwnerOnlyPermissionError("Private directory path is not a regular directory");
+  }
   if (process.platform !== "win32") {
-    await chmod(dirPath, 0o700).catch(() => {});
+    await enforceAndVerifyPosixOwnerOnly(dirPath, true);
   } else {
-    await applyWindowsOwnerOnlyAcl(dirPath, true);
+    await enforceAndVerifyWindowsOwnerOnlyAcl(dirPath, true);
   }
 }
 
-/** Atomically writes owner-only JSON (0600 on POSIX, owner-only ACL on Windows) using exclusive temp + fsync + rename. */
-export async function writePrivateJsonAtomic(filePath: string, value: unknown): Promise<void> {
-  const dir = dirname(filePath);
-  await ensurePrivateDir(dir);
-  const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`);
-  const payload = `${JSON.stringify(value, null, 2)}\n`;
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(tmpPath, "wx", 0o600);
-    await handle.writeFile(payload, "utf8");
-    await handle.sync();
-    await handle.close();
-    handle = null;
-    if (process.platform !== "win32") {
-      await chmod(tmpPath, 0o600).catch(() => {});
-    } else {
-      await applyWindowsOwnerOnlyAcl(tmpPath, false);
-    }
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => {});
-    await rm(tmpPath, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
+/**
+ * Atomically writes owner-only UTF-8 text (verified 0600 on POSIX, verified SID-only ACL on Windows)
+ * using exclusive temp creation + descriptor chmod/fsync + atomic rename. Fails closed on permission errors.
+ */
 export async function writePrivateTextAtomic(filePath: string, text: string): Promise<void> {
   const dir = dirname(filePath);
   await ensurePrivateDir(dir);
   const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`);
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  let handle: FileHandle | null = null;
   try {
     handle = await open(tmpPath, "wx", 0o600);
     await handle.writeFile(text, "utf8");
+    if (process.platform !== "win32") {
+      await enforceAndVerifyPosixOwnerOnly(tmpPath, false, handle);
+    }
     await handle.sync();
     await handle.close();
     handle = null;
-    if (process.platform !== "win32") {
-      await chmod(tmpPath, 0o600).catch(() => {});
-    } else {
-      await applyWindowsOwnerOnlyAcl(tmpPath, false);
+    if (process.platform === "win32") {
+      await enforceAndVerifyWindowsOwnerOnlyAcl(tmpPath, false);
     }
     await rename(tmpPath, filePath);
   } catch (error) {
@@ -154,6 +340,11 @@ export async function writePrivateTextAtomic(filePath: string, text: string): Pr
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
   }
+}
+
+/** Atomically writes owner-only JSON (verified 0600 on POSIX, verified SID-only ACL on Windows). */
+export async function writePrivateJsonAtomic(filePath: string, value: unknown): Promise<void> {
+  await writePrivateTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export async function readPrivateJson<T>(filePath: string): Promise<T | null> {
@@ -166,12 +357,15 @@ export async function readPrivateJson<T>(filePath: string): Promise<T | null> {
   }
 }
 
-/** Loads or generates the host installation's unique 64-hex `hostInstanceId`. */
+/** Loads or generates the host installation's unique 64-hex `hostInstanceId`. Fails closed on read/parse error. */
 export async function loadOrCreateHostInstanceId(dataDir: string): Promise<string> {
   const idPath = join(dataDir, "host-instance-id.json");
-  const existing = await readPrivateJson<{ version: number; hostInstanceId: string }>(idPath).catch(() => null);
-  if (existing && existing.version === 1 && /^[0-9a-f]{64}$/.test(existing.hostInstanceId)) {
-    return existing.hostInstanceId;
+  const existing = await readPrivateJson<{ version: number; hostInstanceId: string }>(idPath);
+  if (existing !== null) {
+    if (existing.version === 1 && typeof existing.hostInstanceId === "string" && /^[0-9a-f]{64}$/.test(existing.hostInstanceId)) {
+      return existing.hostInstanceId;
+    }
+    throw new Error("Persisted host-instance-id.json is corrupted; refusing to overwrite host identity");
   }
   const hostInstanceId = randomCap();
   await writePrivateJsonAtomic(idPath, { version: 1, hostInstanceId });

@@ -119,7 +119,7 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
     const identityMaterial = `win32|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
-      liveInstanceId: `win32-smb-${sha256Hex(`${localMountpoint}|${remotePath}|${status}`).slice(0, 16)}`,
+      liveInstanceId: undefined,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,
@@ -153,7 +153,7 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
     const identityMaterial = `win32-netuse|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
-      liveInstanceId: `win32-net-${sha256Hex(`${localMountpoint}|${remotePath}`).slice(0, 16)}`,
+      liveInstanceId: undefined,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,
