@@ -98,7 +98,6 @@ export function QuickMountBindModal({
 
   const [mounts, setMounts] = useState<DiscoveredMount[]>([]);
   const [hostMappings, setHostMappings] = useState<MountMapping[]>([]);
-  const [mappingsRevision, setMappingsRevision] = useState("rev-0-empty");
   const [editingMappingId, setEditingMappingId] = useState<string | null>(null);
   const [localPrefix, setLocalPrefix] = useState("");
   const [prefixInput, setPrefixInput] = useState(remotePrefix || "/");
@@ -119,7 +118,6 @@ export function QuickMountBindModal({
         const forHost = mapRes.mappings.filter((m) => m.remoteHostId === remoteHostId);
         setMounts(mountsRes.mounts);
         setHostMappings(forHost);
-        setMappingsRevision(mapRes.revision);
         if (prefillFromExisting) {
           if (forHost.length > 0) {
             const first = forHost[0];
@@ -196,7 +194,6 @@ export function QuickMountBindModal({
       const res = await desktopBridge.saveMapping(current.revision, mapping);
       if (res.status === "saved") {
         setHostMappings(res.mappings.filter((m) => m.remoteHostId === remoteHostId));
-        setMappingsRevision(res.revision);
         toast.show(t("settings.saved"), { variant: "success" });
         onBound();
       } else {
@@ -218,7 +215,6 @@ export function QuickMountBindModal({
       if (res.status === "saved") {
         const nextForHost = res.mappings.filter((m) => m.remoteHostId === remoteHostId);
         setHostMappings(nextForHost);
-        setMappingsRevision(res.revision);
         if (editingMappingId === mappingId) {
           setEditingMappingId(null);
           setPrefixInput(remotePrefix || "/");
