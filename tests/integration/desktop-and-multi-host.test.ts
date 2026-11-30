@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -523,7 +523,7 @@ test("Windows terminal adapters isolate hostile metacharacters via process cwd (
 
 test("Linux reveal checks actual on-disk file kind and passes ONLY verified parent directory to xdg-open", async () => {
   if (process.platform === "win32") return; // POSIX local path test runs on Linux & macOS runners; Windows paths tested above
-  const root = await mkdtemp(join(tmpdir(), "fileport-linux-launch-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-linux-launch-")));
   const filePath = join(root, "run-me.sh");
   await writeFile(filePath, "#!/bin/sh\necho nope\n", "utf8");
   const executed: ExecCommand[] = [];

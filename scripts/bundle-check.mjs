@@ -317,7 +317,7 @@ const clientDispose = clientContribute({
 
 assert.equal(registeredPanels.length, 1);
 assert.equal(registeredPanels[0].id, "browser");
-assert.deepEqual(registeredPanels[0].locations, ["explorer", "workspace"]);
+assert.deepEqual(Array.from(registeredPanels[0].locations), ["explorer", "workspace"]);
 assert.equal(registeredScreens.length, 1);
 assert.equal(registeredScreens[0].id, "connections");
 assert.equal(registeredSidebarItems.length, 1);
