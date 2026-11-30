@@ -1,6 +1,12 @@
 import { Platform } from "react-native";
 import { DOWNLOAD_BLOB_LIMIT_BYTES, isValidSegmentName } from "../shared/frames";
-import type { DesktopActionKind, DesktopProof, EntryKind, PlatformFlavor } from "../shared/schemas";
+import type {
+  DesktopActionKind,
+  DesktopProof,
+  EntryKind,
+  PlatformFlavor,
+  RemoteShellFlavor,
+} from "../shared/schemas";
 import {
   canonicalRequestHashClient,
   hmacSha256HexClient,
@@ -44,12 +50,14 @@ export interface DesktopHandoffRequest {
   requestId: string;
   desktopHostId: string;
   remoteHostId: string;
-  remoteHostInstanceId?: string;
   remoteHostName: string;
   remotePath: string;
+  remoteParentDir?: string;
   remoteFlavor: PlatformFlavor;
+  remoteShellFlavor?: RemoteShellFlavor;
   entryKind: EntryKind;
   action: DesktopActionKind;
+  bindOnly?: boolean;
   createdAtMs: number;
   expiresAtMs: number;
 }
@@ -251,52 +259,40 @@ export function getOrCreateDeviceId(): string {
   return inMemoryDeviceId;
 }
 
-/**
- * Stores pairing credentials in memory + sessionStorage (never persisted indefinitely to
- * unencrypted origin-wide localStorage across browser restarts).
- */
-export function readPairedCredential(desktopHostId: string): PairedDesktopCredential | null {
-  const mem = inMemoryCredentials.get(desktopHostId);
-  if (mem) return mem;
+function scrubLegacyBrowserPairingSecrets(desktopHostId: string): void {
   const sStore = getSessionStorage();
   if (sStore) {
     try {
-      const raw = sStore.getItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<PairedDesktopCredential>;
-        if (
-          typeof parsed.secret === "string" &&
-          /^[0-9a-f]{64}$/.test(parsed.secret) &&
-          typeof parsed.hostInstanceId === "string" &&
-          /^[0-9a-f]{64}$/.test(parsed.hostInstanceId) &&
-          typeof parsed.epoch === "number"
-        ) {
-          const cred: PairedDesktopCredential = {
-            secret: parsed.secret,
-            hostInstanceId: parsed.hostInstanceId,
-            epoch: parsed.epoch,
-          };
-          inMemoryCredentials.set(desktopHostId, cred);
-          return cred;
-        }
-      }
+      sStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
+      sStore.removeItem(`${STORAGE_PREFIX}pair-secret:${desktopHostId}`);
     } catch {
-      // Ignore malformed session storage.
+      // Ignore cleanup errors.
     }
   }
-  return null;
+  const lStore = getLocalStorage();
+  if (lStore) {
+    try {
+      lStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
+      lStore.removeItem(`${STORAGE_PREFIX}pair-secret:${desktopHostId}`);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+}
+
+/**
+ * Stores pairing credentials STRICTLY in memory (never written to browser localStorage or
+ * sessionStorage where XSS or cross-tab scripts could harvest the HMAC secret).
+ * Also scrubs any legacy v1 persisted pairing keys from browser storage.
+ */
+export function readPairedCredential(desktopHostId: string): PairedDesktopCredential | null {
+  scrubLegacyBrowserPairingSecrets(desktopHostId);
+  return inMemoryCredentials.get(desktopHostId) ?? null;
 }
 
 export function savePairedCredential(desktopHostId: string, cred: PairedDesktopCredential): void {
+  scrubLegacyBrowserPairingSecrets(desktopHostId);
   inMemoryCredentials.set(desktopHostId, cred);
-  const sStore = getSessionStorage();
-  if (sStore) {
-    try {
-      sStore.setItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`, JSON.stringify(cred));
-    } catch {
-      // In-memory credential still works for this window session.
-    }
-  }
 }
 
 export function updatePairedEpoch(desktopHostId: string, hostInstanceId: string, epoch: number): void {
@@ -309,14 +305,7 @@ export function updatePairedEpoch(desktopHostId: string, hostInstanceId: string,
 
 export function clearPairedCredential(desktopHostId: string): void {
   inMemoryCredentials.delete(desktopHostId);
-  const sStore = getSessionStorage();
-  if (sStore) {
-    try {
-      sStore.removeItem(`${STORAGE_PREFIX}pair-cred:${desktopHostId}`);
-    } catch {
-      // Ignore cleanup errors.
-    }
-  }
+  scrubLegacyBrowserPairingSecrets(desktopHostId);
 }
 
 /**
@@ -372,8 +361,12 @@ async function walkFileSystemHandle(
   handle: FileSystemHandleLike,
   prefix: string[],
   out: DroppedUploadItem[],
+  skipped: { count: number },
 ): Promise<void> {
-  if (!isValidSegmentName(handle.name)) return;
+  if (!isValidSegmentName(handle.name)) {
+    skipped.count += 1;
+    return;
+  }
   const segments = [...prefix, handle.name];
   if (handle.kind === "file" && typeof handle.getFile === "function") {
     const file = await handle.getFile();
@@ -383,7 +376,7 @@ async function walkFileSystemHandle(
   if (handle.kind === "directory" && typeof handle.values === "function") {
     out.push({ kind: "directory", relativeSegments: segments });
     for await (const child of handle.values()) {
-      await walkFileSystemHandle(child, segments, out);
+      await walkFileSystemHandle(child, segments, out, skipped);
     }
   }
 }
@@ -407,8 +400,12 @@ async function walkWebkitEntry(
   entry: FileSystemEntryLike,
   prefix: string[],
   out: DroppedUploadItem[],
+  skipped: { count: number },
 ): Promise<void> {
-  if (!isValidSegmentName(entry.name)) return;
+  if (!isValidSegmentName(entry.name)) {
+    skipped.count += 1;
+    return;
+  }
   const segments = [...prefix, entry.name];
   if (entry.isFile && typeof entry.file === "function") {
     const file = await new Promise<BrowserFileLike>((resolve, reject) => {
@@ -421,7 +418,7 @@ async function walkWebkitEntry(
     out.push({ kind: "directory", relativeSegments: segments });
     const children = await readAllDirectoryEntries(entry);
     for (const child of children) {
-      await walkWebkitEntry(child, segments, out);
+      await walkWebkitEntry(child, segments, out, skipped);
     }
   }
 }
@@ -433,9 +430,11 @@ interface CapturedDropItem {
 }
 
 /**
- * Pure per-item drop resolver exported for unit testing:
- * resolves each captured item independently (`getAsFileSystemHandle` -> `webkitGetAsEntry` -> `flatFile`)
- * so one failing modern handle NEVER suppresses or loses sibling items!
+ * Pure per-item transactional drop resolver exported for unit testing:
+ * - Resolves each captured item independently (`getAsFileSystemHandle` -> `webkitGetAsEntry` -> `flatFile`)
+ *   into a scratch branch BEFORE committing into `items`, so a partially walked subtree that fails
+ *   mid-traversal NEVER duplicates descendants on fallback!
+ * - Counts invalid descendant filenames in `skippedCount` accurately.
  */
 export async function resolveCapturedDropItems(captured: CapturedDropItem[]): Promise<DropCollectionResult> {
   const items: DroppedUploadItem[] = [];
@@ -447,21 +446,31 @@ export async function resolveCapturedDropItems(captured: CapturedDropItem[]): Pr
       try {
         const handle = await cap.handlePromise;
         if (handle) {
-          const before = items.length;
-          await walkFileSystemHandle(handle, [], items);
-          if (items.length > before) handled = true;
+          const branch: DroppedUploadItem[] = [];
+          const branchSkipped = { count: 0 };
+          await walkFileSystemHandle(handle, [], branch, branchSkipped);
+          if (branch.length > 0 || branchSkipped.count > 0) {
+            items.push(...branch);
+            skippedCount += branchSkipped.count;
+            handled = true;
+          }
         }
       } catch {
-        // Fall through to per-item legacy entry or flat file.
+        // Discard partial branch and fall through cleanly to legacy entry or flat file.
       }
     }
     if (!handled && cap.webkitEntry) {
       try {
-        const before = items.length;
-        await walkWebkitEntry(cap.webkitEntry, [], items);
-        if (items.length > before) handled = true;
+        const branch: DroppedUploadItem[] = [];
+        const branchSkipped = { count: 0 };
+        await walkWebkitEntry(cap.webkitEntry, [], branch, branchSkipped);
+        if (branch.length > 0 || branchSkipped.count > 0) {
+          items.push(...branch);
+          skippedCount += branchSkipped.count;
+          handled = true;
+        }
       } catch {
-        // Fall through to flat file.
+        // Discard partial branch and fall through to flat file.
       }
     }
     if (!handled && cap.flatFile) {
@@ -479,13 +488,16 @@ export async function resolveCapturedDropItems(captured: CapturedDropItem[]): Pr
 
 /**
  * Attaches drag-and-drop and focused clipboard-paste file listeners to a React Native Web View ref.
- * Captures ALL fallback representations PER ITEM synchronously during the drop event.
+ * Captures BOTH the hovered folder target (`getDropTarget()`) AND all fallback item representations
+ * SYNCHRONOUSLY inside `onDrop` BEFORE clearing drag/hover state so row-to-folder drops ALWAYS land
+ * inside the hovered directory!
  */
-export function attachDropAndPasteTarget(
+export function attachDropAndPasteTarget<T = unknown>(
   node: unknown,
   callbacks: {
+    getDropTarget?: () => T | null;
     onDragActiveChange(active: boolean): void;
-    onDropItems(result: DropCollectionResult): void;
+    onDropItems(result: DropCollectionResult & { target: T | null }): void;
   },
 ): () => void {
   if (Platform.OS !== "web" || !node || typeof (node as EventTargetLike).addEventListener !== "function") {
@@ -522,6 +534,9 @@ export function attachDropAndPasteTarget(
     if (!hasDesktopFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     ev.stopPropagation();
+
+    // Capture the hovered folder target SYNCHRONOUSLY BEFORE clearing drag/hover state!
+    const capturedTarget = callbacks.getDropTarget ? callbacks.getDropTarget() : null;
     dragDepth = 0;
     callbacks.onDragActiveChange(false);
 
@@ -550,7 +565,7 @@ export function attachDropAndPasteTarget(
 
     void resolveCapturedDropItems(captured).then((result) => {
       if (result.items.length > 0 || result.skippedCount > 0) {
-        callbacks.onDropItems(result);
+        callbacks.onDropItems({ ...result, target: capturedTarget });
       }
     });
   };
@@ -582,7 +597,7 @@ export function attachDropAndPasteTarget(
       const name = isValidSegmentName(file.name) ? file.name : `pasted-${Date.now()}.bin`;
       collected.push({ kind: "file", relativeSegments: [name], file });
     }
-    callbacks.onDropItems({ items: collected, skippedCount: 0 });
+    callbacks.onDropItems({ items: collected, skippedCount: 0, target: null });
   };
 
   el.addEventListener("dragenter", onDragEnter);
@@ -600,7 +615,11 @@ export function attachDropAndPasteTarget(
   };
 }
 
-/** Attaches contextmenu (right-click) and drag-hover interception to a React Native Web row node. */
+/**
+ * Attaches contextmenu (right-click) and drag-hover interception to a React Native Web row node.
+ * Intentionally does NOT clear drag-hover on bubbling `drop` so the ancestor panel's `onDrop`
+ * can synchronously capture the hovered folder target before clearing drag state!
+ */
 export function attachRowWebHandlers(
   node: unknown,
   handlers: {
@@ -626,21 +645,16 @@ export function attachRowWebHandlers(
   const onDragLeave = () => {
     handlers.onDragHoverChange?.(false);
   };
-  const onDrop = () => {
-    handlers.onDragHoverChange?.(false);
-  };
   el.addEventListener("contextmenu", onCtx);
   if (handlers.onDragHoverChange) {
     el.addEventListener("dragover", onDragOver);
     el.addEventListener("dragleave", onDragLeave);
-    el.addEventListener("drop", onDrop);
   }
   return () => {
     el.removeEventListener("contextmenu", onCtx);
     if (handlers.onDragHoverChange) {
       el.removeEventListener("dragover", onDragOver);
       el.removeEventListener("dragleave", onDragLeave);
-      el.removeEventListener("drop", onDrop);
     }
   };
 }
@@ -738,7 +752,7 @@ export async function pickLocalFiles(options: { directory: boolean }): Promise<D
     try {
       const dirHandle = await win.showDirectoryPicker();
       const out: DroppedUploadItem[] = [];
-      await walkFileSystemHandle(dirHandle, [], out);
+      await walkFileSystemHandle(dirHandle, [], out, { count: 0 });
       return out;
     } catch (error) {
       if ((error as { name?: string })?.name === "AbortError") {

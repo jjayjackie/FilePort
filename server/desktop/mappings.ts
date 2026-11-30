@@ -13,7 +13,8 @@ const MappingsFileSchema = z.strictObject({
 
 /**
  * Owner-only persistent mount mappings store on the local desktop daemon, with optimistic
- * revision checking, absolute-path validation, and in-place editing by stable ID.
+ * revision checking, absolute-path validation, and transactional memory updates (in-memory
+ * state is ONLY committed AFTER atomic disk persistence succeeds!).
  */
 export class MountMappingStore {
   private readonly filePath: string;
@@ -32,7 +33,10 @@ export class MountMappingStore {
 
   async ensureLoaded(): Promise<void> {
     if (!this.loadPromise) {
-      this.loadPromise = this.loadInternal();
+      this.loadPromise = this.loadInternal().catch((err) => {
+        this.loadPromise = null;
+        throw err;
+      });
     }
     return this.loadPromise;
   }
@@ -43,24 +47,28 @@ export class MountMappingStore {
     if (parsed.success) {
       this.counter = parsed.data.counter;
       this.mappings = parsed.data.mappings;
-      this.revision = parsed.data.revision || this.computeRevision();
+      this.revision = parsed.data.revision || this.computeRevision(this.counter, this.mappings);
     }
   }
 
-  private computeRevision(): string {
-    return `rev-${this.counter}-${sha256Hex(JSON.stringify(this.mappings)).slice(0, 12)}`;
+  private computeRevision(counter: number, mappings: MountMapping[]): string {
+    return `rev-${counter}-${sha256Hex(JSON.stringify(mappings)).slice(0, 12)}`;
   }
 
-  private async persist(): Promise<void> {
-    this.counter += 1;
-    this.revision = this.computeRevision();
+  private async commitNextState(nextMappings: MountMapping[]): Promise<void> {
+    const nextCounter = this.counter + 1;
+    const nextRevision = this.computeRevision(nextCounter, nextMappings);
     const payload = {
       version: 1 as const,
-      counter: this.counter,
-      revision: this.revision,
-      mappings: this.mappings,
+      counter: nextCounter,
+      revision: nextRevision,
+      mappings: nextMappings,
     };
     await writePrivateJsonAtomic(this.filePath, payload);
+    // Commit in-memory state ONLY after atomic disk write succeeded!
+    this.counter = nextCounter;
+    this.revision = nextRevision;
+    this.mappings = nextMappings;
   }
 
   async list(): Promise<{ revision: string; mappings: MountMapping[] }> {
@@ -100,13 +108,14 @@ export class MountMappingStore {
         remotePrefix: normalizePrefixPath(inputMapping.remotePrefix, inputMapping.remoteFlavor),
         localPrefix: normalizePrefixPath(inputMapping.localPrefix, localFlavor),
       };
-      const idx = this.mappings.findIndex((item) => item.id === normalized.id);
+      const nextMappings = [...this.mappings];
+      const idx = nextMappings.findIndex((item) => item.id === normalized.id);
       if (idx >= 0) {
-        this.mappings[idx] = normalized;
+        nextMappings[idx] = normalized;
       } else {
-        this.mappings.push(normalized);
+        nextMappings.push(normalized);
       }
-      await this.persist();
+      await this.commitNextState(nextMappings);
       return {
         status: "saved",
         revision: this.revision,
@@ -134,10 +143,9 @@ export class MountMappingStore {
           error: "Mount mappings changed on disk; reload and retry",
         };
       }
-      const next = this.mappings.filter((item) => item.id !== mappingId);
-      if (next.length !== this.mappings.length) {
-        this.mappings = next;
-        await this.persist();
+      const nextMappings = this.mappings.filter((item) => item.id !== mappingId);
+      if (nextMappings.length !== this.mappings.length) {
+        await this.commitNextState(nextMappings);
       }
       return {
         status: "saved",

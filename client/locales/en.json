@@ -1,4 +1,24 @@
 {
+  "entryKind": {
+    "file": "File",
+    "directory": "Folder",
+    "link": "Symbolic link",
+    "other": "Special entry"
+  },
+  "linkKind": {
+    "file": "File link",
+    "directory": "Folder link",
+    "broken": "Broken",
+    "outside": "Outside scope",
+    "loop": "Loop",
+    "other": "Special"
+  },
+  "desktopAction": {
+    "reveal": "Show in File Manager",
+    "open-containing-folder": "Open containing folder",
+    "open-native-terminal": "Open Native Terminal",
+    "open-ssh-terminal": "Open SSH Terminal"
+  },
   "app": {
     "name": "FilePort",
     "panelTitle": "FilePort",
@@ -101,6 +121,7 @@
     "failed": "Transfer failed: {{reason}}",
     "cancelled": "Transfer cancelled",
     "droppedSkipped": "{{count}} dropped item(s) could not be read by the browser",
+    "pickerEmptyDirLimitation": "Note: fallback folder picker uploads non-empty folders; drag-and-drop preserves empty folders.",
     "nativeTransferUnsupported": "Device file drag-and-drop and pickers are available on Desktop and Web clients.",
     "phase": {
       "pending": "Pending",
@@ -187,7 +208,15 @@
     "handoffUnbound": "No mount covers this remote path yet. Bind a mapping below or copy the path.",
     "handoffOffline": "Mapped mount is currently offline. Refusing to open the empty underlying directory.",
     "handoffLocatorLabel": "Manual remote locator (paste from another host)",
-    "handoffLocatorPlaceholder": "Paste remote locator JSON or host:path…"
+    "handoffLocatorPlaceholder": "Paste remote locator JSON or host:path…",
+    "legacyRePairRequired": "Desktop pairing was reset during security upgrade (v2 keeps secrets strictly in memory). Please re-pair using the local verification file.",
+    "manualCopyLocatorTitle": "Copy Desktop Locator Manually",
+    "manualCopyLocatorHint": "Clipboard access was unavailable. Copy this locator and paste it into FilePort Connections on your local desktop host:",
+    "remoteShellFlavor": "Remote SSH shell",
+    "shellPosix": "POSIX sh/bash/zsh",
+    "shellCmd": "Windows cmd",
+    "shellPowershell": "Windows PowerShell",
+    "shellUnknown": "Other / manual cd"
   },
   "settings": {
     "hostPolicySection": "Host Policy (Daemon)",

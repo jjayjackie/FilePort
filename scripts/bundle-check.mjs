@@ -122,16 +122,19 @@ function evaluateCjsBundle(code, filename, resolveModule) {
     Uint8Array,
     DataView,
     ArrayBuffer,
+    Map,
+    Set,
     AbortController: globalThis.AbortController,
     AbortSignal: globalThis.AbortSignal,
     crypto: globalThis.crypto,
   };
+  sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox, { filename });
-  return mod.exports;
+  return { exports: mod.exports, sandbox };
 }
 
 // 1. Evaluate compiled SERVER bundle and execute a real session.open + dir.list + wire.echo round trip!
-const serverExports = evaluateCjsBundle(serverCode, "index.server.cjs", (spec) => {
+const { exports: serverExports } = evaluateCjsBundle(serverCode, "index.server.cjs", (spec) => {
   if (spec === "@getpaseo/plugin") return paseoPlugin;
   if (spec === "zod") return zodMod;
   return nodeRequire(spec);
@@ -142,12 +145,16 @@ assert.equal(typeof serverContribute, "function", "Server bundle must export def
 const registeredHandlers = new Map();
 const tempRoot = await mkdtemp(join(tmpdir(), "fileport-bundle-eval-"));
 const tempWorkspace = join(tempRoot, "workspace");
+const tempPaseoHome = join(tempRoot, "paseo-home");
 const tempData = join(tempRoot, "plugin-data");
 await mkdir(tempWorkspace, { recursive: true });
+await mkdir(tempPaseoHome, { recursive: true });
 await writeFile(join(tempWorkspace, "hello.txt"), "bundle-eval-ok\n", "utf8");
 
 const prevDataDir = process.env.PASEO_PLUGIN_DATA_DIR;
+const prevPaseoHome = process.env.PASEO_HOME;
 process.env.PASEO_PLUGIN_DATA_DIR = tempData;
+process.env.PASEO_HOME = tempPaseoHome;
 
 let serverDispose = null;
 try {
@@ -229,57 +236,79 @@ try {
   }
   if (prevDataDir === undefined) delete process.env.PASEO_PLUGIN_DATA_DIR;
   else process.env.PASEO_PLUGIN_DATA_DIR = prevDataDir;
+  if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+  else process.env.PASEO_HOME = prevPaseoHome;
   await rm(tempRoot, { recursive: true, force: true });
 }
 
-// 2. Evaluate compiled CLIENT bundle and assert all UI/command registrations succeed!
+// 2. Evaluate compiled CLIENT bundle, verify all UI/command registrations, AND test the REAL
+// registered same-window desktop handoff receiver (fail-closed, expiry rejection, prompt-only)!
 const noopComponent = () => null;
 const mockModal = Object.assign(noopComponent, { Content: noopComponent });
-const clientExports = evaluateCjsBundle(clientCode, "index.client.cjs", (spec) => {
-  if (spec === "@getpaseo/plugin") return paseoPlugin;
-  if (spec === "@getpaseo/plugin/client") {
-    return {
-      ...paseoClient,
-      useSettings: () => ({ status: "loading", saving: false, saveError: null, save: async () => false }),
-      useHosts: () => [],
-      useWorkspace: () => "",
-      useTerminals: () => [],
-    };
-  }
-  if (spec === "@getpaseo/plugin/client/ui") {
-    return {
-      SidebarRow: noopComponent,
-      Icon: noopComponent,
-      Modal: mockModal,
-      ScrollView: noopComponent,
-      FlatList: noopComponent,
-      Loading: noopComponent,
-      Markdown: noopComponent,
-      TextInput: noopComponent,
-      SettingsCard: noopComponent,
-      SettingsInput: noopComponent,
-      SettingsRow: noopComponent,
-      SettingsSection: noopComponent,
-      SettingsSelect: noopComponent,
-      SettingsSwitch: noopComponent,
-      useToast: () => ({ show: () => {}, error: () => {} }),
-      copyText: async () => {},
-    };
-  }
-  if (spec === "zod") return zodMod;
-  if (spec === "react") return reactMod;
-  if (spec === "react/jsx-runtime") return reactJsxMod;
-  if (spec === "react-native") {
-    return {
-      Platform: { OS: "web" },
-      ActivityIndicator: noopComponent,
-      Pressable: noopComponent,
-      Text: noopComponent,
-      View: noopComponent,
-    };
-  }
-  throw new Error(`Unexpected client external import during bundle evaluation: ${spec}`);
-});
+let mockHandoffPref = {
+  status: "ready",
+  revision: "rev-1",
+  values: { enableSameWindowHandoff: false },
+  saving: false,
+  saveError: null,
+  save: async () => false,
+};
+const { exports: clientExports, sandbox: clientSandbox } = evaluateCjsBundle(
+  clientCode,
+  "index.client.cjs",
+  (spec) => {
+    if (spec === "@getpaseo/plugin") return paseoPlugin;
+    if (spec === "@getpaseo/plugin/client") {
+      return {
+        ...paseoClient,
+        useSettings: () => mockHandoffPref,
+        useHosts: () => [],
+        useWorkspace: () => "",
+        useTerminals: () => [],
+      };
+    }
+    if (spec === "@getpaseo/plugin/client/ui") {
+      return {
+        SidebarRow: noopComponent,
+        Icon: noopComponent,
+        Modal: mockModal,
+        ScrollView: noopComponent,
+        FlatList: noopComponent,
+        Loading: noopComponent,
+        Markdown: noopComponent,
+        TextInput: noopComponent,
+        SettingsCard: noopComponent,
+        SettingsInput: noopComponent,
+        SettingsRow: noopComponent,
+        SettingsSection: noopComponent,
+        SettingsSelect: noopComponent,
+        SettingsSwitch: noopComponent,
+        useToast: () => ({ show: () => {}, error: () => {} }),
+        copyText: async () => {},
+      };
+    }
+    if (spec === "zod") return zodMod;
+    if (spec === "react") {
+      return {
+        ...reactMod,
+        useEffect: (effect) => {
+          effect();
+        },
+      };
+    }
+    if (spec === "react/jsx-runtime") return reactJsxMod;
+    if (spec === "react-native") {
+      return {
+        Platform: { OS: "web" },
+        ActivityIndicator: noopComponent,
+        Pressable: noopComponent,
+        Text: noopComponent,
+        View: noopComponent,
+      };
+    }
+    throw new Error(`Unexpected client external import during bundle evaluation: ${spec}`);
+  },
+);
 
 const clientContribute = clientExports.default ?? clientExports;
 assert.equal(typeof clientContribute, "function", "Client bundle must export default contribute()");
@@ -290,9 +319,12 @@ const registeredScreens = [];
 const registeredSidebarItems = [];
 const registeredSettings = [];
 const registeredCommands = [];
+const openedScreens = [];
 
 const clientDispose = clientContribute({
-  openScreen: () => {},
+  openScreen: (input) => {
+    openedScreens.push(input);
+  },
   addWorkspacePanel(spec) {
     registeredPanels.push(spec);
     return () => {};
@@ -325,9 +357,60 @@ assert.equal(registeredSidebarItems[0].id, "file-port-connections");
 assert.equal(registeredSettings.length, 1);
 assert.equal(registeredSettings[0].id, "settings");
 assert.equal(registeredCommands.length, 2);
+
+// Exercise the REAL registered same-window receiver from index.client.tsx!
+const SidebarComp = registeredSidebarItems[0].Component;
+SidebarComp({ host: { id: "srv_local_eval", label: "Local" }, currentScreen: null, openScreen: () => {} });
+const handoffBus = clientSandbox.__filePortDesktopHandoffBusV1__;
+assert.ok(handoffBus && typeof handoffBus.receivers?.get === "function", "Expected handoff bus to be initialized");
+const realReceiver = handoffBus.receivers.get("srv_local_eval");
+assert.equal(typeof realReceiver, "function", "Expected SidebarItem to register real desktop receiver");
+
+const pendingReq = {
+  requestId: "req-eval-01",
+  desktopHostId: "srv_local_eval",
+  remoteHostId: "srv_remote_eval",
+  remoteHostName: "build.example.com",
+  remotePath: "/srv/projects/app.ts",
+  remoteFlavor: "posix",
+  entryKind: "file",
+  action: "reveal",
+  createdAtMs: Date.now(),
+  expiresAtMs: Date.now() + 60_000,
+};
+handoffBus.pendingRequests.set(pendingReq.requestId, pendingReq);
+
+// 1) Disabled preference -> receiver MUST fail closed and NOT open any screen!
+const rejectedDisabled = await realReceiver(pendingReq);
+assert.equal(rejectedDisabled.accepted, false);
+assert.equal(rejectedDisabled.status, "rejected");
+assert.equal(openedScreens.length, 0);
+
+// 2) Enable preference, test expired request -> MUST reject!
+mockHandoffPref = {
+  ...mockHandoffPref,
+  values: { enableSameWindowHandoff: true },
+};
+SidebarComp({ host: { id: "srv_local_eval", label: "Local" }, currentScreen: null, openScreen: () => {} });
+const expiredReq = { ...pendingReq, requestId: "req-eval-expired", expiresAtMs: Date.now() - 1000 };
+handoffBus.pendingRequests.set(expiredReq.requestId, expiredReq);
+const rejectedExpired = await realReceiver(expiredReq);
+assert.equal(rejectedExpired.accepted, false);
+assert.equal(rejectedExpired.status, "rejected");
+assert.equal(openedScreens.length, 0);
+
+// 3) Valid unexpired request with handoff enabled -> prompt-only Connections screen!
+const prompted = await realReceiver(pendingReq);
+assert.equal(prompted.accepted, true);
+assert.equal(prompted.status, "prompted");
+assert.equal(openedScreens.length, 1);
+assert.equal(openedScreens[0].screenId, "connections");
+assert.equal(openedScreens[0].params.req, pendingReq.requestId);
+
 if (typeof clientDispose === "function") {
   await clientDispose();
 }
+assert.equal(handoffBus.receivers.has("srv_local_eval"), false, "Dispose must unregister desktop receiver");
 
 console.log(
   `Paseo-compatible CJS bundles OK & evaluated (${targetDir}): client ${size(client)} bytes, server ${size(server)} bytes, ${registeredHandlers.size} RPCs verified.`,

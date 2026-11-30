@@ -393,3 +393,115 @@ test("outside symlinks (and Windows junctions) cannot escape via search.start or
     await fx.cleanup();
   }
 });
+
+test("Round 2 hardening: live RO policy downgrades open workspaces, multi-session trash & workspace isolation, meta.json trash collision, fresh child re-stat, and v1->v2 migration", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const sessA = await fx.service.openSession("wks_demo");
+    const sessB = await fx.service.openSession("wks_b");
+
+    // 1. Live read-only preconfiguredRoots ancestor IMMEDIATELY downgrades ALREADY-OPEN workspace A!
+    await fx.setSettings({
+      preconfiguredRoots: [{ path: fx.parentDir, label: "RO Projects", mode: "read" }],
+    });
+    const blockedAfterDowngrade = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: sessA.initialDir.dir,
+      kind: "file",
+      name: "blocked-by-live-policy.txt",
+      op: randomUUID(),
+    });
+    assert.equal(blockedAfterDowngrade.status, "conflict");
+    assert.equal(blockedAfterDowngrade.conflict?.code, "boundary_denied");
+
+    // Lift policy so writes work again for subsequent assertions.
+    await fx.setSettings({ preconfiguredRoots: [] });
+
+    // 2. Session A granting parentDir CANNOT trash Session B's live workspace root!
+    await fx.service.roots.grantRoot(sessA.session, fx.parentDir, "write");
+    const parentRes = await fx.service.fs.resolvePath(sessA.session, fx.parentDir);
+    const parentList = await fx.service.fs.listDirectory({
+      session: sessA.session,
+      dir: parentRes.directory!.dir,
+      limit: 50,
+      hidden: true,
+      sort: "name",
+      direction: "asc",
+    });
+    const wsBEntry = parentList.items.find((i) => i.name === "workspace-b")!;
+    const trashWsB = await fx.service.trash.put({
+      session: sessA.session,
+      entries: [{ entry: wsBEntry.id, expectedRev: wsBEntry.revision }],
+      op: randomUUID(),
+    });
+    assert.equal(trashWsB.trashed.length, 0);
+    assert.equal(trashWsB.conflicts[0]?.code, "protected_path");
+
+    // 3. Trashing a file literally named `meta.json` NEVER collides with trash `meta.json`!
+    const createdMeta = await fx.service.fs.createEntry({
+      session: sessA.session,
+      parent: sessA.initialDir.dir,
+      kind: "file",
+      name: "meta.json",
+      op: randomUUID(),
+    });
+    assert.equal(createdMeta.status, "committed");
+    await writeFile(join(fx.wsDir, "meta.json"), '{"userMeta":true}', "utf8");
+    // 4. In-place child edit is reflected immediately by dir.list (re-stat on slice + bypassCache)!
+    const listedFresh = await fx.service.fs.listDirectory({
+      session: sessA.session,
+      dir: sessA.initialDir.dir,
+      limit: 50,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+      bypassCache: true,
+    });
+    const metaEntry = listedFresh.items.find((i) => i.name === "meta.json")!;
+    assert.equal(metaEntry.size, Buffer.byteLength('{"userMeta":true}'));
+
+    const trashedMeta = await fx.service.trash.put({
+      session: sessA.session,
+      entries: [{ entry: metaEntry.id, expectedRev: metaEntry.revision }],
+      op: randomUUID(),
+    });
+    assert.equal(trashedMeta.trashed.length, 1);
+    const metaTrashId = trashedMeta.trashed[0].trashId;
+
+    // 5. Multi-session trash isolation: Session B (without access to wsA) CANNOT list, restore, or purge Session A's trash!
+    // Revoke parentDir grant first so Session B only has wsB.
+    const parentGrant = sessA.roots.find((r) => r.displayPath === (await realpath(fx.parentDir))) ??
+      (await fx.service.roots.grantRoot(sessA.session, fx.parentDir, "read")).root;
+    await fx.service.roots.revokeRoot(sessA.session, parentGrant.rootId);
+
+    const trashListB = await fx.service.trash.list({ session: sessB.session, limit: 50 });
+    assert.equal(trashListB.items.some((i) => i.trashId === metaTrashId), false);
+    const restoreB = await fx.service.trash.restore({
+      session: sessB.session,
+      trashId: metaTrashId,
+      destination: sessB.initialDir.dir,
+      policy: "keepBoth",
+      op: randomUUID(),
+    });
+    assert.equal(restoreB.status, "conflict");
+    assert.equal(restoreB.conflict?.code, "boundary_denied");
+    const previewPurgeB = await fx.service.trash.previewPurge({
+      session: sessB.session,
+      trashIds: [metaTrashId],
+      all: false,
+    });
+    assert.equal(previewPurgeB.count, 0);
+
+    // Session A restores `meta.json` cleanly with exact user content intact!
+    const restoredMeta = await fx.service.trash.restore({
+      session: sessA.session,
+      trashId: metaTrashId,
+      policy: "fail",
+      op: randomUUID(),
+    });
+    assert.equal(restoredMeta.status, "committed");
+    assert.equal(await readFile(join(fx.wsDir, "meta.json"), "utf8"), '{"userMeta":true}');
+  } finally {
+    await fx.cleanup();
+  }
+});

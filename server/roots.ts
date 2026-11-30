@@ -1,4 +1,5 @@
-import { access, constants, lstat, realpath } from "node:fs/promises";
+import { access, constants, lstat, open, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
@@ -162,7 +163,11 @@ export class RootManager {
       throw new Error(`Host policy configuration is invalid: ${this.policyInvalidError}`);
     }
     if (!this.initPromise) {
-      this.initPromise = this.initializeInternal();
+      this.initPromise = this.initializeInternal().catch((err) => {
+        // Never cache a failed initialization promise so corrected policy recovers without restart!
+        this.initPromise = null;
+        throw err;
+      });
     }
     await this.initPromise;
   }
@@ -204,53 +209,62 @@ export class RootManager {
   }
 
   /**
-   * Reconciles `preconfiguredRoots` live whenever host settings load or change:
-   * adds new configured roots, updates modes, and removes deleted roots (bumping generation).
+   * Reconciles `preconfiguredRoots` live whenever host settings load or change (serialized under mutex):
+   * adds new configured roots, updates modes, and removes deleted roots (bumping generation & aborting
+   * active jobs/leases on removals or write->read downgrades, including enclosing ancestors of open workspaces!).
    */
   async reconcileConfiguredRoots(settings: HostSettings): Promise<void> {
-    const desired = new Map<string, { label: string; mode: RootMode }>();
-    for (const cfg of settings.preconfiguredRoots) {
-      if (!isAbsolute(cfg.path) || isUnsafeWindowsNamespace(cfg.path)) continue;
-      const verified = await realpath(cfg.path).catch(() => null);
-      if (!verified) continue;
-      desired.set(verified, { label: cfg.label, mode: cfg.mode });
-    }
+    return this.mutex.run("reconcile-policy", async () => {
+      const desired = new Map<string, { label: string; mode: RootMode }>();
+      for (const cfg of settings.preconfiguredRoots) {
+        if (!isAbsolute(cfg.path) || isUnsafeWindowsNamespace(cfg.path)) continue;
+        const verified = await realpath(cfg.path).catch(() => null);
+        if (!verified) continue;
+        desired.set(verified, { label: cfg.label, mode: cfg.mode });
+      }
 
-    let revokedAny = false;
-    for (const [id, grant] of this.sharedRoots) {
-      if (grant.origin !== "configured") continue;
-      const match = desired.get(grant.canonicalPath);
-      if (!match) {
-        this.sharedRoots.delete(id);
-        this.notifyRevoked(id, grant.canonicalPath);
-        revokedAny = true;
-      } else {
-        if (grant.mode === "write" && match.mode === "read") {
+      let revokedAny = false;
+      for (const [id, grant] of this.sharedRoots) {
+        if (grant.origin !== "configured") continue;
+        const match = desired.get(grant.canonicalPath);
+        if (!match) {
+          this.sharedRoots.delete(id);
           this.notifyRevoked(id, grant.canonicalPath);
           revokedAny = true;
+        } else {
+          if (grant.mode === "write" && match.mode === "read") {
+            this.notifyRevoked(id, grant.canonicalPath);
+            revokedAny = true;
+          }
+          grant.label = match.label;
+          grant.mode = match.mode;
+          desired.delete(grant.canonicalPath);
         }
-        grant.label = match.label;
-        grant.mode = match.mode;
-        desired.delete(grant.canonicalPath);
       }
-    }
 
-    for (const [canonicalPath, meta] of desired) {
-      const rootId = randomCap();
-      this.sharedRoots.set(rootId, {
-        rootId,
-        label: meta.label,
-        canonicalPath,
-        mode: meta.mode,
-        origin: "configured",
-        removable: false,
-        identity: await readDirIdentity(canonicalPath),
-      });
-    }
+      for (const [canonicalPath, meta] of desired) {
+        const rootId = randomCap();
+        this.sharedRoots.set(rootId, {
+          rootId,
+          label: meta.label,
+          canonicalPath,
+          mode: meta.mode,
+          origin: "configured",
+          removable: false,
+          identity: await readDirIdentity(canonicalPath),
+        });
+        // A newly added read-only configured root covering an already-open workspace MUST immediately
+        // bump grantGeneration and abort active write transfers/jobs under it!
+        if (meta.mode === "read") {
+          this.notifyRevoked(rootId, canonicalPath);
+          revokedAny = true;
+        }
+      }
 
-    if (revokedAny) {
-      this.pruneInvalidCaps();
-    }
+      if (revokedAny) {
+        this.pruneInvalidCaps();
+      }
+    });
   }
 
   private notifyRevoked(rootId: string, canonicalPath: string): void {
@@ -310,6 +324,13 @@ export class RootManager {
         return true;
       }
     }
+    // Also protect ALL other live workspace roots across active sessions from destruction (without exposing them for browsing!).
+    for (const liveSession of this.sessions.values()) {
+      const wsPath = liveSession.workspaceGrant.canonicalPath;
+      if (normalized === wsPath || isPathWithin(normalized, wsPath)) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -321,11 +342,25 @@ export class RootManager {
     return out;
   }
 
+  /** Deterministically selects the most specific enclosing `configured` host policy root. */
+  private findMostSpecificConfiguredPolicy(canonicalPath: string): StoredRootGrant | null {
+    let best: StoredRootGrant | null = null;
+    for (const grant of this.sharedRoots.values()) {
+      if (grant.origin !== "configured") continue;
+      if (!isPathWithin(grant.canonicalPath, canonicalPath)) continue;
+      if (!best || grant.canonicalPath.length > best.canonicalPath.length) {
+        best = grant;
+      }
+    }
+    return best;
+  }
+
   /**
    * Finds the most specific grant covering `canonicalPath` for `session`.
    * Explicit configured policy takes precedence on exact path ties (never overwritten by workspace grant).
    */
   findAuthorizingRoot(session: SessionRecord, canonicalPath: string): StoredRootGrant | null {
+    if (this.policyInvalidError) return null;
     if (this.isExcludedInternalPath(canonicalPath)) return null;
     let best: StoredRootGrant | null = null;
     for (const grant of this.allGrantsForSession(session)) {
@@ -346,23 +381,49 @@ export class RootManager {
   }
 
   /**
-   * Enforces documented most-specific-grant-wins write policy:
-   * a narrower read-only configured root CANNOT be bypassed by a broader writable grant.
+   * Computes effective mode dynamically at use time:
+   * - Fails closed if host policy is invalid.
+   * - Any enclosing `configured` host policy with mode `"read"` caps write access immediately
+   *   even on an already-open workspace!
    */
-  hasWriteAccess(session: SessionRecord, canonicalPath: string): boolean {
+  effectiveModeForPath(session: SessionRecord, canonicalPath: string): RootMode | null {
     const mostSpecific = this.findAuthorizingRoot(session, canonicalPath);
-    return Boolean(mostSpecific && mostSpecific.mode === "write");
+    if (!mostSpecific) return null;
+    const configured = this.findMostSpecificConfiguredPolicy(canonicalPath);
+    if (configured && configured.mode === "read") {
+      return "read";
+    }
+    return mostSpecific.mode;
+  }
+
+  hasWriteAccess(session: SessionRecord, canonicalPath: string): boolean {
+    return this.effectiveModeForPath(session, canonicalPath) === "write";
+  }
+
+  private async verifyRootIdentity(root: StoredRootGrant): Promise<void> {
+    const bigSt = await lstat(root.canonicalPath, { bigint: true }).catch(() => null);
+    if (!bigSt || bigSt.isSymbolicLink() || !bigSt.isDirectory()) {
+      throw new Error("Authorized root directory is missing or was replaced by a symbolic link");
+    }
+    if (root.identity && (String(bigSt.dev) !== root.identity.dev || String(bigSt.ino) !== root.identity.ino)) {
+      throw new Error("Authorized root directory identity changed on disk; renew consent");
+    }
   }
 
   /**
-   * Walks every segment from `authorizingRoot.canonicalPath` down to `targetPath` verifying with `lstat`
-   * that no intermediate directory has been swapped with a symlink or Windows junction.
+   * Walks every segment from `authorizingRoot.canonicalPath` down to `targetPath` verifying:
+   * - Policy is valid and target is not inside private plugin data
+   * - The authorizing root itself still matches its recorded `(dev, ino)` identity (even for descendant operations!)
+   * - No intermediate directory has been swapped with a symlink or Windows junction.
    */
   async assertConfinedNoSymlinkAncestors(
     session: SessionRecord,
     targetLexicalPath: string,
     options: { allowFinalSymlink?: boolean } = {},
   ): Promise<{ root: StoredRootGrant; canonicalParent: string; finalStat: Awaited<ReturnType<typeof lstat>> }> {
+    if (this.policyInvalidError) {
+      throw new Error(`Host policy configuration is invalid: ${this.policyInvalidError}`);
+    }
     const resolvedLexical = resolve(targetLexicalPath);
     if (this.isExcludedInternalPath(resolvedLexical)) {
       throw new Error("Access to FilePort private plugin data is forbidden");
@@ -374,12 +435,7 @@ export class RootManager {
       const canonicalSelf = await realpath(resolvedLexical);
       const exactRoot = this.findAuthorizingRoot(session, canonicalSelf);
       if (exactRoot && exactRoot.canonicalPath === canonicalSelf) {
-        if (exactRoot.identity) {
-          const bigSt = await lstat(canonicalSelf, { bigint: true });
-          if (String(bigSt.dev) !== exactRoot.identity.dev || String(bigSt.ino) !== exactRoot.identity.ino) {
-            throw new Error("Authorized root directory identity changed on disk");
-          }
-        }
+        await this.verifyRootIdentity(exactRoot);
         return { root: exactRoot, canonicalParent: dirname(canonicalSelf), finalStat: initialStat };
       }
     }
@@ -390,8 +446,9 @@ export class RootManager {
     if (!parentRoot) {
       throw new Error("Path lies outside authorized roots");
     }
+    // Verify the authorizing root itself was NOT swapped with another directory before walking descendants!
+    await this.verifyRootIdentity(parentRoot);
 
-    // Verify every ancestor segment between parentRoot and target has no unexpected symlink swaps.
     const relFromRoot = relative(parentRoot.canonicalPath, resolvedLexical);
     if (relFromRoot === ".." || relFromRoot.startsWith(`..${sep}`) || isAbsolute(relFromRoot)) {
       throw new Error("Path escaped authorized root boundary");
@@ -420,9 +477,62 @@ export class RootManager {
       if (!finalRoot) {
         throw new Error("Canonical path escaped authorized root boundary");
       }
+      await this.verifyRootIdentity(finalRoot);
       return { root: finalRoot, canonicalParent, finalStat };
     }
     return { root: parentRoot, canonicalParent, finalStat };
+  }
+
+  /**
+   * Opens a regular file confined beneath an authorized root using `O_NOFOLLOW` (on POSIX)
+   * and verifies that the opened descriptor's `(dev, ino)` matches the validated `lstat` target.
+   */
+  async openFileConfinedNoFollow(
+    session: SessionRecord,
+    targetLexicalPath: string,
+  ): Promise<{
+    fd: FileHandle;
+    fdStat: Awaited<ReturnType<FileHandle["stat"]>> & { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; mode: bigint };
+    root: StoredRootGrant;
+    canonicalPath: string;
+  }> {
+    const resolvedLexical = resolve(targetLexicalPath);
+    const { root } = await this.assertConfinedNoSymlinkAncestors(session, resolvedLexical, {
+      allowFinalSymlink: false,
+    });
+    const preStat = await lstat(resolvedLexical, { bigint: true });
+    if (preStat.isSymbolicLink() || !preStat.isFile()) {
+      throw new Error("Target is not a regular file");
+    }
+    const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+    const fd = await open(resolvedLexical, flags);
+    try {
+      const fdStat = await fd.stat({ bigint: true });
+      if (!fdStat.isFile() || fdStat.dev !== preStat.dev || fdStat.ino !== preStat.ino) {
+        throw new Error("Target file changed concurrently during open");
+      }
+      const canonicalPath = await realpath(resolvedLexical);
+      const postRoot = this.findAuthorizingRoot(session, canonicalPath);
+      if (!postRoot) {
+        throw new Error("Opened file escaped authorized root boundary");
+      }
+      await this.verifyRootIdentity(postRoot);
+      return {
+        fd,
+        fdStat: fdStat as Awaited<ReturnType<FileHandle["stat"]>> & {
+          dev: bigint;
+          ino: bigint;
+          size: bigint;
+          mtimeNs: bigint;
+          mode: bigint;
+        },
+        root: postRoot,
+        canonicalPath,
+      };
+    } catch (error) {
+      await fd.close().catch(() => {});
+      throw error;
+    }
   }
 
   async openSession(workspaceId: string, workspaceDirectory: string): Promise<{
@@ -444,20 +554,15 @@ export class RootManager {
       throw new Error("Workspace directory is not an existing directory");
     }
 
-    // Respect any preconfigured host policy covering this workspace path (never upgrade read-only policy to write!).
-    let existingPolicyMode: RootMode | null = null;
-    for (const grant of this.sharedRoots.values()) {
-      if (grant.origin === "configured" && isPathWithin(grant.canonicalPath, canonicalWs)) {
-        existingPolicyMode = grant.mode;
-      }
-    }
+    // Deterministically apply the most specific enclosing host policy (never upgrading read-only to write!).
+    const enclosingPolicy = this.findMostSpecificConfiguredPolicy(canonicalWs);
 
     const wsRootId = randomCap();
     const workspaceGrant: StoredRootGrant = {
       rootId: wsRootId,
       label: basename(canonicalWs) || canonicalWs,
       canonicalPath: canonicalWs,
-      mode: existingPolicyMode ?? "write",
+      mode: enclosingPolicy ? enclosingPolicy.mode : "write",
       origin: "workspace",
       removable: false,
       identity: await readDirIdentity(canonicalWs),
@@ -562,7 +667,7 @@ export class RootManager {
       rootId: grant.rootId,
       label: grant.label,
       displayPath: grant.canonicalPath,
-      mode: grant.mode,
+      mode: this.effectiveModeForPath(session, grant.canonicalPath) ?? grant.mode,
       origin: grant.origin,
       dirCap: this.issueCap(session, grant.rootId, grant.canonicalPath),
       removable: grant.removable && grant.rootId !== session.workspaceGrant.rootId,
@@ -617,11 +722,10 @@ export class RootManager {
     }
     await access(canonical, constants.R_OK);
 
-    // Do not allow bypassing a narrower or equal read-only configured host policy.
-    for (const grant of this.sharedRoots.values()) {
-      if (grant.origin === "configured" && grant.canonicalPath === canonical && grant.mode === "read" && mode === "write") {
-        throw new Error("Configured host policy restricts this directory to read-only access");
-      }
+    // Do not allow bypassing an enclosing read-only configured host policy.
+    const enclosingPolicy = this.findMostSpecificConfiguredPolicy(canonical);
+    if (enclosingPolicy && enclosingPolicy.mode === "read" && mode === "write") {
+      throw new Error("Configured host policy restricts this directory to read-only access");
     }
 
     let grant: StoredRootGrant | null = null;

@@ -81,10 +81,11 @@ export default function contribute(client: PluginClientContext) {
 
   function useSyncDesktopReceiver(hostId: string) {
     const devicePrefs = useSettings(deviceSettingsDefinition);
+    const handoffAllowed =
+      devicePrefs.status === "ready" && devicePrefs.values.enableSameWindowHandoff === true;
     useEffect(() => {
-      sameWindowHandoffEnabled =
-        devicePrefs.status === "ready" && devicePrefs.values.enableSameWindowHandoff === true;
-    }, [devicePrefs]);
+      sameWindowHandoffEnabled = handoffAllowed;
+    }, [handoffAllowed]);
     useEffect(() => {
       ensureLocalReceiverRegistered(hostId);
     }, [hostId]);

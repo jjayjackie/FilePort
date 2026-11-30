@@ -34,12 +34,14 @@ import {
 import {
   deviceSettingsDefinition,
   hostSettingsDefinition,
+  type DesktopActionKind,
   type DesktopResolveResult,
   type DiscoveredMount,
   type HostCapabilities,
   type MountMapping,
   type MountProtocol,
   type PlatformFlavor,
+  type RemoteShellFlavor,
 } from "../shared/schemas";
 import { randomHexClient, randomUuidClient } from "./crypto";
 import { messages } from "./messages";
@@ -83,6 +85,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   const deviceId = getOrCreateDeviceId();
   const [paired, setPaired] = useState(false);
   const [serverPaired, setServerPaired] = useState(false);
+  const [legacyRePairRequired, setLegacyRePairRequired] = useState(false);
   const [pairedAt, setPairedAt] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null);
   const [challenge, setChallenge] = useState<{
@@ -96,13 +99,14 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   const [mappingsRevision, setMappingsRevision] = useState("rev-0-empty");
   const [busy, setBusy] = useState(false);
 
-  // Mapping editor fields (supports both add & in-place edit preserving protocol/flavor/identity)
+  // Mapping editor fields (supports both add & in-place edit preserving protocol/flavor/shell/identity)
   const [editingMappingId, setEditingMappingId] = useState<string | null>(null);
   const [editingEnabled, setEditingEnabled] = useState(true);
   const [remoteHostId, setRemoteHostId] = useState("");
   const [remoteHostLabel, setRemoteHostLabel] = useState("");
   const [remotePrefix, setRemotePrefix] = useState("/");
   const [remoteFlavor, setRemoteFlavor] = useState<PlatformFlavor>("posix");
+  const [remoteShellFlavor, setRemoteShellFlavor] = useState<RemoteShellFlavor>("posix");
   const [localPrefix, setLocalPrefix] = useState("");
   const [protocol, setProtocol] = useState<MountProtocol>("sshfs");
   const [mountIdentity, setMountIdentity] = useState<string | null>(null);
@@ -125,6 +129,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setRemoteHostLabel("");
     setRemotePrefix("/");
     setRemoteFlavor("posix");
+    setRemoteShellFlavor("posix");
     setLocalPrefix("");
     setProtocol("sshfs");
     setMountIdentity(null);
@@ -133,11 +138,25 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setSshPort("22");
   };
 
+  const refreshEpochIfStale = useCallback(async (): Promise<boolean> => {
+    try {
+      const status = await callPairStatus({ deviceId });
+      if (status.paired) {
+        updatePairedEpoch(host.id, status.hostInstanceId, status.epoch);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [callPairStatus, deviceId, host.id]);
+
   const refreshPairingAndData = useCallback(async () => {
     setBusy(true);
     try {
       const status = await callPairStatus({ deviceId });
       setServerPaired(status.paired);
+      setLegacyRePairRequired(Boolean(status.legacyRePairRequired));
       setPairedAt(status.pairedAt);
       setCapabilities(status.capabilities);
 
@@ -180,6 +199,17 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     void refreshPairingAndData();
   }, [refreshPairingAndData]);
 
+  // Prefill mapping editor from explicit bind params (e.g. "Bind local mount…" from local host)
+  useEffect(() => {
+    if (params.bindHostId) setRemoteHostId(params.bindHostId);
+    if (params.bindHostLabel) setRemoteHostLabel(params.bindHostLabel);
+    if (params.bindRemotePath) setRemotePrefix(params.bindRemotePath);
+    if (params.bindRemoteFlavor === "posix" || params.bindRemoteFlavor === "win32") {
+      setRemoteFlavor(params.bindRemoteFlavor);
+      setRemoteShellFlavor(params.bindRemoteFlavor === "posix" ? "posix" : "unknown");
+    }
+  }, [params.bindHostId, params.bindHostLabel, params.bindRemoteFlavor, params.bindRemotePath]);
+
   // Peek at handoff request FIRST and check destination host BEFORE consuming it!
   useEffect(() => {
     const reqId = params.req;
@@ -197,7 +227,20 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
       resolveGenRef.current += 1;
       setWrongHostTarget(null);
       setResolvedHandoff(null);
-      setHandoffReq(consumed.request);
+      if (consumed.request.bindOnly) {
+        setHandoffReq(null);
+        setEditingMappingId(null);
+        setRemoteHostId(consumed.request.remoteHostId);
+        setRemoteHostLabel(consumed.request.remoteHostName);
+        setRemotePrefix(consumed.request.remoteParentDir ?? consumed.request.remotePath);
+        setRemoteFlavor(consumed.request.remoteFlavor);
+        setRemoteShellFlavor(
+          consumed.request.remoteShellFlavor ??
+            (consumed.request.remoteFlavor === "posix" ? "posix" : "unknown"),
+        );
+      } else {
+        setHandoffReq(consumed.request);
+      }
     }
   }, [host.id, params.req]);
 
@@ -212,23 +255,36 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
       setResolvingHandoff(true);
 
       const payload = {
+        mode: "remote_handoff" as const,
         remoteHostId: req.remoteHostId,
-        remoteHostInstanceId: req.remoteHostInstanceId,
         remoteHostName: req.remoteHostName,
         remotePath: req.remotePath,
+        remoteParentDir: req.remoteParentDir,
         remoteFlavor: req.remoteFlavor,
+        remoteShellFlavor: req.remoteShellFlavor,
         action: req.action,
         preferredMappingId: options.preferredMappingId,
         preferredLocalPath: options.preferredLocalPath,
       };
-      const proof = createDesktopProof(host.id, "desktop.resolve", payload);
-      if (!proof) {
-        setResolvingHandoff(false);
-        toast.error(t("connections.pairMissing"));
-        return;
-      }
+      const attemptResolve = async () => {
+        const proof = createDesktopProof(host.id, "desktop.resolve", payload);
+        if (!proof) {
+          throw new Error(t("connections.pairMissing"));
+        }
+        return callDesktopResolve({ proof, ...payload });
+      };
       try {
-        const res = await callDesktopResolve({ proof, ...payload });
+        let res: DesktopResolveResult;
+        try {
+          res = await attemptResolve();
+        } catch (firstErr) {
+          const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          if (msg.includes("epoch is stale") && (await refreshEpochIfStale())) {
+            res = await attemptResolve();
+          } else {
+            throw firstErr;
+          }
+        }
         if (gen !== resolveGenRef.current) return;
         setResolvedHandoff(res);
       } catch (error) {
@@ -241,7 +297,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         }
       }
     },
-    [callDesktopResolve, host.id, t, toast],
+    [callDesktopResolve, host.id, refreshEpochIfStale, t, toast],
   );
 
   useEffect(() => {
@@ -365,14 +421,16 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
   };
 
   const prefillFromMount = (mount: DiscoveredMount) => {
-    // Carry actual discovered protocol, identity, and local mountpoint — NEVER auto-guess remoteHostId!
+    // Carry actual discovered protocol, identity, and local mountpoint — NEVER auto-guess remoteHostId
+    // or default an unknown home-relative Windows SSHFS remotePrefix (`null`) to `"/"`!
     setEditingMappingId(null);
     setEditingEnabled(true);
     setLocalPrefix(mount.localMountpoint ?? "");
-    setRemotePrefix(mount.remotePrefix || "/");
+    setRemotePrefix(mount.remotePrefix ?? "");
     setProtocol(mount.protocol);
     setMountIdentity(mount.mountId);
     setRemoteFlavor("posix");
+    setRemoteShellFlavor("posix");
     setSshHost(mount.remoteHost ?? "");
     setSshUser(mount.remoteUser ?? "");
     setSshPort(mount.remotePort ? String(mount.remotePort) : "22");
@@ -385,6 +443,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
     setRemoteHostLabel(item.remoteHostLabel);
     setRemotePrefix(item.remotePrefix);
     setRemoteFlavor(item.remoteFlavor);
+    setRemoteShellFlavor(item.remoteShellFlavor ?? (item.remoteFlavor === "posix" ? "posix" : "unknown"));
     setLocalPrefix(item.localPrefix);
     setProtocol(item.protocol);
     setMountIdentity(item.mountIdentity);
@@ -403,6 +462,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
       remoteHostLabel: remoteHostLabel.trim() || remoteHostId.trim(),
       remotePrefix: remotePrefix.trim(),
       remoteFlavor,
+      remoteShellFlavor,
       localPrefix: localPrefix.trim(),
       protocol,
       mountIdentity,
@@ -465,12 +525,26 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
 
   const handleConfirmDesktopOpen = async () => {
     if (resolvingHandoff || !resolvedHandoff?.actionToken) return;
-    const payload = { actionToken: resolvedHandoff.actionToken };
-    const proof = createDesktopProof(host.id, "desktop.open", payload);
-    if (!proof) return;
+    const token = resolvedHandoff.actionToken;
+    const payload = { actionToken: token };
+    const attemptOpen = async () => {
+      const proof = createDesktopProof(host.id, "desktop.open", payload);
+      if (!proof) throw new Error(t("connections.pairMissing"));
+      return callDesktopOpen({ proof, actionToken: token });
+    };
     setBusy(true);
     try {
-      const res = await callDesktopOpen({ proof, actionToken: resolvedHandoff.actionToken });
+      let res;
+      try {
+        res = await attemptOpen();
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (msg.includes("epoch is stale") && (await refreshEpochIfStale())) {
+          res = await attemptOpen();
+        } else {
+          throw firstErr;
+        }
+      }
       toast.show(`${res.targetLabel}: ${res.detail ?? ""}`, { variant: "success" });
       resolveGenRef.current += 1;
       setHandoffReq(null);
@@ -492,10 +566,11 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
           requestId: randomUuidClient(),
           desktopHostId: host.id,
           remoteHostId: parsed.remoteHostId,
-          remoteHostInstanceId: parsed.remoteHostInstanceId,
           remoteHostName: parsed.remoteHostName ?? parsed.remoteHostId,
           remotePath: parsed.remotePath,
+          remoteParentDir: parsed.remoteParentDir,
           remoteFlavor: parsed.remoteFlavor ?? "posix",
+          remoteShellFlavor: parsed.remoteShellFlavor,
           entryKind: parsed.entryKind ?? "file",
           action: parsed.action ?? "reveal",
           createdAtMs: Date.now(),
@@ -531,6 +606,9 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
       }
     }
   };
+
+  const desktopActionLabelKey = (action: DesktopActionKind): `desktopAction.${DesktopActionKind}` =>
+    `desktopAction.${action}`;
 
   const otherHosts = hosts.filter((h) => h.serverId !== host.id);
   const wrongHostLabel =
@@ -573,7 +651,7 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={[tx.title, { flex: 1 }]}>{t("connections.handoffTitle")}</Text>
-            <Badge theme={theme} label={handoffReq.action} tone="accent" />
+            <Badge theme={theme} label={t(desktopActionLabelKey(handoffReq.action))} tone="accent" />
           </View>
           <Text style={tx.body}>
             {t("connections.handoffBody", {
@@ -663,6 +741,14 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
         }}
       >
         <Text style={tx.microLabel}>{t("connections.pairingSection")}</Text>
+        {legacyRePairRequired ? (
+          <Banner
+            theme={theme}
+            tone="warning"
+            icon="ShieldAlert"
+            message={t("connections.legacyRePairRequired")}
+          />
+        ) : null}
         {capabilities && !capabilities.supportsNativeDesktopOpen ? (
           <Banner
             theme={theme}
@@ -1000,7 +1086,10 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   label={fl.toUpperCase()}
                   compact
                   variant={remoteFlavor === fl ? "primary" : "secondary"}
-                  onPress={() => setRemoteFlavor(fl)}
+                  onPress={() => {
+                    setRemoteFlavor(fl);
+                    setRemoteShellFlavor(fl === "posix" ? "posix" : "unknown");
+                  }}
                 />
               ))}
               {(["sshfs", "sftp", "smb", "nfs", "fuse-t"] as const).map((proto) => (
@@ -1013,6 +1102,28 @@ export function ConnectionsScreen({ theme, host, params }: PluginScreenProps) {
                   onPress={() => setProtocol(proto)}
                 />
               ))}
+            </View>
+            <View style={{ gap: 4 }}>
+              <Text style={tx.microLabel}>{t("connections.remoteShellFlavor")}</Text>
+              <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                {(
+                  [
+                    { id: "posix", label: t("connections.shellPosix") },
+                    { id: "cmd", label: t("connections.shellCmd") },
+                    { id: "powershell", label: t("connections.shellPowershell") },
+                    { id: "unknown", label: t("connections.shellUnknown") },
+                  ] as const
+                ).map((sh) => (
+                  <Button
+                    key={sh.id}
+                    theme={theme}
+                    label={sh.label}
+                    compact
+                    variant={remoteShellFlavor === sh.id ? "primary" : "secondary"}
+                    onPress={() => setRemoteShellFlavor(sh.id)}
+                  />
+                ))}
+              </View>
             </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <TextInput
@@ -1139,13 +1250,15 @@ export function SettingsScreen({ theme }: PluginSurfaceProps) {
 
   const [preferredHostDraft, setPreferredHostDraft] = useState("");
   const initializedDraftRef = useRef(false);
+  const prefsReady = devicePrefs.status === "ready";
+  const persistedDesktopHostId = prefsReady ? devicePrefs.values.preferredDesktopHostId : "";
 
   useEffect(() => {
-    if (devicePrefs.status === "ready" && !initializedDraftRef.current) {
+    if (prefsReady && !initializedDraftRef.current) {
       initializedDraftRef.current = true;
-      setPreferredHostDraft(devicePrefs.values.preferredDesktopHostId);
+      setPreferredHostDraft(persistedDesktopHostId);
     }
-  }, [devicePrefs]);
+  }, [persistedDesktopHostId, prefsReady]);
 
   const saveHostPolicy = async (next: Parameters<typeof hostPolicy.save>[0], revision: string) => {
     const ok = await hostPolicy.save(next, revision);

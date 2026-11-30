@@ -406,6 +406,135 @@ test("101-file folder + empty dir upload, async download.prepare tar job, and ta
         }),
       /cancelled/i,
     );
+
+    // Pre-existing outputPath MUST fail with EEXIST and NEVER be unlinked by createDirectoryTarArchive!
+    const existingTar = join(fx.root, "precious-existing.tar");
+    await writeFile(existingTar, "DO-NOT-DELETE", "utf8");
+    await assert.rejects(
+      () =>
+        createDirectoryTarArchive({
+          sourceDir: join(fx.wsDir, "batch-bundle"),
+          rootFolderName: "batch-bundle",
+          outputPath: existingTar,
+          maxEntries: 500,
+          maxBytes: 1024 * 1024,
+          maxDepth: 16,
+        }),
+      /EEXIST/i,
+    );
+    assert.equal(await readFile(existingTar, "utf8"), "DO-NOT-DELETE");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("Round 2 transfers & journal: duplicate op reuses lease, mismatched finish op fails after commit, private staging dir, and indeterminate restart recovery", async () => {
+  const fx = await createTransferFixture({ maxConcurrentTransfers: 1 });
+  try {
+    // 1. Duplicate beginUpload with same `op` reuses the existing lease instead of burning a second slot!
+    const dupOp = randomUUID();
+    const payload = Buffer.from("hello-private-staging", "utf8");
+    const first = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "staged.txt",
+      size: payload.byteLength,
+      policy: "fail",
+      op: dupOp,
+    });
+    assert.equal(first.status, "ready");
+    const second = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "staged.txt",
+      size: payload.byteLength,
+      policy: "fail",
+      op: dupOp,
+    });
+    assert.equal(second.status, "ready");
+    assert.equal(second.transfer, first.transfer);
+
+    // Workspace MUST NOT contain `.fileport-stage-` while upload is staged in private $DATA_DIR/staging!
+    const wsBeforeCommit = await fx.service.fs.listDirectory({
+      session: fx.opened.session,
+      dir: fx.opened.initialDir.dir,
+      limit: 50,
+      hidden: true,
+      sort: "name",
+      direction: "asc",
+      bypassCache: true,
+    });
+    assert.equal(wsBeforeCommit.items.some((i) => i.name.startsWith(".fileport-stage-")), false);
+
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(first.transfer!, 0, payload));
+    const expectedHash = createHash("sha256").update(payload).digest("hex");
+    const done = await fx.service.transfers.finishUpload({
+      transfer: first.transfer!,
+      size: payload.byteLength,
+      sha256: expectedHash,
+      op: dupOp,
+    });
+    assert.equal(done.status, "committed");
+
+    // Mismatched `op` on upload.finish MUST throw even after `finalReceipt` is cached!
+    await assert.rejects(
+      () =>
+        fx.service.transfers.finishUpload({
+          transfer: first.transfer!,
+          size: payload.byteLength,
+          sha256: expectedHash,
+          op: randomUUID(),
+        }),
+      /operation ID must match/i,
+    );
+
+    // 2. Restart recovery: interrupted in_flight without digest proof -> "indeterminate"; WITH matching digest -> "committed"!
+    const opUnknown = randomUUID();
+    const opVerified = randomUUID();
+    const verifiedTarget = join(fx.wsDir, "staged.txt");
+    await fx.service.dispose();
+
+    await writeFile(
+      join(fx.dataDir, "operation-journal.json"),
+      JSON.stringify({
+        version: 2,
+        records: [
+          {
+            op: opUnknown,
+            scope: "entry.rename",
+            requestHash: "a".repeat(64),
+            state: "in_flight",
+            recordedAtMs: Date.now(),
+          },
+          {
+            op: opVerified,
+            scope: "upload",
+            requestHash: "b".repeat(64),
+            state: "in_flight",
+            evidence: {
+              targetPath: verifiedTarget,
+              expectedSha256: expectedHash,
+            },
+            recordedAtMs: Date.now(),
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const restarted = new FilePortService({
+      dataDir: fx.dataDir,
+      resolveWorkspaceDirectory: async () => fx.wsDir,
+    });
+    try {
+      await restarted.init();
+      const recUnknown = await restarted.journal.lookup(opUnknown);
+      assert.equal(recUnknown?.status, "indeterminate");
+      const recVerified = await restarted.journal.lookup(opVerified);
+      assert.equal(recVerified?.status, "committed");
+    } finally {
+      await restarted.dispose();
+    }
   } finally {
     await fx.cleanup();
   }

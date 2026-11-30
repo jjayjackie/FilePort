@@ -64,7 +64,7 @@ export class FilePortService {
     this.fs = new FilesystemService(this.roots, this.journal, this.getHostSettings);
     this.trash = new TrashService(this.dataDir, this.roots, this.fs, this.journal);
     this.transfers = new TransferManager(this.dataDir, this.roots, this.fs, this.journal, this.getHostSettings);
-    this.jobs = new JobManager(this.roots, this.fs, this.transfers, this.getHostSettings);
+    this.jobs = new JobManager(this.roots, this.fs, this.transfers, this.getHostSettings, this.journal);
     this.pairing = new DesktopPairingService(
       this.dataDir,
       getHostInstanceId,
@@ -76,14 +76,17 @@ export class FilePortService {
       this.mountDiscovery,
       this.mappings,
       this.launchEnv,
-      getHostInstanceId,
+      this.roots,
       this.getHostSettings,
     );
   }
 
   getHostInstanceId(): Promise<string> {
     if (!this.hostInstanceIdPromise) {
-      this.hostInstanceIdPromise = loadOrCreateHostInstanceId(this.dataDir);
+      this.hostInstanceIdPromise = loadOrCreateHostInstanceId(this.dataDir).catch((err) => {
+        this.hostInstanceIdPromise = null;
+        throw err;
+      });
     }
     return this.hostInstanceIdPromise;
   }
@@ -98,7 +101,10 @@ export class FilePortService {
         await this.transfers.startupCleanup();
         await this.pairing.ensureLoaded();
         await this.mappings.ensureLoaded();
-      })();
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
     }
     return this.initPromise;
   }

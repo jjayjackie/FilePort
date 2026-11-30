@@ -65,25 +65,37 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  const applySettingsState = async (
+  let settingsChain: Promise<void> = Promise.resolve();
+  let settingsSeq = 0;
+
+  const applySettingsState = (
     state: Awaited<ReturnType<typeof hostSettings.read>>,
   ): Promise<void> => {
-    if (state.status === "ready") {
-      currentSettings = state.values;
-      service.roots.setPolicyError(null);
-      await service.roots.reconcileConfiguredRoots(currentSettings);
-    } else {
-      service.roots.setPolicyError(state.error);
-    }
+    const seq = ++settingsSeq;
+    settingsChain = settingsChain
+      .catch(() => {})
+      .then(async () => {
+        // Ignore superseded snapshots if a newer host-policy event was already queued.
+        if (seq !== settingsSeq) return;
+        if (state.status === "ready") {
+          currentSettings = state.values;
+          service.roots.setPolicyError(null);
+          await service.roots.reconcileConfiguredRoots(currentSettings);
+        } else {
+          service.roots.setPolicyError(state.error);
+        }
+      });
+    return settingsChain;
   };
 
-  const initialPolicyPromise = hostSettings.read().then(applySettingsState);
+  const initialPolicyPromise = hostSettings.read().then((state) => applySettingsState(state));
   const unsubscribeSettings = hostSettings.subscribe((state) => {
     void applySettingsState(state);
   });
 
   const ensureReady = async () => {
     await initialPolicyPromise;
+    await settingsChain;
     await service.init();
   };
 
@@ -297,11 +309,15 @@ export default function contribute(server: PluginServerContext) {
     await service.pairing.verifyProof(proof, "desktop.resolve", payload);
     return service.desktopResolver.resolveAction({
       deviceId: proof.deviceId,
+      mode: input.mode,
+      localSession: input.localSession,
+      localTargetCap: input.localTargetCap,
       remoteHostId: input.remoteHostId,
-      remoteHostInstanceId: input.remoteHostInstanceId,
       remoteHostName: input.remoteHostName,
       remotePath: input.remotePath,
+      remoteParentDir: input.remoteParentDir,
       remoteFlavor: input.remoteFlavor,
+      remoteShellFlavor: input.remoteShellFlavor,
       action: input.action,
       preferredMappingId: input.preferredMappingId,
       preferredLocalPath: input.preferredLocalPath,

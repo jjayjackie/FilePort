@@ -47,10 +47,14 @@ export class MountDiscoveryService {
 
   /**
    * Revalidates live mount status directly from the OS mount table (never cached),
-   * verifying exact `expectedMountId` when bound so replacing a mount at the same path
-   * is detected and rejected immediately.
+   * verifying BOTH persistent `expectedMountIdentity` AND ephemeral `expectedLiveInstanceId`
+   * (e.g. Linux kernel mount ID) so unmount/remount swaps at the same path are rejected immediately!
    */
-  async verifyLiveMount(localPrefix: string, expectedMountIdentity?: string | null): Promise<{
+  async verifyLiveMount(
+    localPrefix: string,
+    expectedMountIdentity?: string | null,
+    expectedLiveInstanceId?: string | null,
+  ): Promise<{
     live: boolean;
     mount: DiscoveredMount | null;
     reason: string | null;
@@ -58,31 +62,43 @@ export class MountDiscoveryService {
     const { mounts } = await this.discover(true);
     const normalizedLocal = resolve(localPrefix);
 
+    const matching: DiscoveredMount[] = [];
     for (const mount of mounts) {
       if (!mount.localMountpoint) continue;
       if (expectedMountIdentity && mount.mountId !== expectedMountIdentity) {
+        continue;
+      }
+      if (expectedLiveInstanceId && mount.liveInstanceId && mount.liveInstanceId !== expectedLiveInstanceId) {
         continue;
       }
       if (!mount.localMountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mount.localMountpoint)) {
         continue;
       }
       if (isPathWithin(mount.localMountpoint, normalizedLocal)) {
-        const exists = await stat(normalizedLocal)
-          .then(() => access(normalizedLocal, constants.R_OK).then(() => true, () => false))
-          .catch(() => false);
-        if (!exists) {
-          return { live: false, mount, reason: "Mounted path is currently unreachable or unreadable" };
-        }
-        return { live: true, mount, reason: null };
+        matching.push(mount);
       }
+    }
+
+    // Select the most specific (longest) covering mountpoint.
+    matching.sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0));
+    const best = matching[0];
+    if (best) {
+      const exists = await stat(normalizedLocal)
+        .then(() => access(normalizedLocal, constants.R_OK).then(() => true, () => false))
+        .catch(() => false);
+      if (!exists) {
+        return { live: false, mount: best, reason: "Mounted path is currently unreachable or unreadable" };
+      }
+      return { live: true, mount: best, reason: null };
     }
 
     return {
       live: false,
       mount: null,
-      reason: expectedMountIdentity
-        ? "Expected mount instance is offline or was replaced by a different mount"
-        : "Mapped filesystem mount is not currently mounted on this desktop host",
+      reason:
+        expectedMountIdentity || expectedLiveInstanceId
+          ? "Expected mount instance is offline or was remounted/replaced by a different mount"
+          : "Mapped filesystem mount is not currently mounted on this desktop host",
     };
   }
 }

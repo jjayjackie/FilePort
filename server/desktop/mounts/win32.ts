@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import type { DiscoveredMount, MountProtocol } from "../../../shared/schemas";
 import { sha256Hex } from "../../storage";
@@ -14,7 +15,7 @@ interface SmbMappingRecord {
 /**
  * Parses SSHFS-Win / WinFsp UNC syntax accurately per WinFsp documentation:
  * - `\\sshfs.r\user@host!port\srv\projects` and `\\sshfs.kr\...` are ROOT-RELATIVE (`remotePrefix = "/srv/projects"`).
- * - `\\sshfs\user@host!port\sub` and `\\sshfs.k\...` are HOME-RELATIVE (`remotePrefix = null`, requires explicit mapping because remote `$HOME` is unknown to the Windows mount table).
+ * - `\\sshfs\user@host!port\sub` and `\\sshfs.k\...` are HOME-RELATIVE (`remotePrefix = null`, requires explicit mapping).
  */
 export function parseSshfsWinUnc(remotePath: string): {
   protocol: MountProtocol;
@@ -118,6 +119,7 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
     const identityMaterial = `win32|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
+      liveInstanceId: `win32-smb-${sha256Hex(`${localMountpoint}|${remotePath}|${status}`).slice(0, 16)}`,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,
@@ -151,6 +153,7 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
     const identityMaterial = `win32-netuse|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
+      liveInstanceId: `win32-net-${sha256Hex(`${localMountpoint}|${remotePath}`).slice(0, 16)}`,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,
@@ -169,10 +172,16 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
 }
 
 export async function discoverWindowsMounts(): Promise<DiscoveredMount[]> {
+  const sysRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+  const psExe = join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const netExe = join(sysRoot, "System32", "net.exe");
+
   const psScript = "Get-SmbMapping | Select-Object LocalPath,RemotePath,Status | ConvertTo-Json -Compress";
-  const psOut = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+  const psOut = await execFileAsync(psExe, ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+    cwd: sysRoot,
     timeout: 2500,
     maxBuffer: 256 * 1024,
+    windowsHide: true,
   })
     .then((res) => res.stdout)
     .catch(() => "");
@@ -182,9 +191,11 @@ export async function discoverWindowsMounts(): Promise<DiscoveredMount[]> {
     if (mount.localMountpoint) discovered.set(mount.localMountpoint.toLowerCase(), mount);
   }
 
-  const netOut = await execFileAsync("net.exe", ["use"], {
+  const netOut = await execFileAsync(netExe, ["use"], {
+    cwd: sysRoot,
     timeout: 2500,
     maxBuffer: 256 * 1024,
+    windowsHide: true,
   })
     .then((res) => res.stdout)
     .catch(() => "");

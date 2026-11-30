@@ -13,6 +13,7 @@ import {
   type DesktopLaunchEnvironment,
   type ExecCommand,
 } from "../../server/desktop/launch";
+import { desktopOpen } from "../../shared/contracts";
 import { FilePortService } from "../../server/service";
 
 function makeBoundProof(input: {
@@ -66,6 +67,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
 
   let mountOnline = true;
   let currentMountId = "mnt_build_1";
+  let currentLiveInstanceId = "linux-mnt-101";
   const executedCommands: ExecCommand[] = [];
   const simulatedPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
 
@@ -83,6 +85,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       ? [
           {
             mountId: currentMountId,
+            liveInstanceId: currentLiveInstanceId,
             protocol: "sshfs",
             localMountpoint: localMountDir,
             remoteUri: null,
@@ -285,7 +288,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     assert.equal(openedReveal.launched, true);
     if (simulatedPlatform === "win32") {
       assert.equal(openedReveal.targetLabel, "File Explorer");
-      assert.equal(executedCommands.at(-1)?.command, "explorer.exe");
+      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\explorer\.exe$/i);
       assert.ok(executedCommands.at(-1)?.args[0].startsWith("/select,"));
     } else {
       assert.equal(openedReveal.targetLabel, "Finder");
@@ -299,7 +302,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       /invalid|expired|consumed/i,
     );
 
-    // 6. Remount (changed mountId) BETWEEN resolve and open MUST be rejected at open time!
+    // 6. Remount (changed mountId OR changed ephemeral liveInstanceId) BETWEEN resolve and open MUST be rejected!
     const tokBeforeRemount = await desktopService.desktopResolver.resolveAction({
       deviceId,
       remoteHostId: "srv_remote_ssh",
@@ -312,9 +315,26 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     currentMountId = "mnt_replaced_share_999";
     await assert.rejects(
       () => desktopService.desktopResolver.openAction({ deviceId, actionToken: tokBeforeRemount.actionToken! }),
-      /offline|replaced|mount/i,
+      /offline|replaced|remounted|mount/i,
     );
     currentMountId = "mnt_build_1";
+
+    // Same persistent mountId, DIFFERENT ephemeral liveInstanceId (unmounted & remounted!) MUST ALSO fail!
+    const tokBeforeLiveChange = await desktopService.desktopResolver.resolveAction({
+      deviceId,
+      remoteHostId: "srv_remote_ssh",
+      remoteHostName: "build.example.com",
+      remotePath: `/srv/projects/demo/${hostileName}`,
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(tokBeforeLiveChange.status, "matched");
+    currentLiveInstanceId = "linux-mnt-202";
+    await assert.rejects(
+      () => desktopService.desktopResolver.openAction({ deviceId, actionToken: tokBeforeLiveChange.actionToken! }),
+      /offline|replaced|remounted|mount/i,
+    );
+    currentLiveInstanceId = "linux-mnt-101";
 
     // 7. Native terminal uses saved hostSettings.preferredTerminal ("iTerm" / "wt") automatically!
     const resolvedTerm = await desktopService.desktopResolver.resolveAction({
@@ -331,7 +351,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       actionToken: resolvedTerm.actionToken!,
     });
     if (simulatedPlatform === "win32") {
-      assert.equal(executedCommands.at(-1)?.command, "wt.exe");
+      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\wt\.exe$/i);
       assert.deepEqual(executedCommands.at(-1)?.args, ["new-tab", "-d", "."]);
     } else {
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/open");
@@ -400,10 +420,11 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
       actionToken: sshRes.actionToken!,
       terminalId: simulatedPlatform === "win32" ? "wt" : "Terminal",
     });
-    assert.equal(
-      executedCommands.at(-1)?.command,
-      simulatedPlatform === "win32" ? "wt.exe" : "/usr/bin/osascript",
-    );
+    if (simulatedPlatform === "win32") {
+      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\wt\.exe$/i);
+    } else {
+      assert.equal(executedCommands.at(-1)?.command, "/usr/bin/osascript");
+    }
 
     // 10. Tied mappings return status "ambiguous"
     mountOnline = true;
@@ -469,7 +490,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
   }
 });
 
-test("Windows terminal adapters isolate hostile metacharacters via process cwd (zero PowerShell -Command or wt ; injection)", async () => {
+test("Windows terminal adapters use absolute trusted executables (defeating cwd hijack) and gate POSIX SSH cd by remote shell flavor", async () => {
   const executed: ExecCommand[] = [];
   const hostileWinDir = "C:\\mnt\\o'malley; $(calc.exe) & whoami";
 
@@ -477,52 +498,95 @@ test("Windows terminal adapters isolate hostile metacharacters via process cwd (
     platform: "win32",
     hasGuiSession: () => true,
     isExecutableAvailable: async (bin) => bin === "wt.exe",
+    resolveExecutablePath: async (bin, forbiddenDir) => {
+      // Simulate attacker planting wt.exe inside hostileWinDir — must NEVER be chosen!
+      if (bin === "wt.exe") {
+        assert.equal(forbiddenDir, hostileWinDir);
+        return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+      }
+      return null;
+    },
     exec: async (cmd) => {
       executed.push(cmd);
     },
   };
   await launchNativeTerminalAtDir(wtEnv, hostileWinDir);
   assert.deepEqual(executed[0], {
-    command: "wt.exe",
+    command: "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
     args: ["new-tab", "-d", "."],
     cwd: hostileWinDir,
     detached: true,
   });
 
-  // PowerShell fallback uses `-NoExit` + OS `cwd` with ZERO `-Command` argument!
+  // PowerShell fallback uses absolute System32 path + `-NoExit` + OS `cwd` with ZERO `-Command` argument!
   const psEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
     isExecutableAvailable: async () => false,
+    resolveExecutablePath: async (bin) =>
+      bin === "powershell.exe" ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : null,
     exec: async (cmd) => {
       executed.push(cmd);
     },
   };
   await launchNativeTerminalAtDir(psEnv, hostileWinDir);
   assert.deepEqual(executed[1], {
-    command: "powershell.exe",
+    command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
     args: ["-NoExit"],
     cwd: hostileWinDir,
     detached: true,
   });
 
-  // Windows Terminal SSH escapes `;` -> `\;` so wt.exe's command delimiter cannot split the SSH command!
-  await launchNativeSshTerminal(wtEnv, {
+  // Windows Terminal SSH escapes `;` -> `\;` for POSIX remote shells
+  const wtSshEnv: DesktopLaunchEnvironment = {
+    platform: "win32",
+    hasGuiSession: () => true,
+    isExecutableAvailable: async (bin) => bin === "wt.exe",
+    resolveExecutablePath: async (bin) =>
+      bin === "wt.exe" ? "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe" : null,
+    exec: async (cmd) => {
+      executed.push(cmd);
+    },
+  };
+  await launchNativeSshTerminal(wtSshEnv, {
     host: "build.example.com",
     user: "alice",
     port: 2222,
     remoteDir: "/srv/a; new-tab calc",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
   });
   const sshCmd = executed[2];
-  assert.equal(sshCmd.command, "wt.exe");
+  assert.equal(sshCmd.command, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
   assert.equal(sshCmd.args[0], "new-tab");
   assert.equal(sshCmd.args[1], "--");
   const lastArg = sshCmd.args[sshCmd.args.length - 1];
   assert.ok(lastArg.includes("\\;"), `Expected escaped semicolon in wt.exe SSH arg, got: ${lastArg}`);
+
+  // Non-POSIX remote shells (Windows cmd/PowerShell/unknown) MUST NOT receive POSIX `cd '...' && exec "$SHELL" -l`!
+  const winCmdSsh = buildSshArgv({
+    host: "winbox.internal",
+    user: "admin",
+    remoteDir: "C:\\Users\\admin\\repo",
+    remoteFlavor: "win32",
+    remoteShellFlavor: "cmd",
+  });
+  assert.equal(winCmdSsh.autoCdApplied, false);
+  assert.deepEqual(winCmdSsh.argv, ["ssh", "-t", "admin@winbox.internal"]);
+  assert.equal(winCmdSsh.argv.some((a) => a.includes("$SHELL")), false);
+
+  const psRemoteSsh = buildSshArgv({
+    host: "winbox.internal",
+    remoteDir: "C:\\work",
+    remoteFlavor: "win32",
+    remoteShellFlavor: "powershell",
+  });
+  assert.equal(psRemoteSsh.autoCdApplied, false);
+  assert.deepEqual(psRemoteSsh.argv, ["ssh", "-t", "winbox.internal"]);
 });
 
-test("Linux reveal checks actual on-disk file kind and passes ONLY verified parent directory to xdg-open", async () => {
-  if (process.platform === "win32") return; // POSIX local path test runs on Linux & macOS runners; Windows paths tested above
+test("Linux local_workspace authenticates via RootManager cap, rejects unmapped remote bypass, and bounds long openAction detail", async () => {
+  if (process.platform === "win32") return;
   const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-linux-launch-")));
   const filePath = join(root, "run-me.sh");
   await writeFile(filePath, "#!/bin/sh\necho nope\n", "utf8");
@@ -543,12 +607,34 @@ test("Linux reveal checks actual on-disk file kind and passes ONLY verified pare
 
   try {
     await svc.init();
-    const hostInstanceId = await svc.getHostInstanceId();
+    const openedSession = await svc.openSession("wks_linux");
+    const listed = await svc.fs.listDirectory({
+      session: openedSession.session,
+      dir: openedSession.initialDir.dir,
+      limit: 50,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+    });
+    const runMeEntry = listed.items.find((i) => i.name === "run-me.sh")!;
+
+    // Remote handoff without mapping MUST NOT bypass into local files!
+    const unmapped = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-linux-1",
+      mode: "remote_handoff",
+      remoteHostId: "srv_linux",
+      remotePath: filePath,
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(unmapped.status, "unbound");
+
+    // Authenticated local_workspace uses live session + capability handle!
     const res = await svc.desktopResolver.resolveAction({
       deviceId: "dev-linux-1",
-      remoteHostId: "srv_linux",
-      remoteHostInstanceId: hostInstanceId,
-      remotePath: filePath,
+      mode: "local_workspace",
+      localSession: openedSession.session,
+      localTargetCap: runMeEntry.id,
       remoteFlavor: "posix",
       action: "reveal",
     });
@@ -558,20 +644,19 @@ test("Linux reveal checks actual on-disk file kind and passes ONLY verified pare
       actionToken: res.actionToken!,
     });
     assert.equal(opened.effectiveAction, "open-containing-folder");
-    // Must open the parent directory, NEVER `run-me.sh` itself!
     assert.equal(executed[0].command, "xdg-open");
     assert.deepEqual(executed[0].args, [root]);
 
     // Linux terminal launch uses kitty --directory detached
     const termRes = await svc.desktopResolver.resolveAction({
       deviceId: "dev-linux-1",
-      remoteHostId: "srv_linux",
-      remoteHostInstanceId: hostInstanceId,
-      remotePath: filePath,
+      mode: "local_workspace",
+      localSession: openedSession.session,
+      localTargetCap: runMeEntry.id,
       remoteFlavor: "posix",
       action: "open-native-terminal",
     });
-    await svc.desktopResolver.openAction({
+    const termOpen = await svc.desktopResolver.openAction({
       deviceId: "dev-linux-1",
       actionToken: termRes.actionToken!,
       terminalId: "kitty",
@@ -579,13 +664,144 @@ test("Linux reveal checks actual on-disk file kind and passes ONLY verified pare
     assert.equal(executed[1].command, "kitty");
     assert.deepEqual(executed[1].args, ["--directory", root]);
     assert.equal(executed[1].detached, true);
+    // Validate output strictly against desktopOpen.output schema (detail <= 512 chars!)
+    desktopOpen.output.parse(termOpen);
 
-    const openedSession = await svc.openSession("wks_linux");
+    // Long >600 char nested directory path still passes desktopOpen.output Zod validation!
+    let deepDir = root;
+    for (let i = 0; i < 8; i += 1) {
+      deepDir = join(deepDir, `segment-${String(i).padStart(2, "0")}-${"a".repeat(70)}`);
+    }
+    await mkdir(deepDir, { recursive: true });
+    const deepResolved = await svc.fs.resolvePath(openedSession.session, deepDir);
+    assert.equal(deepResolved.status, "ok");
+    const longRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-linux-1",
+      mode: "local_workspace",
+      localSession: openedSession.session,
+      localTargetCap: deepResolved.directory!.dir,
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(longRes.status, "matched");
+    const longOpened = await svc.desktopResolver.openAction({
+      deviceId: "dev-linux-1",
+      actionToken: longRes.actionToken!,
+    });
+    assert.ok((longOpened.detail?.length ?? 0) <= 512, "openAction detail must be bounded <= 512 chars");
+    desktopOpen.output.parse(longOpened);
+
     const lookup = await svc.journal.lookup(randomUUID());
     assert.equal(lookup, null);
-    assert.ok(openedSession.session);
   } finally {
     await svc.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("pairing v2 serializes concurrent verifyProof + revoke across restart and invalidates legacy v1 stores", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fileport-pair-v2-"));
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+
+  try {
+    // 1. Legacy v1 desktop-pairing.json is explicitly invalidated with legacyRePairRequired: true!
+    const legacyDeviceId = "dev-legacy-v1-001";
+    const legacySecret = randomBytes(32).toString("hex");
+    await writeFile(
+      join(dataDir, "desktop-pairing.json"),
+      JSON.stringify({
+        version: 1,
+        epoch: 3,
+        devices: [
+          {
+            deviceId: legacyDeviceId,
+            deviceLabel: "Old Client",
+            deviceSecret: legacySecret,
+            pairedAt: new Date().toISOString(),
+          },
+        ],
+        recentNonces: [],
+      }),
+      "utf8",
+    );
+
+    const guiEnv: DesktopLaunchEnvironment = {
+      platform: "darwin",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    };
+    const svc1 = new FilePortService({
+      dataDir,
+      resolveWorkspaceDirectory: async () => root,
+      launchEnv: guiEnv,
+    });
+    await svc1.init();
+    const legacyStatus = await svc1.pairing.getStatus(legacyDeviceId);
+    assert.equal(legacyStatus.paired, false);
+    assert.equal(legacyStatus.legacyRePairRequired, true);
+    assert.ok(legacyStatus.epoch > 3);
+
+    // 2. Concurrent pairing challenges write distinct files without clobbering each other!
+    const chA = await svc1.pairing.begin("dev-concurrent-A", "Device A");
+    const chB = await svc1.pairing.begin("dev-concurrent-B", "Device B");
+    assert.notEqual(chA.challengeFilePath, chB.challengeFilePath);
+    const codeA = await readPairingCodeFromFile(chA.challengeFilePath);
+    const codeB = await readPairingCodeFromFile(chB.challengeFilePath);
+    const secretA = randomBytes(32).toString("hex");
+    const secretB = randomBytes(32).toString("hex");
+    const pairedA = await svc1.pairing.finish({
+      challengeId: chA.challengeId,
+      challengeCode: codeA,
+      deviceId: "dev-concurrent-A",
+      deviceLabel: "Device A",
+      deviceSecret: secretA,
+      replaceExisting: false,
+    });
+    await svc1.pairing.finish({
+      challengeId: chB.challengeId,
+      challengeCode: codeB,
+      deviceId: "dev-concurrent-B",
+      deviceLabel: "Device B",
+      deviceSecret: secretB,
+      replaceExisting: false,
+    });
+
+    // 3. Concurrent verifyProof + revoke NEVER resurrects revoked device on restart!
+    const verifyProof = makeBoundProof({
+      deviceId: "dev-concurrent-A",
+      secretHex: secretA,
+      hostInstanceId: pairedA.hostInstanceId,
+      epoch: pairedA.epoch,
+      scope: "mapping.list",
+      requestPayload: {},
+    });
+    const revokeProof = makeBoundProof({
+      deviceId: "dev-concurrent-A",
+      secretHex: secretA,
+      hostInstanceId: pairedA.hostInstanceId,
+      epoch: pairedA.epoch,
+      scope: "desktop.pair.revoke",
+      requestPayload: { deviceId: "dev-concurrent-A" },
+    });
+    await Promise.allSettled([
+      svc1.pairing.verifyProof(verifyProof, "mapping.list", {}),
+      svc1.pairing.revoke({ deviceId: "dev-concurrent-A", proof: revokeProof }),
+    ]);
+    await svc1.dispose();
+
+    // Restart from disk: Device A MUST stay revoked, Device B MUST stay paired!
+    const svc2 = new FilePortService({
+      dataDir,
+      resolveWorkspaceDirectory: async () => root,
+      launchEnv: guiEnv,
+    });
+    await svc2.init();
+    assert.equal((await svc2.pairing.getStatus("dev-concurrent-A")).paired, false);
+    assert.equal((await svc2.pairing.getStatus("dev-concurrent-B")).paired, true);
+    await svc2.dispose();
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

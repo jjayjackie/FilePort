@@ -99,17 +99,21 @@ export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
   const terminals = useTerminals({ hosts: [hostId] });
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
-  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+  const [pendingFocusIds, setPendingFocusIds] = useState<string[]>([]);
   const creatingRef = useRef(false);
 
   useEffect(() => {
-    if (!pendingFocusId) return;
-    const match = terminals.find((ref) => ref.id === pendingFocusId);
-    if (match) {
-      setPendingFocusId(null);
-      paseo.terminals.ref(match).focus();
-    }
-  }, [paseo, pendingFocusId, terminals]);
+    if (pendingFocusIds.length === 0) return;
+    const matched = pendingFocusIds
+      .map((id) => terminals.find((ref) => ref.id === id))
+      .filter((ref): ref is (typeof terminals)[number] => Boolean(ref));
+    if (matched.length === 0) return;
+    const matchedIds = new Set(matched.map((ref) => ref.id));
+    setPendingFocusIds((prev) => prev.filter((id) => !matchedIds.has(id)));
+    // Focus the most recently requested arrived terminal cleanly.
+    const latest = matched[matched.length - 1];
+    paseo.terminals.ref(latest).focus();
+  }, [paseo, pendingFocusIds, terminals]);
 
   return useCallback(
     async (cwd: string) => {
@@ -119,10 +123,9 @@ export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
         const handle = await paseo.terminals.create({ workspaceId, cwd });
         const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
         if (immediate) {
-          setPendingFocusId(null);
           paseo.terminals.ref(immediate).focus();
         } else {
-          setPendingFocusId(handle.id);
+          setPendingFocusIds((prev) => (prev.includes(handle.id) ? prev : [...prev, handle.id]));
         }
       } finally {
         creatingRef.current = false;
@@ -517,13 +520,15 @@ export function TransferQueueModal({
                             compact
                             onPress={() => item.conflict?.resolve("skip")}
                           />
-                          <Button
-                            theme={theme}
-                            label={t("transfer.keepBoth")}
-                            compact
-                            variant="primary"
-                            onPress={() => item.conflict?.resolve("keepBoth")}
-                          />
+                          {item.conflict.canKeepBoth ? (
+                            <Button
+                              theme={theme}
+                              label={t("transfer.keepBoth")}
+                              compact
+                              variant="primary"
+                              onPress={() => item.conflict?.resolve("keepBoth")}
+                            />
+                          ) : null}
                           {item.conflict.canReplace ? (
                             <Button
                               theme={theme}

@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LayoutChangeEvent, Pressable, Text, View } from "react-native";
 import {
   desktopOpen,
+  desktopPairStatus,
   desktopResolve,
   dirList,
   dirParent,
@@ -38,6 +39,7 @@ import {
   encodeRelativePathForMarkdown,
   escapeMarkdownLinkLabel,
   formatByteSize,
+  isSafeSshHost,
 } from "../shared/frames";
 import {
   DEFAULT_PANEL_TAB_STATE,
@@ -45,8 +47,10 @@ import {
   PanelTabStateSchema,
   type DesktopActionKind,
   type DirectoryContext,
+  type EntryKind,
   type FileEntry,
   type HostCapabilities,
+  type LinkTargetKind,
   type RootGrant,
   type RootMode,
   type SearchHit,
@@ -74,12 +78,14 @@ import {
   attachTreeKeyboardHandler,
   createDesktopProof,
   dispatchDesktopHandoff,
+  getOrCreateDeviceId,
   hasLocalDesktopReceiver,
   isWebPlatform,
   pickLocalFiles,
   readPairedCredential,
   readStoredJson,
   storePendingHandoffRequest,
+  updatePairedEpoch,
   writeStoredJson,
   type DroppedUploadItem,
 } from "./web";
@@ -124,6 +130,14 @@ function formatShortDate(iso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function entryKindLabelKey(kind: EntryKind): `entryKind.${EntryKind}` {
+  return `entryKind.${kind}`;
+}
+
+function linkKindLabelKey(kind: LinkTargetKind): `linkKind.${LinkTargetKind}` {
+  return `linkKind.${kind}`;
+}
+
 function TreeRow({
   entry,
   selected,
@@ -132,6 +146,7 @@ function TreeRow({
   showColumns,
   theme,
   menuButtonLabel,
+  linkKindLabel,
   onSelect,
   onActivate,
   onOpenMenu,
@@ -144,6 +159,7 @@ function TreeRow({
   showColumns: boolean;
   theme: PluginWorkspacePanelProps["theme"];
   menuButtonLabel: string;
+  linkKindLabel?: string;
   onSelect(): void;
   onActivate(): void;
   onOpenMenu(): void;
@@ -214,7 +230,7 @@ function TreeRow({
         {entry.kind === "link" && entry.linkTargetKind ? (
           <Badge
             theme={theme}
-            label={entry.linkTargetKind}
+            label={linkKindLabel ?? entry.linkTargetKind}
             tone={entry.linkTargetKind === "broken" || entry.linkTargetKind === "loop" ? "danger" : "neutral"}
           />
         ) : null}
@@ -285,14 +301,22 @@ export function FilePortPanel({
   const callJobCancel = useRpc(jobCancel);
   const callDesktopResolve = useRpc(desktopResolve);
   const callDesktopOpen = useRpc(desktopOpen);
+  const callDesktopPairStatus = useRpc(desktopPairStatus);
+
+  // Extract primitive device preferences so React effects NEVER depend on the fresh `useSettings()` object!
+  const prefsReady = devicePrefs.status === "ready";
+  const prefShowHidden = prefsReady ? devicePrefs.values.showHiddenFiles : false;
+  const prefSortField: SortField = prefsReady ? devicePrefs.values.sortField : "name";
+  const prefSortDirection: SortDirection = prefsReady ? devicePrefs.values.sortDirection : "asc";
+  const prefRememberRecents = prefsReady ? devicePrefs.values.rememberRecentPaths : false;
+  const prefSameWindowHandoff = prefsReady ? devicePrefs.values.enableSameWindowHandoff === true : false;
+  const prefShowPreviewWide = !prefsReady || devicePrefs.values.showPreviewPaneOnWide;
+  const preferredDesktopHostId = prefsReady ? devicePrefs.values.preferredDesktopHostId.trim() : "";
 
   // Layout measurement (panel width can be narrow 240pt even in wide desktop window)
   const [panelWidth, setPanelWidth] = useState(320);
   const showColumns = !layout.compact && panelWidth >= 600;
-  const showInspector =
-    !layout.compact &&
-    panelWidth >= 840 &&
-    (devicePrefs.status !== "ready" || devicePrefs.values.showPreviewPaneOnWide);
+  const showInspector = !layout.compact && panelWidth >= 840 && prefShowPreviewWide;
 
   // Session & directory state
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -310,6 +334,7 @@ export function FilePortPanel({
   const activeSessionRef = useRef<string | null>(null);
   const loadGenRef = useRef(0);
   const currentDirPathRef = useRef<string | null>(null);
+  const currentDirCapRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -322,27 +347,28 @@ export function FilePortPanel({
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
 
-  // View preferences (synced cleanly once devicePrefs becomes ready, respecting tab overrides)
+  // View preferences (synced cleanly once devicePrefs becomes ready, respecting explicit tab overrides)
   const [showHidden, setShowHidden] = useState(tabState.showHidden ?? false);
   const [sortField, setSortField] = useState<SortField>(tabState.sortField ?? "name");
   const [sortDirection, setSortDirection] = useState<SortDirection>(tabState.sortDirection ?? "asc");
-  const appliedDeviceDefaultsRef = useRef(false);
-  const userToggledViewRef = useRef(false);
+  const userToggledViewRef = useRef(
+    tabState.showHidden !== undefined || tabState.sortField !== undefined || tabState.sortDirection !== undefined,
+  );
 
   useEffect(() => {
-    if (devicePrefs.status !== "ready" || appliedDeviceDefaultsRef.current || userToggledViewRef.current) return;
-    appliedDeviceDefaultsRef.current = true;
-    if (tabState.showHidden === undefined) setShowHidden(devicePrefs.values.showHiddenFiles);
-    if (tabState.sortField === undefined) setSortField(devicePrefs.values.sortField);
-    if (tabState.sortDirection === undefined) setSortDirection(devicePrefs.values.sortDirection);
-  }, [devicePrefs, tabState.showHidden, tabState.sortDirection, tabState.sortField]);
+    if (!prefsReady || userToggledViewRef.current) return;
+    setShowHidden(prefShowHidden);
+    setSortField(prefSortField);
+    setSortDirection(prefSortDirection);
+  }, [prefShowHidden, prefSortDirection, prefSortField, prefsReady]);
 
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
 
-  // Selection, actual parent directory (supports recursive search hits!), & inspector preview
+  // Selection, actual parent directory & cap (supports recursive search hits!), & inspector preview
   const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(null);
   const [selectedParentPath, setSelectedParentPath] = useState<string | null>(null);
+  const [selectedParentCap, setSelectedParentCap] = useState<string | null>(null);
   const [selectedStat, setSelectedStat] = useState<{
     workspaceRelativePath: string | null;
     canOpenInPaseo: boolean;
@@ -371,13 +397,14 @@ export function FilePortPanel({
   const [renameDialog, setRenameDialog] = useState<FileEntry | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
   const [transfersOpen, setTransfersOpen] = useState(false);
+  const [manualLocatorModal, setManualLocatorModal] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [hoveredDropDir, setHoveredDropDir] = useState<DropTargetDir | null>(null);
   const hoveredDropDirRef = useRef<DropTargetDir | null>(null);
   const [recentPaths, setRecentPaths] = useState<string[]>([]);
 
-  // Recursive search state (with pagination and automatic cancellation on close/unmount)
+  // Recursive search state (with pagination guard and automatic cancellation on close/unmount)
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchJobId, setSearchJobId] = useState<string | null>(null);
@@ -389,37 +416,39 @@ export function FilePortPanel({
     truncated: boolean;
   }>({ running: false, scanned: 0, truncated: false });
   const activeSearchJobRef = useRef<{ session: string; jobId: string } | null>(null);
+  const searchGenRef = useRef(0);
+  const searchPaginatedRef = useRef(false);
 
   const containerRef = useRef<unknown>(null);
 
   const recordRecentPath = useCallback(
     (dirPath: string) => {
       // Fail closed: ONLY record recent paths once device settings affirmatively allow it!
-      if (devicePrefs.status !== "ready" || !devicePrefs.values.rememberRecentPaths) return;
+      if (!prefsReady || !prefRememberRecents) return;
       const key = `recents:${host.id}`;
       const existing = readStoredJson<string[]>(key) ?? [];
       const next = [dirPath, ...existing.filter((p) => p !== dirPath)].slice(0, 12);
       writeStoredJson(key, next);
       setRecentPaths(next);
     },
-    [devicePrefs, host.id],
+    [host.id, prefRememberRecents, prefsReady],
   );
 
-  // Load recent paths when modal opens and preference allows it.
+  // Load recent paths when modal opens (depends ONLY on primitives — NEVER `devicePrefs` object!).
   useEffect(() => {
     if (!rootsMenuOpen) return;
-    if (devicePrefs.status === "ready" && devicePrefs.values.rememberRecentPaths) {
+    if (prefsReady && prefRememberRecents) {
       setRecentPaths(readStoredJson<string[]>(`recents:${host.id}`) ?? []);
     } else {
       setRecentPaths([]);
     }
-  }, [devicePrefs, host.id, rootsMenuOpen]);
+  }, [host.id, prefRememberRecents, prefsReady, rootsMenuOpen]);
 
   const loadDirectory = useCallback(
     async (
       sess: string,
       dirCap: string,
-      options: { pushHistory?: boolean; cursor?: string; append?: boolean } = {},
+      options: { pushHistory?: boolean; cursor?: string; append?: boolean; bypassCache?: boolean } = {},
     ) => {
       const gen = ++loadGenRef.current;
       setLoading(true);
@@ -434,6 +463,7 @@ export function FilePortPanel({
           sort: sortField,
           direction: sortDirection,
           filter: filterText.trim() || undefined,
+          bypassCache: options.bypassCache,
         });
         // Reject out-of-order or stale-session responses!
         if (!mountedRef.current || gen !== loadGenRef.current || sess !== activeSessionRef.current) {
@@ -441,27 +471,36 @@ export function FilePortPanel({
         }
         const prevDirPath = currentDirPathRef.current;
         currentDirPathRef.current = res.directory.displayPath;
+        currentDirCapRef.current = res.directory.dir;
         setCurrentDir(res.directory);
         setEntries((prev) => (options.append ? [...prev, ...res.items] : res.items));
         setNextCursor(res.nextCursor);
 
         if (!options.append) {
-          // Clear or rebind selection to the fresh listing entry so handles/revisions never go stale!
           setSelectedEntry((prevSel) => {
             if (!prevSel || prevDirPath !== res.directory.displayPath) return null;
             return res.items.find((item) => item.displayPath === prevSel.displayPath) ?? null;
           });
           setSelectedParentPath(res.directory.displayPath);
+          setSelectedParentCap(res.directory.dir);
         }
 
         recordRecentPath(res.directory.displayPath);
-        setTabState({
-          version: 1,
-          currentPath: res.directory.displayPath,
-          showHidden,
-          sortField,
-          sortDirection,
-        });
+        // Persist ONLY explicit user view overrides into tabState so global device preference updates still apply!
+        setTabState(
+          userToggledViewRef.current
+            ? {
+                version: 1,
+                currentPath: res.directory.displayPath,
+                showHidden,
+                sortField,
+                sortDirection,
+              }
+            : {
+                version: 1,
+                currentPath: res.directory.displayPath,
+              },
+        );
         if (options.pushHistory !== false) {
           setHistory((prev) => {
             const trimmed = prev.slice(0, historyIndex + 1);
@@ -588,7 +627,7 @@ export function FilePortPanel({
 
   const refreshCurrent = useCallback(() => {
     if (!sessionId || !currentDir) return;
-    void loadDirectory(sessionId, currentDir.dir, { pushHistory: false });
+    void loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
   }, [currentDir, loadDirectory, sessionId]);
 
   const handleGoUp = useCallback(async () => {
@@ -666,23 +705,36 @@ export function FilePortPanel({
   const handleUploadItems = useCallback(
     (dropped: DroppedUploadItem[], targetCap?: string, targetPath?: string) => {
       if (!sessionId || !currentDir || dropped.length === 0) return;
+      const originSession = sessionId;
+      const originDirCap = currentDir.dir;
       const destCap = targetCap ?? currentDir.dir;
       const destPath = targetPath ?? currentDir.displayPath;
       void queue.enqueueDroppedItems({
         rpc: transferRpc,
-        session: sessionId,
+        session: originSession,
         targetDirCap: destCap,
         targetDisplayPath: destPath,
         dropped,
-        onDirectoryMutated: refreshCurrent,
+        onDirectoryMutated: () => {
+          // Guard against refreshing after switching sessions or navigating to a different folder!
+          if (
+            mountedRef.current &&
+            activeSessionRef.current === originSession &&
+            currentDirCapRef.current === originDirCap
+          ) {
+            void loadDirectory(originSession, originDirCap, { pushHistory: false, bypassCache: true });
+          }
+        },
       });
     },
-    [currentDir, queue, refreshCurrent, sessionId, transferRpc],
+    [currentDir, loadDirectory, queue, sessionId, transferRpc],
   );
 
-  // Attach Desktop drag-and-drop & paste target to panel root (targets hovered dir or currentDir, NEVER unrelated selection).
+  // Attach Desktop drag-and-drop & paste target to panel root.
+  // `getDropTarget` captures hovered folder SYNCHRONOUSLY inside onDrop BEFORE drag/hover state clears!
   useEffect(() => {
-    return attachDropAndPasteTarget(containerRef.current, {
+    return attachDropAndPasteTarget<DropTargetDir>(containerRef.current, {
+      getDropTarget: () => hoveredDropDirRef.current,
       onDragActiveChange: (active) => {
         setDragActive(active);
         if (!active) {
@@ -691,7 +743,6 @@ export function FilePortPanel({
         }
       },
       onDropItems: (result) => {
-        const dropTarget = hoveredDropDirRef.current;
         hoveredDropDirRef.current = null;
         setHoveredDropDir(null);
         if (result.skippedCount > 0) {
@@ -700,61 +751,99 @@ export function FilePortPanel({
         if (result.items.length > 0) {
           handleUploadItems(
             result.items,
-            dropTarget?.id ?? currentDir?.dir,
-            dropTarget?.displayPath ?? currentDir?.displayPath,
+            result.target?.id ?? currentDir?.dir,
+            result.target?.displayPath ?? currentDir?.displayPath,
           );
         }
       },
     });
   }, [currentDir?.dir, currentDir?.displayPath, handleUploadItems, t, toast]);
 
-  const preferredDesktopHostId =
-    devicePrefs.status === "ready" ? devicePrefs.values.preferredDesktopHostId.trim() : "";
   const isBrowsingPreferredDesktop = Boolean(preferredDesktopHostId && host.id === preferredDesktopHostId);
+
+  const refreshLocalPairingEpoch = useCallback(async (): Promise<boolean> => {
+    try {
+      const status = await callDesktopPairStatus({ deviceId: getOrCreateDeviceId() });
+      if (status.paired) {
+        updatePairedEpoch(host.id, status.hostInstanceId, status.epoch);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [callDesktopPairStatus, host.id]);
 
   // Execute desktop action (Reveal in Finder/Explorer or Open Native/SSH Terminal)
   const triggerDesktopAction = useCallback(
     async (entry: FileEntry | null, action: DesktopActionKind) => {
       const targetPath = entry?.displayPath ?? currentDir?.displayPath;
+      const targetCap = entry?.id ?? currentDir?.dir;
       const entryKind = entry?.kind ?? "directory";
+      const parentDirPath =
+        entry?.kind === "directory"
+          ? entry.displayPath
+          : (selectedParentPath ?? currentDir?.displayPath ?? undefined);
       if (!targetPath) return;
 
       // Require explicit desktop selection — NEVER default to remote host R!
-      if (devicePrefs.status !== "ready" || !devicePrefs.values.preferredDesktopHostId.trim()) {
+      if (!prefsReady || !preferredDesktopHostId) {
         toast.show(t("connections.selectDesktopFirst"), { variant: "warning" });
         return;
       }
-      const preferredDesktop = devicePrefs.values.preferredDesktopHostId.trim();
-      const allowSameWindow = devicePrefs.values.enableSameWindowHandoff === true;
 
       // Case A: Browsing the explicitly configured & paired local desktop daemon directly.
-      if (host.id === preferredDesktop) {
+      // Authenticates via L's active `(localSession, localTargetCap)` — NEVER caller-supplied hostInstanceId!
+      if (host.id === preferredDesktopHostId) {
+        if (!sessionId || !targetCap) return;
         if (!readPairedCredential(host.id)) {
           toast.show(t("connections.pairMissing"), { variant: "warning" });
           openScreen({ screenId: "connections" });
           return;
         }
         const resolvePayload = {
-          remoteHostId: host.id,
-          remoteHostInstanceId: capabilities?.hostInstanceId,
-          remoteHostName: capabilities?.hostname ?? host.label,
-          remotePath: targetPath,
+          mode: "local_workspace" as const,
+          localSession: sessionId,
+          localTargetCap: targetCap,
           remoteFlavor: capabilities?.pathFlavor ?? "posix",
           action,
         };
-        const proof = createDesktopProof(host.id, "desktop.resolve", resolvePayload);
-        if (!proof) {
-          toast.show(t("connections.pairMissing"), { variant: "warning" });
-          openScreen({ screenId: "connections" });
-          return;
-        }
+        const runResolve = async () => {
+          const proof = createDesktopProof(host.id, "desktop.resolve", resolvePayload);
+          if (!proof) throw new Error(t("connections.pairMissing"));
+          return callDesktopResolve({ proof, ...resolvePayload });
+        };
         try {
-          const resolved = await callDesktopResolve({ proof, ...resolvePayload });
+          let resolved;
+          try {
+            resolved = await runResolve();
+          } catch (firstErr) {
+            const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+            if (msg.includes("epoch is stale") && (await refreshLocalPairingEpoch())) {
+              resolved = await runResolve();
+            } else {
+              throw firstErr;
+            }
+          }
           if (resolved.status === "matched" && resolved.actionToken) {
-            const openPayload = { actionToken: resolved.actionToken };
-            const openProof = createDesktopProof(host.id, "desktop.open", openPayload);
-            if (!openProof) return;
-            const opened = await callDesktopOpen({ proof: openProof, actionToken: resolved.actionToken });
+            const token = resolved.actionToken;
+            const runOpen = async () => {
+              const openPayload = { actionToken: token };
+              const openProof = createDesktopProof(host.id, "desktop.open", openPayload);
+              if (!openProof) throw new Error(t("connections.pairMissing"));
+              return callDesktopOpen({ proof: openProof, actionToken: token });
+            };
+            let opened;
+            try {
+              opened = await runOpen();
+            } catch (openErr) {
+              const msg = openErr instanceof Error ? openErr.message : String(openErr);
+              if (msg.includes("epoch is stale") && (await refreshLocalPairingEpoch())) {
+                opened = await runOpen();
+              } else {
+                throw openErr;
+              }
+            }
             toast.show(`${opened.targetLabel}: ${opened.detail ?? targetPath}`, { variant: "success" });
             return;
           }
@@ -766,57 +855,132 @@ export function FilePortPanel({
       }
 
       // Case B: Remote SSH host -> create expiring single-use handoff request targeting L.
+      const remoteFlavor = capabilities?.pathFlavor ?? "posix";
+      const remoteShellFlavor = remoteFlavor === "posix" ? ("posix" as const) : ("unknown" as const);
       const req = storePendingHandoffRequest({
-        desktopHostId: preferredDesktop,
+        desktopHostId: preferredDesktopHostId,
         remoteHostId: host.id,
-        remoteHostInstanceId: capabilities?.hostInstanceId,
         remoteHostName: capabilities?.hostname ?? host.label,
         remotePath: targetPath,
-        remoteFlavor: capabilities?.pathFlavor ?? "posix",
+        remoteParentDir: parentDirPath,
+        remoteFlavor,
+        remoteShellFlavor,
         entryKind,
         action,
       });
 
-      if (allowSameWindow && hasLocalDesktopReceiver(preferredDesktop)) {
+      if (prefSameWindowHandoff && hasLocalDesktopReceiver(preferredDesktopHostId)) {
         const outcome = await dispatchDesktopHandoff(req);
         if (outcome.accepted && outcome.status === "prompted") {
-          // L's own receiver opened L's Connections confirmation screen (NEVER auto-launched!).
           toast.show(t("connections.handoffQueued"), { variant: "info" });
           return;
         }
       }
 
-      // Fallback when L has no active same-window receiver: copy locator JSON so user can paste on L.
+      // Fallback when L has no active same-window receiver: copy locator JSON; if clipboard fails, show copyable modal!
       const locator = JSON.stringify({
         remoteHostId: req.remoteHostId,
-        remoteHostInstanceId: req.remoteHostInstanceId,
         remoteHostName: req.remoteHostName,
         remotePath: req.remotePath,
+        remoteParentDir: req.remoteParentDir,
         remoteFlavor: req.remoteFlavor,
+        remoteShellFlavor: req.remoteShellFlavor,
         entryKind: req.entryKind,
         action: req.action,
       });
-      await copyText(locator).catch(() => {});
-      toast.show(t("connections.handoffQueued"), { variant: "info" });
+      try {
+        await copyText(locator);
+        toast.show(t("connections.handoffQueued"), { variant: "info" });
+      } catch {
+        setManualLocatorModal(locator);
+      }
     },
     [
       callDesktopOpen,
       callDesktopResolve,
-      capabilities?.hostInstanceId,
       capabilities?.hostname,
       capabilities?.pathFlavor,
+      currentDir?.dir,
       currentDir?.displayPath,
-      devicePrefs,
       host.id,
       host.label,
       openScreen,
+      prefSameWindowHandoff,
+      preferredDesktopHostId,
+      prefsReady,
+      refreshLocalPairingEpoch,
+      selectedParentPath,
+      sessionId,
+      t,
+      toast,
+    ],
+  );
+
+  // Route "Bind local mount…" to the local desktop host L (never opening R's own Connections screen as L!).
+  const triggerBindLocalMount = useCallback(
+    async (remoteTargetPath: string) => {
+      const remoteFlavor = capabilities?.pathFlavor ?? "posix";
+      if (!preferredDesktopHostId || host.id === preferredDesktopHostId) {
+        openScreen({
+          screenId: "connections",
+          params: {
+            bindHostId: host.id,
+            bindHostLabel: host.label,
+            bindRemotePath: remoteTargetPath,
+            bindRemoteFlavor: remoteFlavor,
+          },
+        });
+        return;
+      }
+      const req = storePendingHandoffRequest({
+        desktopHostId: preferredDesktopHostId,
+        remoteHostId: host.id,
+        remoteHostName: capabilities?.hostname ?? host.label,
+        remotePath: remoteTargetPath,
+        remoteParentDir: remoteTargetPath,
+        remoteFlavor,
+        remoteShellFlavor: remoteFlavor === "posix" ? "posix" : "unknown",
+        entryKind: "directory",
+        action: "reveal",
+        bindOnly: true,
+      });
+      if (prefSameWindowHandoff && hasLocalDesktopReceiver(preferredDesktopHostId)) {
+        const outcome = await dispatchDesktopHandoff(req);
+        if (outcome.accepted && outcome.status === "prompted") {
+          toast.show(t("connections.handoffQueued"), { variant: "info" });
+          return;
+        }
+      }
+      const locator = JSON.stringify({
+        remoteHostId: req.remoteHostId,
+        remoteHostName: req.remoteHostName,
+        remotePath: req.remotePath,
+        remoteFlavor: req.remoteFlavor,
+        entryKind: "directory",
+        action: "reveal",
+      });
+      try {
+        await copyText(locator);
+        toast.show(t("connections.handoffQueued"), { variant: "info" });
+      } catch {
+        setManualLocatorModal(locator);
+      }
+    },
+    [
+      capabilities?.hostname,
+      capabilities?.pathFlavor,
+      host.id,
+      host.label,
+      openScreen,
+      prefSameWindowHandoff,
+      preferredDesktopHostId,
       t,
       toast,
     ],
   );
 
   const handleActivateEntry = useCallback(
-    async (entry: FileEntry, parentDisplayPath?: string) => {
+    async (entry: FileEntry, parentDisplayPath?: string, parentCap?: string) => {
       if (!sessionId) return;
       if (entry.kind === "directory" || (entry.kind === "link" && entry.linkTargetKind === "directory")) {
         setSearchOpen(false);
@@ -837,6 +1001,7 @@ export function FilePortPanel({
       }
       setSelectedEntry(entry);
       setSelectedParentPath(parentDisplayPath ?? currentDir?.displayPath ?? null);
+      setSelectedParentCap(parentCap ?? currentDir?.dir ?? null);
       if (!showInspector) {
         setPreviewModalOpen(true);
       }
@@ -844,6 +1009,7 @@ export function FilePortPanel({
     [
       callEntryStat,
       capabilities?.allowWiderRootGrants,
+      currentDir?.dir,
       currentDir?.displayPath,
       loadDirectory,
       sessionId,
@@ -1055,6 +1221,8 @@ export function FilePortPanel({
   const handleStartSearch = async () => {
     if (!sessionId || !currentDir || !searchQuery.trim()) return;
     cancelActiveSearch();
+    searchGenRef.current += 1;
+    searchPaginatedRef.current = false;
     try {
       const { jobId } = await callSearchStart({
         session: sessionId,
@@ -1075,14 +1243,22 @@ export function FilePortPanel({
 
   const handleLoadMoreSearchHits = async () => {
     if (!sessionId || !searchJobId || !searchNextCursor) return;
+    const gen = searchGenRef.current;
+    const activeJob = searchJobId;
+    searchPaginatedRef.current = true;
     try {
       const st = await callJobStatus({
         session: sessionId,
-        jobId: searchJobId,
+        jobId: activeJob,
         cursor: searchNextCursor,
         limit: 200,
       });
-      setSearchHits((prev) => [...prev, ...(st.searchHits ?? [])]);
+      if (gen !== searchGenRef.current || activeJob !== searchJobId) return;
+      setSearchHits((prev) => {
+        const seen = new Set(prev.map((h) => h.entry.id));
+        const extra = (st.searchHits ?? []).filter((h) => !seen.has(h.entry.id));
+        return [...prev, ...extra];
+      });
       setSearchNextCursor(st.nextCursor ?? null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -1092,13 +1268,16 @@ export function FilePortPanel({
   useEffect(() => {
     if (!sessionId || !searchJobId) return;
     let active = true;
+    const gen = searchGenRef.current;
     const poll = async () => {
       while (active) {
         try {
           const st = await callJobStatus({ session: sessionId, jobId: searchJobId, limit: 200 });
-          if (!active) return;
-          setSearchHits(st.searchHits ?? []);
-          setSearchNextCursor(st.nextCursor ?? null);
+          if (!active || gen !== searchGenRef.current) return;
+          if (!searchPaginatedRef.current) {
+            setSearchHits(st.searchHits ?? []);
+            setSearchNextCursor(st.nextCursor ?? null);
+          }
           setSearchMeta({
             running: st.status === "running",
             scanned: st.scannedCount,
@@ -1131,18 +1310,38 @@ export function FilePortPanel({
     };
   }, [callJobStatus, searchJobId, sessionId, t, toast]);
 
-  // Tree keyboard navigation (only intercepts Cmd/Ctrl+V when internal clipboard is non-empty!)
+  // Tree keyboard navigation (operates on visible search hits while search is active, or current directory entries!)
   useEffect(() => {
+    const showingSearch = Boolean(searchOpen && searchJobId);
     return attachTreeKeyboardHandler(containerRef.current, {
       onMove: (delta) => {
+        if (showingSearch) {
+          if (searchHits.length === 0) return;
+          const idx = selectedEntry ? searchHits.findIndex((h) => h.entry.id === selectedEntry.id) : -1;
+          const nextIdx = Math.max(0, Math.min(searchHits.length - 1, idx + delta));
+          const hit = searchHits[nextIdx];
+          if (hit) {
+            setSelectedEntry(hit.entry);
+            setSelectedParentPath(hit.parentDisplayPath);
+            setSelectedParentCap(hit.parentCap);
+          }
+          return;
+        }
         if (entries.length === 0) return;
         const idx = selectedEntry ? entries.findIndex((e) => e.id === selectedEntry.id) : -1;
         const nextIdx = Math.max(0, Math.min(entries.length - 1, idx + delta));
         setSelectedEntry(entries[nextIdx] ?? null);
         setSelectedParentPath(currentDir?.displayPath ?? null);
+        setSelectedParentCap(currentDir?.dir ?? null);
       },
       onEnter: () => {
-        if (selectedEntry) void handleActivateEntry(selectedEntry);
+        if (!selectedEntry) return;
+        if (showingSearch) {
+          const hit = searchHits.find((h) => h.entry.id === selectedEntry.id);
+          void handleActivateEntry(selectedEntry, hit?.parentDisplayPath, hit?.parentCap);
+        } else {
+          void handleActivateEntry(selectedEntry);
+        }
       },
       onParent: () => void handleGoUp(),
       onRename: () => {
@@ -1172,7 +1371,8 @@ export function FilePortPanel({
       },
       hasInternalClipboard: () => Boolean(clipboard && clipboard.entries.length > 0),
       onPaste: () => {
-        if (currentDir) void handlePasteClipboard(currentDir.dir);
+        const destCap = showingSearch ? selectedParentCap ?? currentDir?.dir : currentDir?.dir;
+        if (destCap) void handlePasteClipboard(destCap);
       },
       onCopyPath: () => {
         const pathToCopy = selectedEntry?.displayPath ?? currentDir?.displayPath;
@@ -1196,7 +1396,11 @@ export function FilePortPanel({
     handlePasteClipboard,
     handleTrashEntries,
     host.id,
+    searchHits,
+    searchJobId,
+    searchOpen,
     selectedEntry,
+    selectedParentCap,
     t,
     toast,
   ]);
@@ -1218,7 +1422,9 @@ export function FilePortPanel({
   const buildEntryMenuItems = useCallback(
     (target: FileEntry | null): ActionMenuItem[] => {
       const dirForOps =
-        target && target.kind === "directory" ? target.id : (currentDir?.dir ?? "");
+        target && target.kind === "directory"
+          ? target.id
+          : (selectedParentCap ?? currentDir?.dir ?? "");
       const dirPathForOps =
         target && target.kind === "directory"
           ? target.displayPath
@@ -1393,6 +1599,17 @@ export function FilePortPanel({
           onPress: () => void copyText(wsRel).then(() => toast.show(t("common.copied"), { variant: "success" })),
         });
       }
+      if (absPath && capabilities?.pathFlavor === "posix" && capabilities.hostname && isSafeSshHost(capabilities.hostname)) {
+        const cleanPath = absPath.startsWith("/") ? absPath : `/${absPath}`;
+        const sshUri = `sftp://${capabilities.hostname}${cleanPath}`;
+        items.push({
+          id: "copy-ssh-uri",
+          group: "paths",
+          label: t("menu.copySshUri"),
+          icon: "Globe",
+          onPress: () => void copyText(sshUri).then(() => toast.show(t("common.copied"), { variant: "success" })),
+        });
+      }
       if (absPath) {
         items.push({
           id: "copy-remote-locator",
@@ -1402,14 +1619,16 @@ export function FilePortPanel({
           onPress: () => {
             const locator = JSON.stringify({
               remoteHostId: host.id,
-              remoteHostInstanceId: capabilities?.hostInstanceId,
               remoteHostName: capabilities?.hostname ?? host.label,
               remotePath: absPath,
+              remoteParentDir: dirPathForOps || undefined,
               remoteFlavor: capabilities?.pathFlavor ?? "posix",
               entryKind: target?.kind ?? "directory",
               action: "reveal",
             });
-            void copyText(locator).then(() => toast.show(t("common.copied"), { variant: "success" }));
+            void copyText(locator)
+              .then(() => toast.show(t("common.copied"), { variant: "success" }))
+              .catch(() => setManualLocatorModal(locator));
           },
         });
       }
@@ -1418,13 +1637,12 @@ export function FilePortPanel({
         group: "paths",
         label: t("menu.bindLocalMount"),
         icon: "HardDrive",
-        onPress: () => openScreen({ screenId: "connections" }),
+        onPress: () => void triggerBindLocalMount(dirPathForOps || absPath || "/"),
       });
 
       return items;
     },
     [
-      capabilities?.hostInstanceId,
       capabilities?.hostname,
       capabilities?.pathFlavor,
       clipboard,
@@ -1438,11 +1656,12 @@ export function FilePortPanel({
       host.id,
       host.label,
       openPaseoTerminal,
-      openScreen,
       revealMenuLabel,
+      selectedParentCap,
       selectedParentPath,
       t,
       toast,
+      triggerBindLocalMount,
       triggerDesktopAction,
     ],
   );
@@ -1742,12 +1961,13 @@ export function FilePortPanel({
               keyExtractor={(hit) => hit.entry.id}
               renderItem={({ item: hit }) => (
                 <Pressable
-                  onPress={() => void handleActivateEntry(hit.entry, hit.parentDisplayPath)}
+                  onPress={() => void handleActivateEntry(hit.entry, hit.parentDisplayPath, hit.parentCap)}
                   style={{
                     paddingHorizontal: 10,
                     paddingVertical: 6,
                     borderBottomWidth: 1,
                     borderBottomColor: c.border,
+                    backgroundColor: selectedEntry?.id === hit.entry.id ? c.surface2 : "transparent",
                     gap: 2,
                   }}
                 >
@@ -1823,9 +2043,11 @@ export function FilePortPanel({
                     showColumns={showColumns}
                     theme={theme}
                     menuButtonLabel={`${t("menu.title")}: ${item.name}`}
+                    linkKindLabel={item.linkTargetKind ? t(linkKindLabelKey(item.linkTargetKind)) : undefined}
                     onSelect={() => {
                       setSelectedEntry(item);
                       setSelectedParentPath(currentDir?.displayPath ?? null);
+                      setSelectedParentCap(currentDir?.dir ?? null);
                     }}
                     onActivate={() => void handleActivateEntry(item)}
                     onOpenMenu={() => {
@@ -1902,8 +2124,8 @@ export function FilePortPanel({
                   <Divider theme={theme} />
                   <View style={{ gap: 4 }}>
                     <Text style={tx.muted}>
-                      {t("preview.kind")}: {selectedEntry.kind}
-                      {selectedEntry.linkTargetKind ? ` → ${selectedEntry.linkTargetKind}` : ""}
+                      {t("preview.kind")}: {t(entryKindLabelKey(selectedEntry.kind))}
+                      {selectedEntry.linkTargetKind ? ` → ${t(linkKindLabelKey(selectedEntry.linkTargetKind))}` : ""}
                     </Text>
                     <Text style={tx.monoMuted}>
                       {t("preview.size")}: {formatByteSize(selectedEntry.size)}
@@ -2295,7 +2517,7 @@ export function FilePortPanel({
               ))}
 
               {/* Consent-aware Recent Directories */}
-              {devicePrefs.status === "ready" && devicePrefs.values.rememberRecentPaths ? (
+              {prefsReady && prefRememberRecents ? (
                 <>
                   <Divider theme={theme} />
                   <Text style={tx.microLabel}>{t("nav.recent")}</Text>
@@ -2433,6 +2655,40 @@ export function FilePortPanel({
         onClearDone={() => queue.clearCompleted()}
         onClose={() => setTransfersOpen(false)}
       />
+
+      {/* Manual locator copy fallback when browser clipboard is unavailable */}
+      <Modal
+        title={t("connections.manualCopyLocatorTitle")}
+        open={Boolean(manualLocatorModal)}
+        onOpenChange={(open) => !open && setManualLocatorModal(null)}
+      >
+        <Modal.Content>
+          <View style={{ gap: 10 }}>
+            <Text style={tx.muted}>{t("connections.manualCopyLocatorHint")}</Text>
+            <View
+              style={{
+                borderWidth: 1,
+                borderColor: c.border,
+                borderRadius: 5,
+                padding: 8,
+                backgroundColor: c.surface0,
+              }}
+            >
+              <Text selectable style={[tx.mono, { fontSize: 11 }]}>
+                {manualLocatorModal ?? ""}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <Button
+                theme={theme}
+                label={t("dialogs.close")}
+                variant="primary"
+                onPress={() => setManualLocatorModal(null)}
+              />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

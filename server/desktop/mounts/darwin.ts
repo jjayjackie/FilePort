@@ -5,11 +5,19 @@ import { sha256Hex } from "../../storage";
 
 const execFileAsync = promisify(execFile);
 
+function safeDecode(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Pure parser for macOS `/sbin/mount` lines:
  *   `<source> on <mountpoint> (<fstype>, opt1, opt2, ...)`
  * Drops all mount options, strips SMB credentials, flags Fuse-T/loopback mounts for explicit
- * mapping, and hashes the full endpoint tuple into `mountId`.
+ * mapping, hashes the full endpoint tuple into `mountId`, and records `liveInstanceId`.
  */
 export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
@@ -73,6 +81,7 @@ export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
     const identityMaterial = `darwin|${fsType}|${mountpoint}|${remoteUser ?? ""}|${remoteHost ?? ""}|${remotePort ?? ""}|${remotePrefix ?? ""}`;
     mounts.push({
       mountId: sha256Hex(identityMaterial).slice(0, 32),
+      liveInstanceId: `darwin-${sha256Hex(line).slice(0, 16)}`,
       protocol,
       localMountpoint: mountpoint,
       remoteUri: null,
@@ -122,9 +131,9 @@ function parseMacSmbSource(source: string): {
   const userPart = atIdx >= 0 ? authority.slice(0, atIdx).split(":")[0] : null;
   const host = hostPort.replace(/:\d+$/, "").replace(/^\[|\]$/g, "") || null;
   return {
-    user: userPart ? decodeURIComponent(userPart) : null,
+    user: userPart ? safeDecode(userPart) : null,
     host,
-    remotePrefix: decodeURIComponent(sharePath || "/"),
+    remotePrefix: safeDecode(sharePath || "/") ?? "/",
   };
 }
 

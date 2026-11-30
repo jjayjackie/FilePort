@@ -54,6 +54,7 @@ export interface TransferRpcBindings {
 export interface TransferConflictPrompt {
   code: MutationConflict["code"];
   message: string;
+  canKeepBoth: boolean;
   canReplace: boolean;
   existingEntry?: FileEntry;
   parentCap: string;
@@ -104,6 +105,11 @@ function canOfferReplace(conflict?: MutationConflict): boolean {
   if (conflict.code !== "exists" && conflict.code !== "revision_mismatch") return false;
   const existing = conflict.existingEntry;
   return Boolean(existing && existing.kind === "file" && existing.writable);
+}
+
+function canOfferKeepBoth(conflict?: MutationConflict): boolean {
+  if (!conflict) return true;
+  return conflict.code !== "boundary_denied" && conflict.code !== "protected_path";
 }
 
 /**
@@ -351,6 +357,7 @@ export class TransferQueue {
     const prompt: TransferConflictPrompt = {
       code: conflict?.code ?? "exists",
       message: conflict?.message ?? `Conflict on ${task.item.name}`,
+      canKeepBoth: canOfferKeepBoth(conflict),
       canReplace: canOfferReplace(conflict),
       existingEntry: conflict?.existingEntry,
       parentCap: task.parentCap,
@@ -367,6 +374,12 @@ export class TransferQueue {
         }
         if (choice === "skip") {
           task.item.phase = "skipped";
+          this.emit();
+          return;
+        }
+        if (choice === "keepBoth" && !prompt.canKeepBoth) {
+          task.item.phase = "failed";
+          task.item.error = "Keeping a duplicate copy is not permitted for this conflict target";
           this.emit();
           return;
         }
@@ -553,7 +566,7 @@ export class TransferQueue {
         return;
       }
 
-      if (finishReceipt.status === "failed") {
+      if (finishReceipt.status === "failed" || finishReceipt.status === "indeterminate") {
         task.item.phase = "failed";
         task.item.error = finishReceipt.message ?? "Upload failed";
         this.emit();

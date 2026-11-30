@@ -15,10 +15,11 @@ import type {
   HostSettings,
   MountMapping,
   PlatformFlavor,
+  RemoteShellFlavor,
 } from "../../shared/schemas";
 import { entryKindFromStats } from "../filesystem";
-import { isPathWithin } from "../roots";
-import { randomCap } from "../storage";
+import { isPathWithin, type RootManager } from "../roots";
+import { randomCap, safeTruncate } from "../storage";
 import {
   buildSshArgv,
   type DesktopLaunchEnvironment,
@@ -35,26 +36,40 @@ interface PendingDesktopAction {
   token: string;
   deviceId: string;
   effectiveAction: DesktopActionKind;
-  isSameHostLocal: boolean;
+  mode: "local_workspace" | "remote_handoff";
+  localSession: string | null;
+  localTargetCap: string | null;
   mappingId: string | null;
   mappingRevision: string | null;
   expectedMountId: string | null;
+  expectedLiveInstanceId: string | null;
+  containmentRoots: string[];
   localMountpoint: string | null;
   localPath: string | null;
   remoteUri: string | null;
   verifiedEntryKind: EntryKind;
-  sshTarget: { host: string; user?: string | null; port?: number | null; remoteDir: string } | null;
+  sshTarget: {
+    host: string;
+    user?: string | null;
+    port?: number | null;
+    remoteDir: string;
+    remoteFlavor: PlatformFlavor;
+    remoteShellFlavor: RemoteShellFlavor;
+  } | null;
   expiresAtMs: number;
 }
 
 const ACTION_TOKEN_TTL_MS = 60_000;
 
 /**
- * Resolves a remote (or local) path against explicit desktop mappings and verified automatic
- * network mounts, issuing single-use expiring action tokens for `desktop.open`.
- * - Derives same-host identity strictly from L's own `hostInstanceId` (never caller-supplied labels/IDs).
- * - Verifies canonical containment inside the live mountpoint and reads actual `lstat` kind on disk.
- * - Revalidates live mount identity, mapping revision, and canonical containment IMMEDIATELY at `openAction`.
+ * Resolves a local workspace handle OR remote handoff path against explicit desktop mappings
+ * and verified unambiguous automatic mounts, issuing single-use expiring action tokens for `desktop.open`.
+ * - NEVER trusts caller-supplied `remoteHostInstanceId` to bypass mount checks!
+ *   Same-host `mode: "local_workspace"` strictly authenticates `(localSession, localTargetCap)`
+ *   against L's own `RootManager` both at resolve AND at open!
+ * - Enforces canonical containment inside BOTH the OS mountpoint AND the configured `mapping.localPrefix`.
+ * - Binds BOTH persistent `mountId` AND ephemeral `liveInstanceId` (e.g. Linux kernel mount ID).
+ * - Bounds `sshCommandPreview` (<= 1024) and `openAction.detail` (<= 512) so long paths never fail output validation.
  */
 export class DesktopActionResolver {
   private readonly pendingTokens = new Map<string, PendingDesktopAction>();
@@ -63,7 +78,7 @@ export class DesktopActionResolver {
     private readonly discovery: MountDiscoveryService,
     private readonly mappingStore: MountMappingStore,
     private readonly launchEnv: DesktopLaunchEnvironment,
-    private readonly getHostInstanceId: () => Promise<string>,
+    private readonly roots: RootManager,
     private readonly getHostSettings: () => HostSettings,
   ) {}
 
@@ -71,10 +86,10 @@ export class DesktopActionResolver {
     return this.launchEnv.platform === "win32" ? "win32" : "posix";
   }
 
-  /** Verifies that `candidatePath` exists, is readable, and canonically resides beneath `mountRoot` (if mounted). */
+  /** Verifies that `candidatePath` exists, is readable, and canonically resides beneath EVERY required root. */
   private async inspectAndContainLocalTarget(
     candidatePath: string,
-    mountRoot: string | null,
+    containmentRoots: string[],
   ): Promise<{ ok: true; canonicalPath: string; actualKind: EntryKind } | { ok: false; reason: string }> {
     if (this.localFlavor() === "win32" && isUnsafeWindowsNamespace(candidatePath)) {
       return { ok: false, reason: "Unsafe Windows device path rejected" };
@@ -88,12 +103,12 @@ export class DesktopActionResolver {
     if (!canonicalTarget) {
       return { ok: false, reason: "Resolved target path cannot be canonically resolved (broken link or unreachable)" };
     }
-    if (mountRoot) {
-      const canonicalMount = await realpath(mountRoot).catch(() => null);
-      if (!canonicalMount || !isPathWithin(canonicalMount, canonicalTarget, this.launchEnv.platform)) {
+    for (const root of containmentRoots) {
+      const canonicalRoot = await realpath(root).catch(() => null);
+      if (!canonicalRoot || !isPathWithin(canonicalRoot, canonicalTarget, this.launchEnv.platform)) {
         return {
           ok: false,
-          reason: "Target symlink or path resolves outside the verified local mountpoint",
+          reason: "Target symlink or path resolves outside the verified local mount or mapped prefix",
         };
       }
     }
@@ -113,18 +128,22 @@ export class DesktopActionResolver {
 
   async resolveAction(input: {
     deviceId: string;
-    remoteHostId: string;
-    remoteHostInstanceId?: string;
+    mode?: "local_workspace" | "remote_handoff";
+    localSession?: string;
+    localTargetCap?: string;
+    remoteHostId?: string;
     remoteHostName?: string;
-    remotePath: string;
+    remotePath?: string;
+    remoteParentDir?: string;
     remoteFlavor: PlatformFlavor;
+    remoteShellFlavor?: RemoteShellFlavor;
     action: DesktopActionKind;
     preferredMappingId?: string;
     preferredLocalPath?: string;
   }): Promise<DesktopResolveResult> {
     this.pruneTokens();
     const availableTerminals = await detectAvailableTerminals(this.launchEnv);
-    const localHostInstanceId = await this.getHostInstanceId();
+    const mode = input.mode ?? "remote_handoff";
 
     if (!this.launchEnv.hasGuiSession()) {
       return {
@@ -141,24 +160,45 @@ export class DesktopActionResolver {
       };
     }
 
-    if (!isAbsolutePathForFlavor(input.remotePath, input.remoteFlavor)) {
-      return {
-        status: "unavailable",
-        requestedAction: input.action,
-        effectiveAction: null,
-        resolvedLocalPath: null,
-        sshCommandPreview: null,
-        actionToken: null,
-        expiresAt: null,
-        reason: "Target path must be a valid absolute path",
-        candidates: [],
-        availableTerminals,
-      };
-    }
+    // Case 1: Authenticated same-host local workspace (server-verified via L's RootManager session + handle!).
+    if (mode === "local_workspace") {
+      if (!input.localSession || !input.localTargetCap) {
+        return {
+          status: "unavailable",
+          requestedAction: input.action,
+          effectiveAction: null,
+          resolvedLocalPath: null,
+          sshCommandPreview: null,
+          actionToken: null,
+          expiresAt: null,
+          reason: "Local desktop action requires an active session and authorized capability handle",
+          candidates: [],
+          availableTerminals,
+        };
+      }
+      let authorizedPath: string;
+      let authorizingRootPath: string;
+      try {
+        const { session, handle, root } = this.roots.requireHandle(input.localSession, input.localTargetCap);
+        await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
+        authorizedPath = handle.canonicalPath;
+        authorizingRootPath = root.canonicalPath;
+      } catch (error) {
+        return {
+          status: "unavailable",
+          requestedAction: input.action,
+          effectiveAction: null,
+          resolvedLocalPath: null,
+          sshCommandPreview: null,
+          actionToken: null,
+          expiresAt: null,
+          reason: error instanceof Error ? error.message : "Local workspace handle is invalid or unauthorized",
+          candidates: [],
+          availableTerminals,
+        };
+      }
 
-    // Case 1: Authenticated same-host local workspace (server-verified via L's own hostInstanceId!).
-    if (input.remoteHostInstanceId && input.remoteHostInstanceId === localHostInstanceId) {
-      const check = await this.inspectAndContainLocalTarget(input.remotePath, null);
+      const check = await this.inspectAndContainLocalTarget(authorizedPath, [authorizingRootPath]);
       if (!check.ok) {
         return {
           status: "unavailable",
@@ -173,9 +213,9 @@ export class DesktopActionResolver {
           availableTerminals,
         };
       }
+
       const effectiveAction: DesktopActionKind =
         input.action === "open-ssh-terminal" ? "open-native-terminal" : input.action;
-      // Compute target directory AFTER normalizing effectiveAction so files NEVER become terminal cwd!
       const finalPath =
         effectiveAction === "open-native-terminal" && check.actualKind !== "directory"
           ? dirname(check.canonicalPath)
@@ -186,10 +226,14 @@ export class DesktopActionResolver {
         deviceId: input.deviceId,
         requestedAction: input.action,
         effectiveAction,
-        isSameHostLocal: true,
+        mode: "local_workspace",
+        localSession: input.localSession,
+        localTargetCap: input.localTargetCap,
         mappingId: null,
         mappingRevision: null,
         expectedMountId: null,
+        expectedLiveInstanceId: null,
+        containmentRoots: [authorizingRootPath],
         localMountpoint: null,
         localPath: finalPath,
         remoteUri: null,
@@ -198,14 +242,32 @@ export class DesktopActionResolver {
       });
     }
 
+    if (!input.remoteHostId || !input.remotePath || !isAbsolutePathForFlavor(input.remotePath, input.remoteFlavor)) {
+      return {
+        status: "unavailable",
+        requestedAction: input.action,
+        effectiveAction: null,
+        resolvedLocalPath: null,
+        sshCommandPreview: null,
+        actionToken: null,
+        expiresAt: null,
+        reason: "Remote host ID and valid absolute target path are required",
+        candidates: [],
+        availableTerminals,
+      };
+    }
+
+    const remoteHostId = input.remoteHostId;
+    const remotePath = input.remotePath;
+
     // Case 2: Remote host -> match explicit enabled mappings first (longest whole-segment prefix).
     const { revision: mappingRevision, mappings } = await this.mappingStore.list();
-    const enabledForHost = mappings.filter((m) => m.enabled && m.remoteHostId === input.remoteHostId);
+    const enabledForHost = mappings.filter((m) => m.enabled && m.remoteHostId === remoteHostId);
 
     const matchedMappings: Array<{ mapping: MountMapping; localPath: string; depth: number }> = [];
     for (const mapping of enabledForHost) {
       if (input.preferredMappingId && mapping.id !== input.preferredMappingId) continue;
-      const match = matchRemotePrefix(mapping.remotePrefix, input.remotePath, input.remoteFlavor, this.localFlavor());
+      const match = matchRemotePrefix(mapping.remotePrefix, remotePath, input.remoteFlavor, this.localFlavor());
       if (!match.matched) continue;
       const localPath = join(mapping.localPrefix, ...match.relativeSegments);
       matchedMappings.push({ mapping, localPath, depth: match.prefixDepth });
@@ -256,25 +318,40 @@ export class DesktopActionResolver {
             availableTerminals,
           };
         }
-        // Check live mount if present to distinguish file vs directory, else use remote flavor parent cleanly.
         const liveStat = await lstat(chosen.localPath).catch(() => null);
-        const remoteDir =
-          liveStat && !liveStat.isDirectory()
-            ? dirnameForFlavor(input.remotePath, input.remoteFlavor)
-            : input.remotePath;
+        let remoteDir: string;
+        if (liveStat) {
+          remoteDir = liveStat.isDirectory()
+            ? remotePath
+            : dirnameForFlavor(remotePath, input.remoteFlavor);
+        } else if (input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)) {
+          remoteDir = input.remoteParentDir;
+        } else {
+          remoteDir = remotePath;
+        }
+        const shellFlavor: RemoteShellFlavor =
+          input.remoteShellFlavor ??
+          chosen.mapping.remoteShellFlavor ??
+          (input.remoteFlavor === "posix" ? "posix" : "unknown");
         const { displayPreview } = buildSshArgv({
           host: chosen.mapping.sshHost,
           user: chosen.mapping.sshUser,
           port: chosen.mapping.sshPort,
           remoteDir,
+          remoteFlavor: input.remoteFlavor,
+          remoteShellFlavor: shellFlavor,
         });
         const issued = this.createToken({
           deviceId: input.deviceId,
           effectiveAction: "open-ssh-terminal",
-          isSameHostLocal: false,
+          mode: "remote_handoff",
+          localSession: null,
+          localTargetCap: null,
           mappingId: chosen.mapping.id,
           mappingRevision,
           expectedMountId: null,
+          expectedLiveInstanceId: null,
+          containmentRoots: [],
           localMountpoint: null,
           localPath: null,
           remoteUri: null,
@@ -284,6 +361,8 @@ export class DesktopActionResolver {
             user: chosen.mapping.sshUser,
             port: chosen.mapping.sshPort,
             remoteDir,
+            remoteFlavor: input.remoteFlavor,
+            remoteShellFlavor: shellFlavor,
           },
         });
         return {
@@ -317,7 +396,9 @@ export class DesktopActionResolver {
         };
       }
 
-      const check = await this.inspectAndContainLocalTarget(chosen.localPath, liveCheck.mount.localMountpoint);
+      // Contain canonically beneath BOTH the OS mountpoint AND the configured mapping.localPrefix!
+      const containmentRoots = [liveCheck.mount.localMountpoint, chosen.mapping.localPrefix];
+      const check = await this.inspectAndContainLocalTarget(chosen.localPath, containmentRoots);
       if (!check.ok) {
         return {
           status: "unavailable",
@@ -343,10 +424,14 @@ export class DesktopActionResolver {
         deviceId: input.deviceId,
         requestedAction: input.action,
         effectiveAction: input.action,
-        isSameHostLocal: false,
+        mode: "remote_handoff",
+        localSession: null,
+        localTargetCap: null,
         mappingId: chosen.mapping.id,
         mappingRevision,
         expectedMountId: liveCheck.mount.mountId,
+        expectedLiveInstanceId: liveCheck.mount.liveInstanceId ?? null,
+        containmentRoots,
         localMountpoint: liveCheck.mount.localMountpoint,
         localPath: targetPath,
         remoteUri: null,
@@ -355,11 +440,12 @@ export class DesktopActionResolver {
       });
     }
 
-    // Case 3: Automatic discovery match (fresh OS scan, ONLY mounts with verified remote host & !requiresExplicitMapping).
+    // Case 3: Automatic discovery match (fresh OS scan, ONLY unambiguous verified mounts with !requiresExplicitMapping).
     const { mounts } = await this.discovery.discover(true);
     const autoMatches: Array<{
       candidate: DesktopCandidate;
       mountId: string;
+      liveInstanceId: string | null;
       localMountpoint: string | null;
       remoteUri: string | null;
       supportsPosixCwd: boolean;
@@ -368,10 +454,12 @@ export class DesktopActionResolver {
     const expectedHost = input.remoteHostName?.trim().toLowerCase() ?? "";
 
     if (expectedHost && input.action !== "open-ssh-terminal") {
-      for (const mount of mounts) {
-        if (mount.requiresExplicitMapping || !mount.remoteHost || !mount.remotePrefix) continue;
-        if (mount.remoteHost.toLowerCase() !== expectedHost) continue;
-        const match = matchRemotePrefix(mount.remotePrefix, input.remotePath, input.remoteFlavor, this.localFlavor());
+      // Collect ALL mounts referencing this hostname so distinct user/port mounts force disambiguation!
+      const hostMounts = mounts.filter(
+        (m) => !m.requiresExplicitMapping && m.remoteHost && m.remoteHost.toLowerCase() === expectedHost && m.remotePrefix,
+      );
+      for (const mount of hostMounts) {
+        const match = matchRemotePrefix(mount.remotePrefix!, remotePath, input.remoteFlavor, this.localFlavor());
         if (!match.matched) continue;
 
         if (mount.localMountpoint) {
@@ -379,12 +467,13 @@ export class DesktopActionResolver {
           autoMatches.push({
             candidate: {
               source: "auto-mount",
-              label: `${mount.protocol.toUpperCase()} · ${mount.localMountpoint}`,
+              label: `${mount.protocol.toUpperCase()} · ${mount.remoteUser ? `${mount.remoteUser}@` : ""}${mount.localMountpoint}`,
               localPath,
               protocol: mount.protocol,
               mappingId: null,
             },
             mountId: mount.mountId,
+            liveInstanceId: mount.liveInstanceId ?? null,
             localMountpoint: mount.localMountpoint,
             remoteUri: null,
             supportsPosixCwd: mount.supportsPosixCwd,
@@ -404,6 +493,7 @@ export class DesktopActionResolver {
               mappingId: null,
             },
             mountId: mount.mountId,
+            liveInstanceId: mount.liveInstanceId ?? null,
             localMountpoint: null,
             remoteUri: uriTarget,
             supportsPosixCwd: false,
@@ -414,10 +504,8 @@ export class DesktopActionResolver {
     }
 
     if (autoMatches.length > 0) {
-      autoMatches.sort((a, b) => b.depth - a.depth);
-      const topDepth = autoMatches[0].depth;
-      const tied = autoMatches.filter((m) => m.depth === topDepth);
-      if (tied.length > 1 && !input.preferredLocalPath) {
+      // Never auto-select silently when multiple automatic mounts match the same remote host!
+      if (autoMatches.length > 1 && !input.preferredLocalPath) {
         return {
           status: "ambiguous",
           requestedAction: input.action,
@@ -426,14 +514,15 @@ export class DesktopActionResolver {
           sshCommandPreview: null,
           actionToken: null,
           expiresAt: null,
-          reason: "Multiple automatic mounts match this remote path; select one or save an explicit mapping",
-          candidates: tied.map((t) => t.candidate),
+          reason: "Multiple automatic mounts match this remote host/path; select one or save an explicit mapping",
+          candidates: autoMatches.map((t) => t.candidate),
           availableTerminals,
         };
       }
+      autoMatches.sort((a, b) => b.depth - a.depth);
       const chosen =
-        (input.preferredLocalPath ? tied.find((t) => t.candidate.localPath === input.preferredLocalPath) : null) ??
-        tied[0];
+        (input.preferredLocalPath ? autoMatches.find((t) => t.candidate.localPath === input.preferredLocalPath) : null) ??
+        autoMatches[0];
 
       if (input.action === "open-native-terminal" && (!chosen.supportsPosixCwd || !chosen.localMountpoint)) {
         return {
@@ -451,7 +540,7 @@ export class DesktopActionResolver {
       }
 
       if (chosen.localMountpoint) {
-        const check = await this.inspectAndContainLocalTarget(chosen.candidate.localPath, chosen.localMountpoint);
+        const check = await this.inspectAndContainLocalTarget(chosen.candidate.localPath, [chosen.localMountpoint]);
         if (!check.ok) {
           return {
             status: "unavailable",
@@ -475,10 +564,14 @@ export class DesktopActionResolver {
           deviceId: input.deviceId,
           requestedAction: input.action,
           effectiveAction: input.action,
-          isSameHostLocal: false,
+          mode: "remote_handoff",
+          localSession: null,
+          localTargetCap: null,
           mappingId: null,
           mappingRevision: null,
           expectedMountId: chosen.mountId,
+          expectedLiveInstanceId: chosen.liveInstanceId,
+          containmentRoots: [chosen.localMountpoint],
           localMountpoint: chosen.localMountpoint,
           localPath: targetPath,
           remoteUri: null,
@@ -492,10 +585,14 @@ export class DesktopActionResolver {
         deviceId: input.deviceId,
         requestedAction: input.action,
         effectiveAction: "reveal",
-        isSameHostLocal: false,
+        mode: "remote_handoff",
+        localSession: null,
+        localTargetCap: null,
         mappingId: null,
         mappingRevision: null,
         expectedMountId: chosen.mountId,
+        expectedLiveInstanceId: chosen.liveInstanceId,
+        containmentRoots: [],
         localMountpoint: null,
         localPath: null,
         remoteUri: chosen.remoteUri,
@@ -541,6 +638,15 @@ export class DesktopActionResolver {
 
     const effectiveTerminal = input.terminalId?.trim() || this.getHostSettings().preferredTerminal || "auto";
 
+    // Revalidate local workspace handle authorization IMMEDIATELY before launch!
+    if (pending.mode === "local_workspace") {
+      if (!pending.localSession || !pending.localTargetCap) {
+        throw new Error("Local desktop action token missing workspace authorization");
+      }
+      const { session, handle } = this.roots.requireHandle(pending.localSession, pending.localTargetCap);
+      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
+    }
+
     // Revalidate mapping revision and enabled state IMMEDIATELY before launch!
     if (pending.mappingId && pending.mappingRevision) {
       const current = await this.mappingStore.list();
@@ -553,27 +659,33 @@ export class DesktopActionResolver {
       }
     }
 
-    // Revalidate live mount instance identity & canonical target containment IMMEDIATELY before launch!
+    // Revalidate BOTH persistent mountId AND ephemeral liveInstanceId IMMEDIATELY before launch!
     if (pending.expectedMountId) {
       if (pending.localMountpoint) {
-        const live = await this.discovery.verifyLiveMount(pending.localMountpoint, pending.expectedMountId);
+        const live = await this.discovery.verifyLiveMount(
+          pending.localMountpoint,
+          pending.expectedMountId,
+          pending.expectedLiveInstanceId,
+        );
         if (!live.live) {
-          throw new Error(live.reason ?? "Mounted filesystem went offline or changed before launch");
+          throw new Error(live.reason ?? "Mounted filesystem went offline or was remounted before launch");
         }
       } else {
         const { mounts } = await this.discovery.discover(true);
-        if (!mounts.some((m) => m.mountId === pending.expectedMountId)) {
-          throw new Error("GVFS mount is no longer active");
+        const match = mounts.find(
+          (m) =>
+            m.mountId === pending.expectedMountId &&
+            (!pending.expectedLiveInstanceId || !m.liveInstanceId || m.liveInstanceId === pending.expectedLiveInstanceId),
+        );
+        if (!match) {
+          throw new Error("GVFS mount is no longer active or was remounted");
         }
       }
     }
 
     let verifiedKind = pending.verifiedEntryKind;
     if (pending.localPath) {
-      const recheck = await this.inspectAndContainLocalTarget(
-        pending.localPath,
-        pending.isSameHostLocal ? null : pending.localMountpoint,
-      );
+      const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
       if (!recheck.ok) {
         throw new Error(recheck.reason);
       }
@@ -586,11 +698,12 @@ export class DesktopActionResolver {
         { localPath: pending.localPath, remoteUri: pending.remoteUri },
         verifiedKind,
       );
+      const rawDetail = pending.localPath ?? pending.remoteUri;
       return {
         launched: true,
         effectiveAction: res.effectiveAction,
         targetLabel: res.targetLabel,
-        detail: pending.localPath ?? pending.remoteUri ?? undefined,
+        detail: rawDetail ? safeTruncate(rawDetail, 512) : undefined,
       };
     }
 
@@ -603,7 +716,7 @@ export class DesktopActionResolver {
         launched: true,
         effectiveAction: "open-native-terminal",
         targetLabel: res.targetLabel,
-        detail: pending.localPath,
+        detail: safeTruncate(pending.localPath, 512),
       };
     }
 
@@ -614,7 +727,7 @@ export class DesktopActionResolver {
         launched: true,
         effectiveAction: "open-ssh-terminal",
         targetLabel: res.targetLabel,
-        detail: res.preview,
+        detail: safeTruncate(res.preview, 512),
       };
     }
 
@@ -625,10 +738,14 @@ export class DesktopActionResolver {
     deviceId: string;
     requestedAction: DesktopActionKind;
     effectiveAction: DesktopActionKind;
-    isSameHostLocal: boolean;
+    mode: "local_workspace" | "remote_handoff";
+    localSession: string | null;
+    localTargetCap: string | null;
     mappingId: string | null;
     mappingRevision: string | null;
     expectedMountId: string | null;
+    expectedLiveInstanceId: string | null;
+    containmentRoots: string[];
     localMountpoint: string | null;
     localPath: string | null;
     remoteUri: string | null;
@@ -638,10 +755,14 @@ export class DesktopActionResolver {
     const issued = this.createToken({
       deviceId: input.deviceId,
       effectiveAction: input.effectiveAction,
-      isSameHostLocal: input.isSameHostLocal,
+      mode: input.mode,
+      localSession: input.localSession,
+      localTargetCap: input.localTargetCap,
       mappingId: input.mappingId,
       mappingRevision: input.mappingRevision,
       expectedMountId: input.expectedMountId,
+      expectedLiveInstanceId: input.expectedLiveInstanceId,
+      containmentRoots: input.containmentRoots,
       localMountpoint: input.localMountpoint,
       localPath: input.localPath,
       remoteUri: input.remoteUri,

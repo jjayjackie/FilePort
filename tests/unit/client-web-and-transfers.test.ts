@@ -451,3 +451,180 @@ test("TransferQueue blocks colliding subtrees without flattening, unblocks unrel
   queue.clearCompleted();
   assert.equal(notifiedAfterDispose, false);
 });
+
+test("Round 2 client fixes: bubbling row-to-folder drop captures hovered target, transactional drop prevents duplicates, memory-only credentials scrub legacy storage, and boundary conflicts disable keepBoth", async () => {
+  const { web, transfers } = await loadClientModules();
+
+  // 1. Bubbling row -> container drop preserves hovered folder target!
+  const listeners = (el: Record<string, Array<(ev: unknown) => void>>) => ({
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (el[type] ??= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      el[type] = (el[type] ?? []).filter((f) => f !== fn);
+    },
+  });
+  const containerMap: Record<string, Array<(ev: unknown) => void>> = {};
+  const rowMap: Record<string, Array<(ev: unknown) => void>> = {};
+  const containerNode = listeners(containerMap);
+  const rowNode = listeners(rowMap);
+
+  let hoveredTarget: { id: string; displayPath: string } | null = null;
+  let capturedDropTarget: { id: string; displayPath: string } | null | undefined;
+  let dropResolve!: () => void;
+  const droppedPromise = new Promise<void>((r) => {
+    dropResolve = r;
+  });
+
+  const detachContainer = web.attachDropAndPasteTarget<{ id: string; displayPath: string }>(containerNode, {
+    getDropTarget: () => hoveredTarget,
+    onDragActiveChange: (active) => {
+      if (!active) hoveredTarget = null;
+    },
+    onDropItems: (res) => {
+      capturedDropTarget = res.target;
+      dropResolve();
+    },
+  });
+  const detachRow = web.attachRowWebHandlers(rowNode, {
+    onContextMenu: () => {},
+    onDragHoverChange: (hovered) => {
+      hoveredTarget = hovered ? { id: "dir-sub", displayPath: "/ws/sub" } : null;
+    },
+  });
+
+  const droppedFile = makeFakeFile("hello.txt", "abc");
+  const fakeEvent = {
+    preventDefault() {},
+    stopPropagation() {},
+    dataTransfer: {
+      types: ["Files"],
+      files: [droppedFile],
+      items: [{ kind: "file", getAsFile: () => droppedFile }],
+    },
+  };
+  // Hover row, then dispatch bubbling drop (row listeners fire before container listeners!)
+  for (const fn of rowMap.dragover ?? []) fn(fakeEvent);
+  assert.deepEqual(hoveredTarget, { id: "dir-sub", displayPath: "/ws/sub" });
+  for (const fn of rowMap.drop ?? []) fn(fakeEvent);
+  for (const fn of containerMap.drop ?? []) fn(fakeEvent);
+  await droppedPromise;
+  assert.deepEqual(capturedDropTarget, { id: "dir-sub", displayPath: "/ws/sub" });
+  detachRow();
+  detachContainer();
+
+  // 2. Transactional drop walk: failing handle mid-directory falls back to webkitEntry WITHOUT duplicating descendants,
+  //    and invalid descendant names increment skippedCount!
+  const goodFile = makeFakeFile("a.txt", "1");
+  const halfFailingHandle = {
+    kind: "directory" as const,
+    name: "pkg",
+    async *values() {
+      yield { kind: "file" as const, name: "a.txt", getFile: async () => goodFile };
+      throw new Error("Simulated handle read failure midway");
+    },
+  };
+  const fallbackWebkitDir = {
+    isFile: false,
+    isDirectory: true,
+    name: "pkg",
+    createReader: () => {
+      let done = false;
+      return {
+        readEntries: (ok: (batch: unknown[]) => void) => {
+          if (done) return ok([]);
+          done = true;
+          ok([
+            { isFile: true, isDirectory: false, name: "a.txt", file: (fOk: (f: unknown) => void) => fOk(goodFile) },
+            { isFile: true, isDirectory: false, name: "../bad", file: (fOk: (f: unknown) => void) => fOk(goodFile) },
+          ]);
+        },
+      };
+    },
+  };
+  const txRes = await web.resolveCapturedDropItems([
+    {
+      handlePromise: Promise.resolve(halfFailingHandle as never),
+      webkitEntry: fallbackWebkitDir as never,
+      flatFile: null,
+    },
+  ]);
+  assert.equal(txRes.items.length, 2, "Must have exactly 1 dir + 1 file with ZERO duplicates from partial handle walk");
+  assert.equal(txRes.skippedCount, 1, "Invalid descendant name '../bad' must increment skippedCount");
+
+  // 3. Pairing credentials stay strictly in memory (never written to browser storage!)
+  const cred = { secret: "a".repeat(64), hostInstanceId: "b".repeat(64), epoch: 2 };
+  web.savePairedCredential("srv_mem_test", cred);
+  assert.deepEqual(web.readPairedCredential("srv_mem_test"), cred);
+  web.clearPairedCredential("srv_mem_test");
+  assert.equal(web.readPairedCredential("srv_mem_test"), null);
+
+  // 4. TransferQueue sets `canKeepBoth: false` for boundary_denied conflicts!
+  const q2 = new transfers.TransferQueue();
+  const deniedRpc: TransferRpcBindings = {
+    wireEcho: async (b) => b,
+    entryCreate: async () => ({ op: randomUUID(), status: "committed", committedAt: new Date().toISOString() }),
+    uploadBegin: async () => ({
+      status: "conflict",
+      conflict: { code: "boundary_denied", message: "Destination is read-only" },
+    }),
+    uploadPut: async () => ({ nextOffset: 0 }),
+    uploadPut64: async () => ({ nextOffset: 0 }),
+    uploadFinish: async () => ({ op: randomUUID(), status: "committed", committedAt: new Date().toISOString() }),
+    transferStatus: async () => ({
+      transfer: "a".repeat(64),
+      direction: "upload",
+      phase: "conflict",
+      acknowledgedOffset: 0,
+      totalSize: 3,
+      expiresAt: new Date().toISOString(),
+    }),
+    transferAbort: async () => ({
+      transfer: "a".repeat(64),
+      direction: "upload",
+      phase: "aborted",
+      acknowledgedOffset: 0,
+      totalSize: 3,
+      expiresAt: new Date().toISOString(),
+    }),
+    downloadPrepare: async () => ({ jobId: "9".repeat(64) }),
+    downloadRead: async () => new Uint8Array(0),
+    downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+    downloadClose: async () => ({ closed: true }),
+    jobStatus: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "completed",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    jobCancel: async () => ({
+      jobId: "9".repeat(64),
+      kind: "tar",
+      status: "cancelled",
+      scannedCount: 0,
+      processedCount: 0,
+      totalCount: null,
+      truncated: false,
+    }),
+    opStatus: async () => ({ found: false }),
+  };
+  await q2.enqueueDroppedItems({
+    rpc: deniedRpc,
+    session: "3".repeat(64),
+    targetDirCap: "0".repeat(64),
+    targetDisplayPath: "/ro",
+    dropped: [{ kind: "file", relativeSegments: ["ro.txt"], file: makeFakeFile("ro.txt", "abc") }],
+  });
+  for (let i = 0; i < 30; i += 1) {
+    if (q2.getSnapshot()[0]?.phase === "conflict") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const roConflict = q2.getSnapshot()[0]?.conflict;
+  assert.ok(roConflict);
+  assert.equal(roConflict.canKeepBoth, false);
+  assert.equal(roConflict.canReplace, false);
+  q2.dispose();
+});

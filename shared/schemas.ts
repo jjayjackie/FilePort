@@ -46,6 +46,9 @@ export type ConflictPolicy = z.infer<typeof ConflictPolicySchema>;
 export const PlatformFlavorSchema = z.enum(["posix", "win32"]);
 export type PlatformFlavor = z.infer<typeof PlatformFlavorSchema>;
 
+export const RemoteShellFlavorSchema = z.enum(["posix", "cmd", "powershell", "unknown"]);
+export type RemoteShellFlavor = z.infer<typeof RemoteShellFlavorSchema>;
+
 export const HostOsSchema = z.enum(["darwin", "linux", "win32", "other"]);
 export type HostOs = z.infer<typeof HostOsSchema>;
 
@@ -133,7 +136,7 @@ export type MutationConflict = z.infer<typeof MutationConflictSchema>;
 
 export const OperationReceiptSchema = z.strictObject({
   op: OpIdSchema,
-  status: z.enum(["committed", "skipped", "conflict", "failed"]),
+  status: z.enum(["committed", "skipped", "conflict", "failed", "indeterminate"]),
   entry: EntrySchema.optional(),
   conflict: MutationConflictSchema.optional(),
   message: z.string().max(512).optional(),
@@ -217,7 +220,10 @@ export const MountProtocolSchema = z.enum(["sshfs", "sftp", "smb", "nfs", "fuse-
 export type MountProtocol = z.infer<typeof MountProtocolSchema>;
 
 export const DiscoveredMountSchema = z.strictObject({
+  /** Persistent endpoint identity used for saving/matching mappings across reconnects. */
   mountId: z.string().min(1).max(128),
+  /** Ephemeral OS mount-instance identity (e.g. Linux kernel mount ID) that changes on unmount/remount. */
+  liveInstanceId: z.string().min(1).max(128).optional(),
   protocol: MountProtocolSchema,
   /** POSIX or Windows filesystem mountpoint; null for URI-only mounts (e.g. GVFS without FUSE path). */
   localMountpoint: PathStringSchema.nullable(),
@@ -242,6 +248,7 @@ export const MountMappingSchema = z.strictObject({
   remoteHostLabel: z.string().min(1).max(256),
   remotePrefix: PathStringSchema,
   remoteFlavor: PlatformFlavorSchema,
+  remoteShellFlavor: RemoteShellFlavorSchema.default("posix"),
   localPrefix: PathStringSchema,
   protocol: MountProtocolSchema,
   mountIdentity: z.string().max(256).nullable(),

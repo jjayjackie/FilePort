@@ -1,4 +1,24 @@
 {
+  "entryKind": {
+    "file": "文件",
+    "directory": "文件夹",
+    "link": "符号链接",
+    "other": "特殊条目"
+  },
+  "linkKind": {
+    "file": "文件链接",
+    "directory": "目录链接",
+    "broken": "失效链接",
+    "outside": "超出作用域",
+    "loop": "循环链接",
+    "other": "特殊链接"
+  },
+  "desktopAction": {
+    "reveal": "在本机文件管理器中显示",
+    "open-containing-folder": "打开所在文件夹",
+    "open-native-terminal": "在本机终端中打开",
+    "open-ssh-terminal": "打开本机 SSH 终端"
+  },
   "app": {
     "name": "FilePort",
     "panelTitle": "FilePort",
@@ -101,6 +121,7 @@
     "failed": "传输失败：{{reason}}",
     "cancelled": "传输已取消",
     "droppedSkipped": "浏览器无法读取其中 {{count}} 个拖入项",
+    "pickerEmptyDirLimitation": "提示：回退文件夹选择器仅上传含文件的目录；直接拖拽可保留空目录。",
     "nativeTransferUnsupported": "拖拽上传与本地文件选择器仅在桌面端和 Web 客户端可用。",
     "phase": {
       "pending": "等待中",
@@ -187,7 +208,15 @@
     "handoffUnbound": "尚未配置覆盖该远端路径的挂载映射。可在下方新增映射或复制路径。",
     "handoffOffline": "已映射的挂载点当前处于离线状态，已拒绝打开底层空目录。",
     "handoffLocatorLabel": "手动远端定位器（从其他主机粘贴）",
-    "handoffLocatorPlaceholder": "粘贴远端定位 JSON 或 host:path…"
+    "handoffLocatorPlaceholder": "粘贴远端定位 JSON 或 host:path…",
+    "legacyRePairRequired": "安全升级已重置旧版配对记录（v2 仅在内存中保存会话密钥）。请使用本机验证文件重新完成配对。",
+    "manualCopyLocatorTitle": "手动复制桌面定位器",
+    "manualCopyLocatorHint": "当前无法自动写入剪贴板。请手动复制下方定位器并粘贴到本机桌面主机的 FilePort「连接与挂载」页面：",
+    "remoteShellFlavor": "远端 SSH Shell 类型",
+    "shellPosix": "POSIX 终端（sh/bash/zsh）",
+    "shellCmd": "Windows 命令提示符（cmd）",
+    "shellPowershell": "Windows PowerShell 终端",
+    "shellUnknown": "其他 / 手动切换目录"
   },
   "settings": {
     "hostPolicySection": "主机策略（守护进程）",

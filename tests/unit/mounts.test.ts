@@ -22,6 +22,7 @@ test("Linux /proc/self/mountinfo parser parses mountRoot, escaped spaces, IPv6 S
 
   const sshfs = mounts.find((m) => m.localMountpoint === "/mnt/my build box");
   assert.ok(sshfs);
+  assert.equal(sshfs.liveInstanceId, "linux-mnt-112");
   assert.equal(sshfs.protocol, "sshfs");
   assert.equal(sshfs.remoteHost, "build.example.com");
   assert.equal(sshfs.remoteUser, "alice");
@@ -75,6 +76,23 @@ Mount(1): sftp URI only -> sftp://alice:TOP_PASS@staging.internal/srv?token=bad#
   assert.equal(mounts[1].localMountpoint, null);
   assert.equal(mounts[1].remoteUri, "sftp://alice@staging.internal/srv");
   assert.equal(mounts[1].supportsPosixCwd, false);
+
+  // Real indented `gio mount -li` output with malformed `%ZZ` in one block must isolate error & parse valid sibling!
+  const realGio = `
+  Mount(0): broken escape -> sftp://bad@broken.internal/%ZZinvalid
+    Mount root: sftp://bad@broken.internal/%ZZinvalid
+  Mount(1): valid mount -> sftp://ops@real.internal:2202/var/www
+    Type: GDaemonMount
+    Mount root: sftp://ops@real.internal:2202/var/www
+`;
+  const parsedReal = parseGioMountList(realGio, ({ host, port, user }) =>
+    `/run/user/1000/gvfs/sftp:host=${host},port=${port ?? 22},user=${user ?? ""}`,
+  );
+  assert.equal(parsedReal.length, 1);
+  assert.equal(parsedReal[0].remoteHost, "real.internal");
+  assert.equal(parsedReal[0].remotePort, 2202);
+  assert.equal(parsedReal[0].localMountpoint, "/run/user/1000/gvfs/sftp:host=real.internal,port=2202,user=ops");
+  assert.equal(parsedReal[0].supportsPosixCwd, true);
 });
 
 test("macOS /sbin/mount parser recognizes macFUSE SSHFS, strips SMB passwords, and flags Fuse-T loopback", () => {

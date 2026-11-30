@@ -21,6 +21,7 @@ import {
   PathStringSchema,
   PlatformFlavorSchema,
   PreparedDownloadSchema,
+  RemoteShellFlavorSchema,
   ResourceLimitsSchema,
   RevSchema,
   RootGrantSchema,
@@ -149,6 +150,7 @@ export const dirList = defineRpc({
     sort: SortFieldSchema.default("name"),
     direction: SortDirectionSchema.default("asc"),
     filter: z.string().max(256).optional(),
+    bypassCache: z.boolean().default(false),
   }),
   output: z.strictObject({
     directory: DirectoryContextSchema,
@@ -517,6 +519,7 @@ export const desktopPairStatus = defineRpc({
     paired: z.boolean(),
     pairedAt: z.string().max(64).nullable(),
     deviceCount: z.number().int().nonnegative(),
+    legacyRePairRequired: z.boolean().default(false),
     capabilities: HostCapabilitiesSchema,
   }),
 });
@@ -630,11 +633,19 @@ export const desktopResolve = defineRpc({
   name: "desktop.resolve",
   input: z.strictObject({
     proof: DesktopProofSchema,
-    remoteHostId: z.string().min(1).max(256),
-    remoteHostInstanceId: CapSchema.optional(),
+    /**
+     * Strictly separates local-session actions (authenticated by L's live session & handle cap)
+     * from remote handoffs (always routed through desktop mount mappings, never trusting a caller-supplied hostInstanceId).
+     */
+    mode: z.enum(["local_workspace", "remote_handoff"]).default("remote_handoff"),
+    localSession: CapSchema.optional(),
+    localTargetCap: CapSchema.optional(),
+    remoteHostId: z.string().min(1).max(256).optional(),
     remoteHostName: z.string().max(255).optional(),
-    remotePath: PathStringSchema,
+    remotePath: PathStringSchema.optional(),
+    remoteParentDir: PathStringSchema.optional(),
     remoteFlavor: PlatformFlavorSchema.default("posix"),
+    remoteShellFlavor: RemoteShellFlavorSchema.optional(),
     action: DesktopActionKindSchema,
     preferredMappingId: z.string().max(128).optional(),
     preferredLocalPath: PathStringSchema.optional(),
