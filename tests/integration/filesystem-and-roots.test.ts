@@ -965,6 +965,7 @@ test("Round 4 blockers & highs: restore-replace crash preserves BOTH backup and 
         backupIdentity: { dev: String(nonEmptyBakSt.dev), ino: String(nonEmptyBakSt.ino) },
         expectedRev: formatRevision(nonEmptyBakSt),
         kind: "directory",
+        backupKind: "dir",
       });
       assert.equal(disposedNonEmpty.disposed, false);
       assert.equal(await readFile(join(nonEmptyBak, "keep.txt"), "utf8"), "safe");
@@ -1382,7 +1383,7 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
         const renamedDir = await svc.fs.renameEntry({
           session: sA.session,
           entry: symDirEntry.id,
-          newName: "dir-with-symlink-renamed",
+          name: "dir-with-symlink-renamed",
           expectedRev: symDirEntry.revision,
           op: randomUUID(),
         });
@@ -1594,7 +1595,7 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
           svc.trash.restore({
             session: sA.session,
             trashId: extTrashId,
-            targetDir: sA.initialDir.dir,
+            destination: sA.initialDir.dir,
             policy: "fail",
             op: randomUUID(),
           }),

@@ -863,7 +863,7 @@ test("Round 5 transfers: replace race preserves competing save, Windows inherite
     assert.ok((postPubReceipt.message?.length ?? 0) <= 512);
     assert.ok(OperationReceiptSchema.safeParse(postPubReceipt).success);
     assert.equal(await readFile(join(fx.wsDir, "post-pub-long-err.txt"), "utf8"), "POST-PUB-BYTES");
-    const postPubStatus = fx.service.transfers.getStatus(postPubBegin.transfer!);
+    const postPubStatus = await fx.service.transfers.getStatus(postPubBegin.transfer!);
     assert.equal(postPubStatus.phase, "committed");
     assert.ok(TransferStatusSchema.safeParse(postPubStatus).success);
 

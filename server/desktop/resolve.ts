@@ -451,7 +451,7 @@ export class DesktopActionResolver {
         const mappedExport = normPosixPrefix(chosen.mapping.remotePrefix);
         const exportMatches =
           liveExport !== null &&
-          (mappedExport === liveExport || isPathWithin(liveExport, mappedExport, "posix"));
+          (mappedExport === liveExport || isPathWithin(liveExport, mappedExport, "linux"));
 
         if (!expectedHost || !actualHost || expectedHost !== actualHost || !concreteProtocolMatch || !portMatches || !userMatches || !exportMatches) {
           return {
