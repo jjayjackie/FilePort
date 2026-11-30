@@ -754,6 +754,13 @@ export class OperationJournal {
             warnings,
           };
         }
+        warnings.push(
+          makeConflict({
+            code: "partial_cleanup",
+            message:
+              "Interrupted operation left both target and backup without matching published inode; backup preserved on disk",
+          }),
+        );
         return {
           outcome: "indeterminate",
           message: "Interrupted operation left both target and backup without matching published inode; verify target and preserved backup",

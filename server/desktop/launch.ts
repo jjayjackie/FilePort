@@ -224,11 +224,28 @@ async function resolvePosixExecForEnv(
   return null;
 }
 
+const EXEC_CACHE_TTL_MS = 60_000;
+const defaultExecPathCache = new Map<string, { resolved: string | null; atMs: number }>();
+let cachedDefaultTerminals: { platform: NodeJS.Platform; terminals: string[]; atMs: number } | null = null;
+
 async function defaultResolveExecutablePath(executable: string, forbiddenDir?: string): Promise<string | null> {
-  if (process.platform === "win32") {
-    return resolveTrustedWindowsExecutable(executable, forbiddenDir);
+  const now = Date.now();
+  const cacheKey = `${process.platform}:${executable}`;
+  const cached = defaultExecPathCache.get(cacheKey);
+  if (cached && now - cached.atMs < EXEC_CACHE_TTL_MS) {
+    if (!cached.resolved) return null;
+    if (!forbiddenDir || !isPathWithin(forbiddenDir, cached.resolved, process.platform === "win32" ? "win32" : "linux")) {
+      return cached.resolved;
+    }
   }
-  return resolveTrustedPosixExecutable(executable, forbiddenDir);
+  const resolved =
+    process.platform === "win32"
+      ? await resolveTrustedWindowsExecutable(executable, forbiddenDir)
+      : await resolveTrustedPosixExecutable(executable, forbiddenDir);
+  if (!forbiddenDir) {
+    defaultExecPathCache.set(cacheKey, { resolved, atMs: now });
+  }
+  return resolved;
 }
 
 async function defaultIsExecutableAvailable(executable: string): Promise<boolean> {
@@ -395,28 +412,35 @@ const LINUX_TERMINALS: Array<{
 
 export async function detectAvailableTerminals(env: DesktopLaunchEnvironment): Promise<string[]> {
   if (!env.hasGuiSession()) return [];
+  const isDefaultResolver = env.resolveExecutablePath === defaultResolveExecutablePath;
+  const now = Date.now();
+  if (
+    isDefaultResolver &&
+    cachedDefaultTerminals &&
+    cachedDefaultTerminals.platform === env.platform &&
+    now - cachedDefaultTerminals.atMs < EXEC_CACHE_TTL_MS
+  ) {
+    return cachedDefaultTerminals.terminals;
+  }
+  let out: string[] = [];
   if (env.platform === "darwin") {
-    const out: string[] = ["Terminal"];
+    out = ["Terminal"];
     const hasIterm = await stat("/Applications/iTerm.app")
       .then((st) => st.isDirectory())
       .catch(() => false);
     if (hasIterm) out.push("iTerm");
-    return out;
-  }
-  if (env.platform === "win32") {
-    const out: string[] = [];
+  } else if (env.platform === "win32") {
     if (await resolveWindowsExecForEnv(env, "wt.exe")) out.push("wt");
     if (await resolveWindowsExecForEnv(env, "powershell.exe")) out.push("powershell");
-    return out;
-  }
-  if (env.platform === "linux") {
-    const out: string[] = [];
+  } else if (env.platform === "linux") {
     for (const term of LINUX_TERMINALS) {
       if (await resolvePosixExecForEnv(env, term.bin)) out.push(term.id);
     }
-    return out;
   }
-  return [];
+  if (isDefaultResolver) {
+    cachedDefaultTerminals = { platform: env.platform, terminals: out, atMs: now };
+  }
+  return out;
 }
 
 /** Escapes semicolons per Microsoft Windows Terminal subcommand delimiter rules (`;` -> `\;`). */
@@ -532,7 +556,7 @@ export async function launchRevealInFileManager(
   const absPath = env.platform === "win32" ? target.localPath : resolve(target.localPath);
 
   if (env.platform === "darwin") {
-    await env.exec({ command: "/usr/bin/open", args: ["-R", absPath], detached: false });
+    await env.exec({ command: "/usr/bin/open", args: ["-R", absPath], detached: true });
     return { effectiveAction: "reveal", targetLabel: "Finder" };
   }
 
@@ -642,7 +666,7 @@ export async function launchNativeTerminalAtDir(
 
   if (env.platform === "darwin") {
     const app = preferredTerminalId === "iTerm" ? "iTerm" : "Terminal";
-    await env.exec({ command: "/usr/bin/open", args: ["-a", app, absDir], detached: false });
+    await env.exec({ command: "/usr/bin/open", args: ["-a", app, absDir], detached: true });
     return { targetLabel: app };
   }
 
@@ -748,7 +772,7 @@ export async function launchNativeSshTerminal(
         ? 'on run argv\nset cmd to item 1 of argv\ntell application "iTerm" to create window with default profile command cmd\nend run'
         : 'on run argv\nset cmd to item 1 of argv\ntell application "Terminal"\nactivate\ndo script cmd\nend tell\nend run';
     const commandLine = argv.map((token) => quotePosixSingleArg(token)).join(" ");
-    await env.exec({ command: "/usr/bin/osascript", args: ["-e", script, commandLine], detached: false });
+    await env.exec({ command: "/usr/bin/osascript", args: ["-e", script, commandLine], detached: true });
     return { targetLabel: `${app} (SSH)`, preview: displayPreview };
   }
 

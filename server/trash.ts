@@ -1445,7 +1445,7 @@ export class TrashService {
     let copyRes: Awaited<ReturnType<FilesystemService["copyTreeSafe"]>>;
     try {
       copyRes = await this.fsService.copyTreeSafe({
-        session: input.session,
+        session: input.exclusivePrivateDestParent ? undefined : input.session,
         sourcePath: input.sourcePath,
         destPath: stageDest,
         expectedSourceIdentity: srcIdentity,

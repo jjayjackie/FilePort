@@ -52,6 +52,9 @@ export default function contribute(client: PluginClientContext) {
         if (!bridge.hostId && info.selfServerId) {
           bridge.hostId = info.selfServerId;
         }
+        if (info.capabilities.supportsNativeDesktopOpen) {
+          void bridge.discoverMounts(false).catch(() => {});
+        }
         return info;
       } catch {
         return bridge.cachedInfo;

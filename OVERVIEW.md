@@ -6,7 +6,7 @@ FilePort is a VS Code-style File Explorer and direct side editor for Paseo featu
 - Provides a VS Code-style floating right-click context menu anchored directly at the pointer (never a centered modal dialog) with keyboard shortcuts: Open to the Side, Open With, Reveal in Finder or File Explorer, Open in Integrated Terminal, Open in External Terminal, Select for Compare, Cut/Copy/Paste, Download, Copy Path/Relative Path, Rename, Move to Trash, and Delete Permanently.
 - Opens files directly in 1 click into FilePort's workspace side editor tab (supporting both workspace files and parent-directory files) with optimistic-revision atomic text saving, Text/Hex toggle, and line-by-line unified diff comparison.
 - Accepts desktop drag-and-drop files and nested folders (preserving empty directories and >100-item folders), clipboard file paste, and native pickers over Paseo plugin RPC using 256 KiB binary frames (192 KiB base64 fallback), SHA-256 verification, atomic staging, and per-file conflict resolution.
-- Automatically detects the local GUI Paseo desktop daemon in the same window without pairing codes or screen switches, matching active SSHFS, macFUSE, FUSE-T, WinFsp, GVFS SFTP, SMB, and NFS mounts (including `~/.ssh/config` host aliases) so Reveal in File Explorer / Finder, Open With, and External Terminal work in 1 click.
+- Automatically detects your local desktop Paseo daemon without pairing codes, screen switches, or requiring a second local FilePort installation over SSH, pre-warming active SSHFS, macFUSE, FUSE-T, WinFsp, GVFS SFTP, SMB, and NFS mounts (including `~/.ssh/config` host aliases) so Reveal in File Explorer / Finder, Open With, and External Terminal launch instantaneously in 1 click.
 
 ## Data access, storage, and security
 
@@ -17,6 +17,6 @@ FilePort is a VS Code-style File Explorer and direct side editor for Paseo featu
 
 ## Requirements and limitations
 
-- Requires Paseo 0.18.1 or later on each host you browse. For Reveal in Finder/Explorer and External Terminal on remote SSH workspaces, FilePort should also be installed on your local desktop Paseo host.
+- Requires Paseo 0.18.1 or later on the host you browse. Over SSH, local Reveal in Finder/File Explorer, Open With, and External Terminal work automatically via your local Paseo Desktop daemon with zero pairing and no local plugin installation required.
 - Drag-and-drop uploads and local save pickers are supported on desktop and web clients; iOS and Android clients support browsing, side editing, and server-side file operations.
 - Supports English and Simplified Chinese following the Paseo app language.

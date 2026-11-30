@@ -31,86 +31,35 @@ import {
   launchOpenWithDefaultApp,
   launchRevealInFileManager,
 } from "./launch";
+import {
+  expandCandidateSshHosts,
+  parseSshConfigAliases,
+  parseSshTargetHint,
+  sanitizeSftpUri,
+  type SshConfigAliasEntry,
+} from "../../shared/mount-parsers";
 import type { MountMappingStore } from "./mappings";
 import type { MountDiscoveryService } from "./mounts/index";
-import { sanitizeSftpUri } from "./mounts/linux";
 
-export interface SshConfigAliasEntry {
-  alias: string;
-  hostName?: string;
-  user?: string;
-  port?: number;
-}
+export { parseSshConfigAliases, parseSshTargetHint, type SshConfigAliasEntry };
 
-/**
- * Pure parser for `~/.ssh/config` host blocks (best-effort, read-only, ignores wildcard patterns)
- * so SSHFS mounts using a Host alias (`devbox`) match Paseo SSH targets using IP/HostName (`192.168.1.50`)
- * and vice versa without manual pairing or configuration.
- */
-export function parseSshConfigAliases(raw: string): SshConfigAliasEntry[] {
-  const entries: SshConfigAliasEntry[] = [];
-  let currentAliases: SshConfigAliasEntry[] = [];
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
-    if (!line) continue;
-    const match = /^([A-Za-z][A-Za-z0-9_-]*)(?:\s*=\s*|\s+)(.+)$/.exec(line);
-    if (!match) continue;
-    const key = match[1].toLowerCase();
-    const val = match[2].trim();
-    if (key === "host") {
-      currentAliases = [];
-      for (const token of val.split(/\s+/)) {
-        const clean = token.trim();
-        if (!clean || clean.includes("*") || clean.includes("?") || clean.startsWith("!")) continue;
-        const entry: SshConfigAliasEntry = { alias: clean };
-        entries.push(entry);
-        currentAliases.push(entry);
-      }
-      continue;
-    }
-    if (currentAliases.length === 0) continue;
-    if (key === "hostname") {
-      for (const item of currentAliases) item.hostName = val;
-    } else if (key === "user") {
-      for (const item of currentAliases) item.user = val;
-    } else if (key === "port") {
-      const parsedPort = Number.parseInt(val, 10);
-      if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
-        for (const item of currentAliases) item.port = parsedPort;
-      }
-    }
-  }
-  return entries;
-}
-
-/** Parses Paseo's `HostSummary.targetDescription` (e.g. `ssh://alice@192.168.1.50:2222 (daemon port 6767)`). */
-export function parseSshTargetHint(hint?: string | null): {
-  host: string;
-  user?: string;
-  port?: number;
-} | null {
-  if (!hint) return null;
-  const trimmed = hint.trim();
-  const m = /^ssh:\/\/(?:([^@\s/:]+)@)?(\[[^\]]+\]|[^:\s/]+)(?::(\d{1,5}))?/i.exec(trimmed);
-  if (!m) return null;
-  const user = m[1]?.trim() || undefined;
-  const rawHost = m[2].startsWith("[") && m[2].endsWith("]") ? m[2].slice(1, -1) : m[2];
-  if (!isSafeSshHost(rawHost)) return null;
-  const port = m[3] ? Number.parseInt(m[3], 10) : undefined;
-  return {
-    host: rawHost,
-    ...(user ? { user } : {}),
-    ...(port && Number.isInteger(port) && port >= 1 && port <= 65535 ? { port } : {}),
-  };
-}
+const SSH_CONFIG_CACHE_TTL_MS = 30_000;
+let cachedSshAliases: { entries: SshConfigAliasEntry[]; atMs: number } | null = null;
 
 async function readLocalSshConfigAliases(): Promise<SshConfigAliasEntry[]> {
+  const now = Date.now();
+  if (cachedSshAliases && now - cachedSshAliases.atMs < SSH_CONFIG_CACHE_TTL_MS) {
+    return cachedSshAliases.entries;
+  }
   try {
     const home = homedir();
     if (!home) return [];
     const text = await readFile(join(home, ".ssh", "config"), "utf8");
-    return parseSshConfigAliases(text);
+    const entries = parseSshConfigAliases(text);
+    cachedSshAliases = { entries, atMs: now };
+    return entries;
   } catch {
+    cachedSshAliases = { entries: [], atMs: now };
     return [];
   }
 }
@@ -214,26 +163,32 @@ export class DesktopActionResolver {
     };
   }
 
-  async resolveAction(input: {
-    deviceId?: string;
-    mode?: "local_workspace" | "remote_handoff";
-    localSession?: string;
-    localTargetCap?: string;
-    remoteHostId?: string;
-    remoteHostName?: string;
-    remoteHomePath?: string | null;
-    sshTargetHint?: string;
-    remotePath?: string;
-    remoteParentDir?: string;
-    remoteFlavor: PlatformFlavor;
-    remoteShellFlavor?: RemoteShellFlavor;
-    action: DesktopActionKind;
-    preferredMappingId?: string;
-    preferredLocalPath?: string;
-  }): Promise<DesktopResolveResult> {
+  async resolveAction(
+    input: {
+      deviceId?: string;
+      mode?: "local_workspace" | "remote_handoff";
+      localSession?: string;
+      localTargetCap?: string;
+      remoteHostId?: string;
+      remoteHostName?: string;
+      remoteHomePath?: string | null;
+      sshTargetHint?: string;
+      remotePath?: string;
+      remoteParentDir?: string;
+      remoteFlavor: PlatformFlavor;
+      remoteShellFlavor?: RemoteShellFlavor;
+      action: DesktopActionKind;
+      preferredMappingId?: string;
+      preferredLocalPath?: string;
+    },
+    options?: { fastDirect?: boolean },
+  ): Promise<DesktopResolveResult> {
     const deviceId = input.deviceId?.trim() || "direct";
+    const fastDirect = Boolean(options?.fastDirect);
     this.pruneTokens();
-    const availableTerminals = await detectAvailableTerminals(this.launchEnv);
+    const needsTerminalList =
+      !fastDirect || input.action === "open-native-terminal" || input.action === "open-ssh-terminal";
+    const availableTerminals = needsTerminalList ? await detectAvailableTerminals(this.launchEnv) : [];
     const mode = input.mode ?? "remote_handoff";
 
     if (!this.launchEnv.hasGuiSession()) {
@@ -490,7 +445,9 @@ export class DesktopActionResolver {
       }
 
       // Verify the effective live OS mount covering the **final chosen.localPath** (catches nested mounts inside localPrefix!).
-      const liveCheck = await this.discovery.verifyLiveMount(chosen.localPath, chosen.mapping.mountIdentity);
+      const liveCheck = await this.discovery.verifyLiveMount(chosen.localPath, chosen.mapping.mountIdentity, null, {
+        allowCached: fastDirect,
+      });
       if (!liveCheck.live || !liveCheck.mount?.localMountpoint) {
         return {
           status: "mount_offline",
@@ -582,6 +539,7 @@ export class DesktopActionResolver {
         check.canonicalPath,
         chosen.mapping.mountIdentity ?? liveCheck.mount.mountId,
         liveCheck.mount.liveInstanceId ?? null,
+        { allowCached: fastDirect },
       );
       if (!canonicalMountCheck.live || !canonicalMountCheck.mount?.localMountpoint) {
         return {
@@ -627,34 +585,10 @@ export class DesktopActionResolver {
     }
 
     // Case 3: Zero-config automatic mount discovery + ~/.ssh/config alias & home-prefix matching!
-    const { mounts } = await this.discovery.discover(true);
+    const { mounts } = await this.discovery.discover(!fastDirect);
     const parsedHint = parseSshTargetHint(input.sshTargetHint);
     const sshAliases = await readLocalSshConfigAliases();
-
-    // Build canonical set of lowercased candidate hostnames / IPs / SSH config aliases for this remote host.
-    const candidateHosts = new Set<string>();
-    const addHost = (h?: string | null) => {
-      const clean = h?.trim().toLowerCase();
-      if (clean) candidateHosts.add(clean);
-    };
-    addHost(input.remoteHostName);
-    addHost(parsedHint?.host);
-    // Expand via ~/.ssh/config in BOTH directions (alias -> HostName AND HostName -> alias).
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const entry of sshAliases) {
-        const a = entry.alias.toLowerCase();
-        const hn = entry.hostName?.toLowerCase();
-        if (hn && candidateHosts.has(a) && !candidateHosts.has(hn)) {
-          candidateHosts.add(hn);
-          expanded = true;
-        } else if (hn && candidateHosts.has(hn) && !candidateHosts.has(a)) {
-          candidateHosts.add(a);
-          expanded = true;
-        }
-      }
-    }
+    const candidateHosts = expandCandidateSshHosts([input.remoteHostName, parsedHint?.host], sshAliases);
 
     // Zero-config SSH terminal fallback when no explicit mapping exists yet: use sshTargetHint or live SSHFS/SFTP mount!
     if (input.action === "open-ssh-terminal") {
@@ -882,6 +816,7 @@ export class DesktopActionResolver {
           check.canonicalPath,
           chosen.mountId,
           chosen.liveInstanceId,
+          { allowCached: fastDirect },
         );
         if (!liveTargetCheck.live || !liveTargetCheck.mount?.localMountpoint) {
           return {
@@ -966,7 +901,7 @@ export class DesktopActionResolver {
 
   /**
    * 1-step zero-pairing desktop execution: resolves AND immediately launches Finder / File Explorer /
-   * Files / Default App / Native Terminal / SSH Terminal in a single RPC round-trip!
+   * Files / Default App / Native Terminal / SSH Terminal in a single fast pass (`<10ms` on warm cache)!
    */
   async executeAction(input: {
     mode?: "local_workspace" | "remote_mount";
@@ -985,9 +920,11 @@ export class DesktopActionResolver {
     preferredLocalPath?: string;
     terminalId?: string;
   }): Promise<DesktopExecuteResult> {
-    const resolved = await this.resolveAction({
+    const resolveParams = {
       deviceId: "direct",
-      mode: input.mode === "remote_mount" ? "remote_handoff" : (input.mode ?? "local_workspace"),
+      mode: (input.mode === "remote_mount" ? "remote_handoff" : (input.mode ?? "local_workspace")) as
+        | "local_workspace"
+        | "remote_handoff",
       localSession: input.localSession,
       localTargetCap: input.localTargetCap,
       remoteHostId: input.remoteHostId,
@@ -1001,7 +938,18 @@ export class DesktopActionResolver {
       action: input.action,
       preferredMappingId: input.preferredMappingId,
       preferredLocalPath: input.preferredLocalPath,
-    });
+    };
+
+    let resolved = await this.resolveAction(resolveParams, { fastDirect: true });
+    if (
+      (resolved.status === "unbound" || resolved.status === "mount_offline") &&
+      !this.discovery.hasCustomDiscover() &&
+      (this.discovery.lastScanAgeMs() ?? Number.POSITIVE_INFINITY) > 1500
+    ) {
+      await this.discovery.discover(true).catch(() => {});
+      resolved = await this.resolveAction(resolveParams, { fastDirect: false });
+    }
+
     if (resolved.status !== "matched" || !resolved.actionToken) {
       return {
         status: resolved.status === "matched" ? "unavailable" : resolved.status,
@@ -1013,11 +961,14 @@ export class DesktopActionResolver {
         candidates: resolved.candidates,
       };
     }
-    const opened = await this.openAction({
-      deviceId: "direct",
-      actionToken: resolved.actionToken,
-      terminalId: input.terminalId,
-    });
+    const opened = await this.openAction(
+      {
+        deviceId: "direct",
+        actionToken: resolved.actionToken,
+        terminalId: input.terminalId,
+      },
+      { skipImmediateReverify: true },
+    );
     return {
       status: "launched",
       effectiveAction: opened.effectiveAction,
@@ -1029,17 +980,21 @@ export class DesktopActionResolver {
     };
   }
 
-  async openAction(input: {
-    deviceId?: string;
-    actionToken: string;
-    terminalId?: string;
-  }): Promise<{
+  async openAction(
+    input: {
+      deviceId?: string;
+      actionToken: string;
+      terminalId?: string;
+    },
+    internalOpts?: { skipImmediateReverify?: boolean },
+  ): Promise<{
     launched: boolean;
     effectiveAction: DesktopActionKind;
     targetLabel: string;
     detail?: string;
   }> {
     const deviceId = input.deviceId?.trim() || "direct";
+    const skipImmediateReverify = Boolean(internalOpts?.skipImmediateReverify);
     this.pruneTokens();
     const pending = this.pendingTokens.get(input.actionToken);
     if (!pending || pending.deviceId !== deviceId) {
@@ -1049,59 +1004,61 @@ export class DesktopActionResolver {
 
     const effectiveTerminal = input.terminalId?.trim() || this.getHostSettings().preferredTerminal || "auto";
 
-    if (pending.mode === "local_workspace") {
-      if (!pending.localSession || !pending.localTargetCap) {
-        throw new Error("Local desktop action token missing workspace authorization");
-      }
-      const { session, handle } = this.roots.requireHandle(pending.localSession, pending.localTargetCap);
-      await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
-    }
-
-    if (pending.mappingId && pending.mappingRevision) {
-      const current = await this.mappingStore.list();
-      if (current.revision !== pending.mappingRevision) {
-        throw new Error("Mount mappings changed since resolution; resolve again before opening");
-      }
-      const mapping = current.mappings.find((m) => m.id === pending.mappingId && m.enabled);
-      if (!mapping) {
-        throw new Error("Mount mapping was disabled or removed before launch");
-      }
-    }
-
-    // Revalidate effective mount on the **final target path** (requiring exact liveInstanceId equality when captured)!
-    if (pending.expectedMountId) {
-      if (pending.localPath && pending.localMountpoint) {
-        const live = await this.discovery.verifyLiveMount(
-          pending.localPath,
-          pending.expectedMountId,
-          pending.expectedLiveInstanceId,
-        );
-        if (!live.live) {
-          throw new Error(live.reason ?? "Mounted filesystem went offline or was remounted before launch");
-        }
-      } else {
-        const { mounts } = await this.discovery.discover(true);
-        const match = mounts.find(
-          (m) =>
-            m.mountId === pending.expectedMountId &&
-            (!pending.expectedLiveInstanceId || m.liveInstanceId === pending.expectedLiveInstanceId),
-        );
-        if (!match) {
-          throw new Error("GVFS mount is no longer active or was remounted");
-        }
-      }
-    }
-
     let verifiedKind = pending.verifiedEntryKind;
-    if (pending.localPath) {
-      const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
-      if (!recheck.ok) {
-        throw new Error(recheck.reason);
+    if (!skipImmediateReverify) {
+      if (pending.mode === "local_workspace") {
+        if (!pending.localSession || !pending.localTargetCap) {
+          throw new Error("Local desktop action token missing workspace authorization");
+        }
+        const { session, handle } = this.roots.requireHandle(pending.localSession, pending.localTargetCap);
+        await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
       }
-      if (pending.expectedLocalDev && recheck.dev !== pending.expectedLocalDev) {
-        throw new Error("Target filesystem device changed between resolution and launch; resolve again");
+
+      if (pending.mappingId && pending.mappingRevision) {
+        const current = await this.mappingStore.list();
+        if (current.revision !== pending.mappingRevision) {
+          throw new Error("Mount mappings changed since resolution; resolve again before opening");
+        }
+        const mapping = current.mappings.find((m) => m.id === pending.mappingId && m.enabled);
+        if (!mapping) {
+          throw new Error("Mount mapping was disabled or removed before launch");
+        }
       }
-      verifiedKind = recheck.actualKind;
+
+      // Revalidate effective mount on the **final target path** (requiring exact liveInstanceId equality when captured)!
+      if (pending.expectedMountId) {
+        if (pending.localPath && pending.localMountpoint) {
+          const live = await this.discovery.verifyLiveMount(
+            pending.localPath,
+            pending.expectedMountId,
+            pending.expectedLiveInstanceId,
+          );
+          if (!live.live) {
+            throw new Error(live.reason ?? "Mounted filesystem went offline or was remounted before launch");
+          }
+        } else {
+          const { mounts } = await this.discovery.discover(true);
+          const match = mounts.find(
+            (m) =>
+              m.mountId === pending.expectedMountId &&
+              (!pending.expectedLiveInstanceId || m.liveInstanceId === pending.expectedLiveInstanceId),
+          );
+          if (!match) {
+            throw new Error("GVFS mount is no longer active or was remounted");
+          }
+        }
+      }
+
+      if (pending.localPath) {
+        const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
+        if (!recheck.ok) {
+          throw new Error(recheck.reason);
+        }
+        if (pending.expectedLocalDev && recheck.dev !== pending.expectedLocalDev) {
+          throw new Error("Target filesystem device changed between resolution and launch; resolve again");
+        }
+        verifiedKind = recheck.actualKind;
+      }
     }
 
     if (pending.effectiveAction === "open-default") {

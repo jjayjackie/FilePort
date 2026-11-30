@@ -4,6 +4,7 @@ import type {
   DesktopActionKind,
   DesktopExecuteResult,
   DiscoveredMount,
+  EntryKind,
   HostCapabilities,
   MountMapping,
   PlatformFlavor,
@@ -64,6 +65,7 @@ export interface DesktopExecuteRequest {
   remoteParentDir?: string;
   remoteFlavor?: PlatformFlavor;
   remoteShellFlavor?: RemoteShellFlavor;
+  targetKind?: EntryKind;
   action: DesktopActionKind;
   preferredMappingId?: string;
   preferredLocalPath?: string;
@@ -228,6 +230,16 @@ export function detectClientMacLike(): boolean {
     const nav = (globalThis as { navigator?: NavigatorLike }).navigator;
     const raw = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`.toLowerCase();
     return raw.includes("mac");
+  } catch {
+    return false;
+  }
+}
+
+export function detectClientWindowsLike(): boolean {
+  try {
+    const nav = (globalThis as { navigator?: NavigatorLike }).navigator;
+    const raw = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`.toLowerCase();
+    return raw.includes("win");
   } catch {
     return false;
   }

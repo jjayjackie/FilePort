@@ -1138,3 +1138,61 @@ test("Round 5 desktop: unbound manual mapping verifies protocol/host/port/user/e
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("executeAction fast single-pass reveal skips terminal detection and double mount verification", async () => {
+  const root = await mkdtemp(join(tmpdir(), "fileport-fast-reveal-"));
+  const wsDir = join(root, "ws");
+  const dataDir = join(root, "data");
+  await mkdir(wsDir, { recursive: true });
+  await writeFile(join(wsDir, "fast.ts"), "export const fast = true;\n", "utf8");
+
+  let execProbeCount = 0;
+  const executed: ExecCommand[] = [];
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => wsDir,
+    launchEnv: {
+      platform: "darwin",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => {
+        execProbeCount += 1;
+        return true;
+      },
+      exec: async (cmd) => {
+        executed.push(cmd);
+      },
+    },
+  });
+
+  try {
+    await svc.init();
+    const sess = await svc.openSession("wks_fast");
+    const listed = await svc.fs.listDirectory({
+      session: sess.session,
+      dir: sess.initialDir.dir,
+      limit: 20,
+      hidden: false,
+      sort: "name",
+      direction: "asc",
+    });
+    const entry = listed.items.find((i) => i.name === "fast.ts")!;
+    execProbeCount = 0;
+
+    const res = await svc.desktopResolver.executeAction({
+      mode: "local_workspace",
+      localSession: sess.session,
+      localTargetCap: entry.id,
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(res.status, "launched");
+    assert.equal(res.targetLabel, "Finder");
+    assert.equal(execProbeCount, 0, "Fast reveal must NOT probe terminal executables");
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0].command, "/usr/bin/open");
+    assert.equal(executed[0].detached, true, "macOS Finder reveal must launch detached for instant response");
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});

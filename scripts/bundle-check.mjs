@@ -307,6 +307,9 @@ const { exports: clientExports, sandbox: clientSandbox } = evaluateCjsBundle(
         ...paseoClient,
         useSettings: () => ({ status: "loading" }),
         useHosts: () => [],
+        getPaseoClient: () => {
+          throw new Error("No host connected in static bundle check");
+        },
         useWorkspace: () => "",
         useTerminals: () => [],
       };

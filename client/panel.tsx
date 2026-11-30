@@ -1,5 +1,5 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { useRpc, useSettings, useTabState, useTranslation, useWorkspace } from "@getpaseo/plugin/client";
+import { useHosts, useRpc, useSettings, useTabState, useTranslation, useWorkspace } from "@getpaseo/plugin/client";
 import {
   copyText,
   FlatList,
@@ -63,6 +63,7 @@ import {
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
 import { openDiffInSideEditor, openFileInSideEditor } from "./editor";
+import { warmZeroInstallLocalDesktop } from "./local-desktop";
 import { messages } from "./messages";
 import { useTransferQueue } from "./transfers";
 import {
@@ -469,6 +470,7 @@ export function FilePortPanel({
   const tx = useText(theme);
   const c = theme.colors;
   const workspaceDir = useWorkspace(workspaceId, (w) => w.directory);
+  const hosts = useHosts();
   const devicePrefs = useSettings(deviceSettingsDefinition);
   const [tabState, setTabState] = useTabState(tab, PanelTabStateSchema, DEFAULT_PANEL_TAB_STATE);
   const transferRpc = useTransferRpc();
@@ -1127,7 +1129,32 @@ export function FilePortPanel({
     [host.id, openSideEditor, sessionId, workspaceId],
   );
 
-  // Zero-pairing 1-click Desktop Action ("Show in File Explorer/Finder", "Open With...", "Open External Terminal")
+  // Background pre-warm: keep local desktop mount table hot BEFORE the user ever right-clicks
+  // (works both when FilePort is installed locally AND zero-install over SSH!).
+  useEffect(() => {
+    if (!capabilities) return;
+    let active = true;
+    void (async () => {
+      const best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
+      if (!active) return;
+      if (best && !best.isLocalSelf) {
+        void best.bridge.discoverMounts(false).catch(() => {});
+        return;
+      }
+      if (!best && !capabilities.supportsNativeDesktopOpen) {
+        void warmZeroInstallLocalDesktop({
+          currentHostId: host.id,
+          hosts,
+          preferredDesktopHostId,
+        }).catch(() => {});
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [capabilities, host.id, hosts, preferredDesktopHostId]);
+
+  // Zero-pairing, zero-local-plugin 1-click Desktop Action ("Show in File Explorer/Finder", "Open With...", "Open External Terminal")
   const triggerDesktopAction = useCallback(
     async (
       req: PendingDesktopRequest,
@@ -1136,11 +1163,28 @@ export function FilePortPanel({
       if (!sessionId || !currentDir) return;
       const targetCap = req.target ? req.target.id : req.parentCap;
       const targetPath = req.target ? req.target.displayPath : req.parentPath;
+      const targetKind: EntryKind = req.target ? (isFolderLikeEntry(req.target) ? "directory" : "file") : "directory";
       const dirPath = req.target && !isFolderLikeEntry(req.target) ? req.parentPath : targetPath;
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
 
       try {
-        const best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
+        let best = await findBestDesktopBridge(host.id, preferredDesktopHostId);
+        if (!best && !capabilities?.supportsNativeDesktopOpen) {
+          const zeroBridge = await warmZeroInstallLocalDesktop({
+            currentHostId: host.id,
+            hosts,
+            preferredDesktopHostId,
+          });
+          if (zeroBridge) {
+            const remoteEntry = zeroBridge.cachedInfo?.connectedHosts.find((h) => h.serverId === host.id);
+            best = {
+              bridge: zeroBridge,
+              isLocalSelf: false,
+              sshTargetHint: remoteEntry?.targetDescription,
+            };
+          }
+        }
+
         let result;
         if (!best) {
           if (capabilities?.supportsNativeDesktopOpen) {
@@ -1177,6 +1221,7 @@ export function FilePortPanel({
             remotePath: targetPath,
             remoteParentDir: dirPath,
             remoteFlavor,
+            targetKind,
             action: req.action,
             preferredMappingId: override?.preferredMappingId,
             preferredLocalPath: override?.preferredLocalPath,
@@ -1234,6 +1279,7 @@ export function FilePortPanel({
       currentDir,
       host.id,
       host.label,
+      hosts,
       preferredDesktopHostId,
       sessionId,
       t,

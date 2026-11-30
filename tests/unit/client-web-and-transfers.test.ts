@@ -15,8 +15,8 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * with a lightweight `react-native` (`Platform.OS = "web"`) shim so we test the EXACT client code
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
-async function loadClientModules() {
-  const [webBuild, transfersBuild, actionsBuild, editorBuild] = await Promise.all([
+async function loadClientModules(options: { paseoClients?: Map<string, unknown> } = {}) {
+  const [webBuild, transfersBuild, actionsBuild, editorBuild, localDesktopBuild, parsersBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
       entryPoints: ["client/web.ts"],
@@ -79,10 +79,34 @@ async function loadClientModules() {
         "zod",
       ],
     }),
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["client/local-desktop.ts"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      mainFields: ["module", "main"],
+      external: ["react", "react-native", "@getpaseo/plugin", "@getpaseo/plugin/client", "zod"],
+    }),
+    build({
+      absWorkingDir: repoRoot,
+      entryPoints: ["shared/mount-parsers.ts"],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "neutral",
+      target: "es2020",
+      mainFields: ["module", "main"],
+      external: ["zod"],
+    }),
   ]);
 
   const sharedGlobal: Record<string, unknown> = {
     Uint8Array,
+    Uint32Array,
+    Int16Array,
     DataView,
     ArrayBuffer,
     Map,
@@ -90,6 +114,7 @@ async function loadClientModules() {
     Date,
     Promise,
     Error,
+    URL,
     setTimeout,
     clearTimeout,
     crypto: globalThis.crypto,
@@ -124,6 +149,11 @@ async function loadClientModules() {
           useTranslation: () => ({ t: (k: string) => k }),
           useToast: () => ({ show: () => {}, error: () => {} }),
           useHosts: () => [],
+          getPaseoClient: (serverId: string) => {
+            const client = options.paseoClients?.get(serverId);
+            if (!client) throw new Error(`Unknown host: ${serverId}`);
+            return client;
+          },
           useSettings: () => ({ status: "loading" }),
           SettingsCard: () => null,
           SettingsRow: () => null,
@@ -163,7 +193,15 @@ async function loadClientModules() {
     editorBuild.outputFiles[0].text,
     "editor.cjs",
   ) as typeof import("../../client/editor");
-  return { web, transfers, actions, editor };
+  const localDesktop = evalMod(
+    localDesktopBuild.outputFiles[0].text,
+    "local-desktop.cjs",
+  ) as typeof import("../../client/local-desktop");
+  const parsers = evalMod(
+    parsersBuild.outputFiles[0].text,
+    "mount-parsers.cjs",
+  ) as typeof import("../../shared/mount-parsers");
+  return { web, transfers, actions, editor, localDesktop, parsers };
 }
 
 function makeFakeFile(name: string, content: string) {
@@ -341,7 +379,7 @@ test("floating context menu clamps cleanly, zero-pairing desktop bridge auto-rou
   // 3. Direct side-editor unified line diff computes accurate context, removals, and additions
   const diff = editor.computeLineDiff("line1\nold2\nline3", "line1\nnew2a\nnew2b\nline3");
   assert.deepEqual(
-    diff.map((d) => [d.kind, d.text]),
+    JSON.parse(JSON.stringify(diff.map((d) => [d.kind, d.text]))),
     [
       ["context", "line1"],
       ["del", "old2"],
@@ -1124,4 +1162,251 @@ test("Round 5 client (#24): lost upload.finish retried when lease is transferrin
   assert.equal(finalSnap.find((it) => it.name === "first-unknown.txt")?.phase, "indeterminate");
   assert.equal(finalSnap.find((it) => it.name === "second-queued.txt")?.phase, "committed");
   qSlotRelease.dispose();
+});
+
+test("shared pure SHA-256 matches node:crypto and zero-install local desktop bridge reveals SSH files on macOS & Windows without local plugin", async () => {
+  const macTerminalCalls: Array<{ command?: string; args?: string[]; cwd?: string }> = [];
+  let macProbeKills = 0;
+  const winTerminalCalls: Array<{ command?: string; args?: string[]; cwd?: string }> = [];
+  let winProbeKills = 0;
+
+  const mockClients = new Map<string, unknown>([
+    [
+      "srv_local_mac",
+      {
+        hosts: {
+          list: async () => ({
+            self: { serverId: "srv_local_mac", label: "MacBook Pro" },
+            hosts: [
+              {
+                serverId: "srv_ssh_linux",
+                label: "Ubuntu Dev",
+                targetDescription: "ssh://alice@192.168.1.50:2222 (daemon port 6767)",
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "wks_bridge_mac",
+                name: "FilePort Desktop Bridge",
+                title: "FilePort Desktop Bridge",
+                workspaceDirectory: "/tmp",
+              },
+            ],
+          }),
+          create: async () => ({ id: "wks_bridge_mac", directory: "/tmp" }),
+        },
+        terminals: {
+          create: async (opts: { command?: string; args?: string[]; cwd?: string }) => {
+            macTerminalCalls.push(opts);
+            const isProbe = opts.command === "/bin/sh";
+            return {
+              id: `term-mac-${macTerminalCalls.length}`,
+              capture: async () => ({
+                lines: isProbe
+                  ? [
+                      "Darwin",
+                      "HOME=/Users/alice",
+                      "===FP_MNT===",
+                      "alice@devbox: on /Volumes/devbox (macfuse, nodev, nosuid)",
+                      "===FP_GIO===",
+                      "===FP_GVFS===",
+                      "===FP_SSH===",
+                      "Host devbox",
+                      "  HostName 192.168.1.50",
+                      "  User alice",
+                      "  Port 2222",
+                      "===FP_END===",
+                    ]
+                  : [],
+                totalLines: 12,
+              }),
+              kill: async () => {
+                if (isProbe) macProbeKills += 1;
+              },
+            };
+          },
+        },
+      },
+    ],
+    [
+      "srv_local_win",
+      {
+        hosts: {
+          list: async () => ({
+            self: { serverId: "srv_local_win", label: "Windows Desktop" },
+            hosts: [
+              {
+                serverId: "srv_ssh_win_target",
+                label: "Prod Linux",
+                targetDescription: "ssh://bob@10.0.0.8:22 (daemon port 6767)",
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "wks_existing_win",
+                name: "Main Project",
+                workspaceDirectory: "C:\\Users\\bob\\code",
+              },
+            ],
+          }),
+          create: async () => ({ id: "wks_bridge_win", directory: "C:\\Windows" }),
+        },
+        terminals: {
+          create: async (opts: { command?: string; args?: string[]; cwd?: string }) => {
+            winTerminalCalls.push(opts);
+            const isProbe = opts.command?.toLowerCase().endsWith("powershell.exe") && opts.args?.includes("-Command");
+            return {
+              id: `term-win-${winTerminalCalls.length}`,
+              capture: async () => ({
+                lines: isProbe
+                  ? [
+                      "WIN32",
+                      "HOME=C:\\Users\\bob",
+                      "===FP_SMB===",
+                      JSON.stringify([
+                        { LocalPath: "Z:", RemotePath: "\\\\sshfs.r\\bob@10.0.0.8\\srv\\repo", Status: "OK" },
+                      ]),
+                      "===FP_NET===",
+                      "===FP_SSH===",
+                      "===FP_END===",
+                    ]
+                  : [],
+                totalLines: 8,
+              }),
+              kill: async () => {
+                if (isProbe) winProbeKills += 1;
+              },
+            };
+          },
+        },
+      },
+    ],
+  ]);
+
+  const { localDesktop, parsers } = await loadClientModules({ paseoClients: mockClients });
+
+  // 1. Pure SHA-256 matches Node crypto byte-for-byte across empty, ASCII, and CJK UTF-8 strings
+  for (const sample of ["", "hello world", "darwin|macfuse|/Volumes/dev|alice|192.168.1.50||/srv", "文件管理器测试🚀"]) {
+    const expected = createHash("sha256").update(sample, "utf8").digest("hex");
+    assert.equal(parsers.sha256HexPure(sample), expected);
+  }
+
+  // 2. macOS Zero-Install Bridge: discovers local daemon L, expands ~/.ssh/config alias (`devbox` <-> `192.168.1.50`),
+  //    matches home-relative SSHFS mount via `remoteHomePath`, kills probe immediately, and reveals in Finder!
+  localDesktop.clearZeroInstallDesktopCache();
+  const macBridge = await localDesktop.warmZeroInstallLocalDesktop({
+    currentHostId: "srv_ssh_linux",
+    hosts: [
+      { serverId: "srv_local_mac", label: "MacBook Pro", status: "online" },
+      { serverId: "srv_ssh_linux", label: "Ubuntu Dev", status: "online" },
+    ],
+  });
+  assert.ok(macBridge, "Expected zero-install macOS bridge");
+  assert.equal(macProbeKills, 1, "Background probe terminal must be killed immediately after ===FP_END===");
+  assert.equal(macTerminalCalls.length, 1);
+
+  const macReveal1 = await macBridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_ssh_linux",
+    remoteHostName: "ubuntu-dev",
+    remoteHomePath: "/home/alice",
+    sshTargetHint: "ssh://alice@192.168.1.50:2222 (daemon port 6767)",
+    remotePath: "/home/alice/repo/src/main.c",
+    remoteParentDir: "/home/alice/repo/src",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "reveal",
+  });
+  assert.equal(macReveal1.status, "launched");
+  assert.equal(macReveal1.targetLabel, "Finder");
+  assert.equal(macTerminalCalls.length, 2, "Second click must launch directly with ZERO extra probe");
+  assert.equal(macTerminalCalls[1].command, "/usr/bin/open");
+  assert.deepEqual(JSON.parse(JSON.stringify(macTerminalCalls[1].args)), ["-R", "/Volumes/devbox/repo/src/main.c"]);
+
+  // Second click reuses cached mounts in 0ms (no re-probe!)
+  const macReveal2 = await macBridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_ssh_linux",
+    remoteHostName: "ubuntu-dev",
+    remoteHomePath: "/home/alice",
+    remotePath: "/home/alice/repo/README.md",
+    remoteParentDir: "/home/alice/repo",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "reveal",
+  });
+  assert.equal(macReveal2.status, "launched");
+  assert.equal(macTerminalCalls.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(macTerminalCalls[2].args)), ["-R", "/Volumes/devbox/repo/README.md"]);
+
+  // 3. Windows Zero-Install Bridge: discovers Z:\ SSHFS-Win share, launches explorer.exe /select, AND supports custom saved mappings!
+  const winBridge = await localDesktop.warmZeroInstallLocalDesktop({
+    currentHostId: "srv_ssh_win_target",
+    hosts: [
+      { serverId: "srv_local_win", label: "Windows Desktop", status: "online" },
+      { serverId: "srv_ssh_win_target", label: "Prod Linux", status: "online" },
+    ],
+  });
+  assert.ok(winBridge, "Expected zero-install Windows bridge");
+  assert.equal(winProbeKills, 1);
+
+  const winReveal = await winBridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_ssh_win_target",
+    remoteHostName: "prod-box",
+    remotePath: "/srv/repo/src/app.ts",
+    remoteParentDir: "/srv/repo/src",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "reveal",
+  });
+  assert.equal(winReveal.status, "launched");
+  assert.equal(winReveal.targetLabel, "File Explorer");
+  assert.equal(winTerminalCalls.at(-1)?.command, "C:\\Windows\\explorer.exe");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(winTerminalCalls.at(-1)?.args)),
+    ["/select,Z:\\src\\app.ts"],
+  );
+
+  // Custom saved mapping override (`saveMapping`) resolves immediately without local plugin!
+  const listBefore = await winBridge.listMappings();
+  const saved = await winBridge.saveMapping(listBefore.revision, {
+    id: "map-custom-y",
+    desktopHostId: "srv_local_win",
+    remoteHostId: "srv_ssh_win_target",
+    remoteHostLabel: "Prod Linux",
+    remotePrefix: "/opt/custom",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
+    localPrefix: "Y:\\custom",
+    protocol: "sshfs",
+    mountIdentity: null,
+    sshHost: "10.0.0.8",
+    sshUser: "bob",
+    sshPort: 22,
+    enabled: true,
+  });
+  assert.equal(saved.status, "saved");
+  const customReveal = await winBridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_ssh_win_target",
+    remotePath: "/opt/custom/data/config.json",
+    remoteParentDir: "/opt/custom/data",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "reveal",
+  });
+  assert.equal(customReveal.status, "launched");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(winTerminalCalls.at(-1)?.args)),
+    ["/select,Y:\\custom\\data\\config.json"],
+  );
 });
