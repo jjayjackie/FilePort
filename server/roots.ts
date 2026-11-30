@@ -354,6 +354,23 @@ export class RootManager {
     if (this.isExcludedInternalPath(resolvedLexical)) {
       throw new Error("Access to FilePort private plugin data is forbidden");
     }
+
+    // Handle the exact authorized root directory itself (whose parent lies outside the grant).
+    const initialStat = await lstat(resolvedLexical);
+    if (!initialStat.isSymbolicLink()) {
+      const canonicalSelf = await realpath(resolvedLexical);
+      const exactRoot = this.findAuthorizingRoot(session, canonicalSelf);
+      if (exactRoot && exactRoot.canonicalPath === canonicalSelf) {
+        if (exactRoot.identity) {
+          const bigSt = await lstat(canonicalSelf, { bigint: true });
+          if (String(bigSt.dev) !== exactRoot.identity.dev || String(bigSt.ino) !== exactRoot.identity.ino) {
+            throw new Error("Authorized root directory identity changed on disk");
+          }
+        }
+        return { root: exactRoot, canonicalParent: dirname(canonicalSelf), finalStat: initialStat };
+      }
+    }
+
     const parentPath = dirname(resolvedLexical);
     const canonicalParent = await realpath(parentPath);
     const parentRoot = this.findAuthorizingRoot(session, canonicalParent);
@@ -383,7 +400,7 @@ export class RootManager {
       }
     }
 
-    const finalStat = await lstat(resolvedLexical);
+    const finalStat = initialStat;
     if (!finalStat.isSymbolicLink()) {
       const canonicalFinal = await realpath(resolvedLexical);
       const finalRoot = this.findAuthorizingRoot(session, canonicalFinal);

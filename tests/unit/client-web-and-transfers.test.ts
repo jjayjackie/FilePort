@@ -402,9 +402,14 @@ test("TransferQueue blocks colliding subtrees without flattening, unblocks unrel
   assert.equal(prepareCalled, false);
 
   // 5. Active download can be cancelled during preparation and triggers jobCancel cleanly!
+  let prepareStarted = false;
   let jobCancelCalled = false;
   const cancellableDlRpc: TransferRpcBindings = {
     ...mockRpc,
+    downloadPrepare: async () => {
+      prepareStarted = true;
+      return { jobId: "9".repeat(64) };
+    },
     jobCancel: async () => {
       jobCancelCalled = true;
       return {
@@ -425,9 +430,9 @@ test("TransferQueue blocks colliding subtrees without flattening, unblocks unrel
     format: "tar",
     saveTarget: { status: "blob_fallback" },
   });
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     const dlItem = queue.getSnapshot().find((it) => it.direction === "download");
-    if (dlItem) {
+    if (dlItem && prepareStarted) {
       queue.cancel(dlItem.id);
       break;
     }

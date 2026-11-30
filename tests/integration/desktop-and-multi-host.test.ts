@@ -355,7 +355,7 @@ test("two-daemon scenario: out-of-band file pairing, request-bound proofs, remou
     assert.equal(edited.status, "saved");
     await assert.rejects(
       () => desktopService.desktopResolver.openAction({ deviceId, actionToken: tokBeforeEdit.actionToken! }),
-      /mapping changed|disabled/i,
+      /mappings? changed|disabled/i,
     );
     const reenabled = await desktopService.mappings.save(edited.revision, {
       ...edited.mappings[0],

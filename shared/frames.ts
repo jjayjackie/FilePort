@@ -277,10 +277,11 @@ export function isValidWindowsSegmentName(name: string): boolean {
   return !WINDOWS_RESERVED_BASENAMES.has(stem);
 }
 
-/** Rejects Windows device namespaces (`\\.\`, `\\?\`, `//./`, `//?/`) and drive-relative paths (`C:foo`). */
+/** Rejects Windows device namespaces (`\\.\`, `\\?\`, `\??\`, `//./`, `//?/`) and drive-relative paths (`C:foo`). */
 export function isUnsafeWindowsNamespace(candidate: string): boolean {
   const normalized = candidate.trim().replaceAll("/", "\\");
   if (/^\\\\[.?]\\/.test(normalized)) return true;
+  if (/^\\\?\?\\/.test(normalized)) return true;
   if (/^[a-zA-Z]:(?!\\)/.test(normalized)) return true;
   return false;
 }

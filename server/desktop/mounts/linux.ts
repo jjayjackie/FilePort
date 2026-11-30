@@ -119,6 +119,13 @@ export function parseLinuxMountInfo(content: string): DiscoveredMount[] {
     }
 
     if (mountRoot && mountRoot !== "/") {
+      const cleanRoot = mountRoot.startsWith("/") ? mountRoot : `/${mountRoot}`;
+      if (remotePrefix) {
+        remotePrefix =
+          remotePrefix === "/"
+            ? cleanRoot
+            : `${remotePrefix.replace(/\/+$/, "")}${cleanRoot}`;
+      }
       requiresExplicitMapping = true;
       note = `Subdirectory bind mount (root ${mountRoot}) requires confirming the effective remote prefix`;
     }
