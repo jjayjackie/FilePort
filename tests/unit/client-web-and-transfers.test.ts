@@ -7,7 +7,7 @@ import vm from "node:vm";
 import type { TransferRpcBindings } from "../../client/transfers";
 import type { FileEntry } from "../../shared/schemas";
 
-const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
 
 /**
  * Compiles and evaluates client modules in Node using esbuild CJS output (matching Paseo's compiler)

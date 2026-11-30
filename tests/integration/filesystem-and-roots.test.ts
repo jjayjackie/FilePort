@@ -145,7 +145,7 @@ test("most-specific-grant-wins protects narrower read-only configured root & liv
     });
     const opened = await fx.service.openSession("wks_demo");
     // Grant broader parentDir as WRITABLE
-    await fx.service.roots.grantRoot(opened.session, fx.parentDir, "write");
+    const parentGranted = await fx.service.roots.grantRoot(opened.session, fx.parentDir, "write");
 
     // Inside narrower read-only configured root, writes MUST STILL BE DENIED!
     const roDir = await fx.service.fs.resolvePath(opened.session, fx.siblingDir);
@@ -163,10 +163,7 @@ test("most-specific-grant-wins protects narrower read-only configured root & liv
     assert.equal(blockedWrite.conflict?.code, "boundary_denied");
 
     // Live reconciliation: remove configured root and revoke parent -> handle becomes unusable
-    const parentGrant = opened.roots.concat(fx.service.roots.listSessionRoots(opened.session)).find((r) => r.origin === "granted");
-    if (parentGrant) {
-      await fx.service.roots.revokeRoot(opened.session, parentGrant.rootId);
-    }
+    await fx.service.roots.revokeRoot(opened.session, parentGranted.root.rootId);
     await fx.setSettings({ preconfiguredRoots: [] });
     await assert.rejects(
       () =>
