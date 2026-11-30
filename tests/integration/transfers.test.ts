@@ -947,6 +947,105 @@ test("Round 5 transfers: replace race preserves competing save, Windows inherite
     });
     assert.equal(sibDone.status, "committed");
     assert.equal(await readFile(join(fx.wsDir, "sibling-worker-safe.txt"), "utf8"), "LIVE-SIBLING-WORKER-STAGE");
+
+    // 7. Post-displacement journal failure during upload Replace MUST immediately restore the displaced original!
+    const dispFailPath = join(fx.wsDir, "replace-journal-fail.txt");
+    await writeFile(dispFailPath, "KEEP-ORIGINAL-ON-JOURNAL-ERR", "utf8");
+    const dispFailSt = await lstat(dispFailPath, { bigint: true });
+    const dispFailOp = randomUUID();
+    const dispFailPayload = Buffer.from("NEW-REPLACE-CONTENT", "utf8");
+    const dispFailHash = createHash("sha256").update(dispFailPayload).digest("hex");
+    const dispFailBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "replace-journal-fail.txt",
+      size: dispFailPayload.byteLength,
+      policy: "replace",
+      expectedDestRev: formatRevision(dispFailSt),
+      op: dispFailOp,
+    });
+    assert.equal(dispFailBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(dispFailBegin.transfer!, 0, dispFailPayload));
+
+    const origUpdateEvidence = fx.service.journal.updateIntentEvidence.bind(fx.service.journal);
+    let failPublishingWriteOnce = true;
+    fx.service.journal.updateIntentEvidence = async (op, evidence) => {
+      if (op === dispFailOp && evidence.phase === "publishing" && failPublishingWriteOnce) {
+        failPublishingWriteOnce = false;
+        throw new Error("Simulated journal write failure right after backup displacement");
+      }
+      return origUpdateEvidence(op, evidence);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          fx.service.transfers.finishUpload({
+            transfer: dispFailBegin.transfer!,
+            size: dispFailPayload.byteLength,
+            sha256: dispFailHash,
+            op: dispFailOp,
+          }),
+        /Simulated journal write failure/,
+      );
+    } finally {
+      fx.service.journal.updateIntentEvidence = origUpdateEvidence;
+    }
+    assert.equal(
+      await readFile(dispFailPath, "utf8"),
+      "KEEP-ORIGINAL-ON-JOURNAL-ERR",
+      "Displaced original MUST be immediately rolled back if post-displacement journal write fails!",
+    );
+
+    // 8. When a competing file blocks rollback after post-displacement journal failure, BOTH competing file and backup survive,
+    //    and the receipt settles as `indeterminate` (with warnings & preserved evidence), NEVER erasing evidence as `failed`!
+    const blockedRbPath = join(fx.wsDir, "replace-rollback-blocked.txt");
+    await writeFile(blockedRbPath, "DISPLACED-ORIGINAL-BYTES", "utf8");
+    const blockedRbSt = await lstat(blockedRbPath, { bigint: true });
+    const blockedRbOp = randomUUID();
+    const blockedRbPayload = Buffer.from("REPLACE-BLOCKED-UPLOAD", "utf8");
+    const blockedRbHash = createHash("sha256").update(blockedRbPayload).digest("hex");
+    const blockedRbBegin = await fx.service.transfers.beginUpload({
+      session: fx.opened.session,
+      parent: fx.opened.initialDir.dir,
+      name: "replace-rollback-blocked.txt",
+      size: blockedRbPayload.byteLength,
+      policy: "replace",
+      expectedDestRev: formatRevision(blockedRbSt),
+      op: blockedRbOp,
+    });
+    assert.equal(blockedRbBegin.status, "ready");
+    await fx.service.transfers.putBinaryChunk(encodeUploadFrame(blockedRbBegin.transfer!, 0, blockedRbPayload));
+
+    const captured: { backupPath: string | null } = { backupPath: null };
+    fx.service.journal.updateIntentEvidence = async (op, evidence) => {
+      if (op === blockedRbOp && evidence.phase === "publishing") {
+        captured.backupPath = evidence.backupPath ?? null;
+        // Competing editor saves a brand-new file at `blockedRbPath` before rollback runs!
+        await writeFile(blockedRbPath, "COMPETING-NEW-SAVE", "utf8");
+        throw new Error("Simulated journal error while destination is concurrently re-occupied");
+      }
+      return origUpdateEvidence(op, evidence);
+    };
+    let blockedRbReceipt;
+    try {
+      blockedRbReceipt = await fx.service.transfers.finishUpload({
+        transfer: blockedRbBegin.transfer!,
+        size: blockedRbPayload.byteLength,
+        sha256: blockedRbHash,
+        op: blockedRbOp,
+      });
+    } finally {
+      fx.service.journal.updateIntentEvidence = origUpdateEvidence;
+    }
+    assert.equal(blockedRbReceipt.status, "indeterminate");
+    assert.ok((blockedRbReceipt.warnings?.length ?? 0) >= 1);
+    assert.ok(OperationReceiptSchema.safeParse(blockedRbReceipt).success);
+    assert.equal(await readFile(blockedRbPath, "utf8"), "COMPETING-NEW-SAVE");
+    assert.ok(captured.backupPath);
+    assert.equal(await readFile(captured.backupPath, "utf8"), "DISPLACED-ORIGINAL-BYTES");
+    const blockedRbStatus = await fx.service.transfers.getStatus(blockedRbBegin.transfer!);
+    assert.equal(blockedRbStatus.phase, "indeterminate");
+    assert.ok(TransferStatusSchema.safeParse(blockedRbStatus).success);
   } finally {
     await fx.cleanup();
   }

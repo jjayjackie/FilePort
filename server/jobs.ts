@@ -562,6 +562,7 @@ export class JobManager {
     const destRoot = destResolved.root;
 
     void (async () => {
+      let hadUnrestoredBackup = false;
       try {
         const counter = { count: 0 };
         let itemIndex = 0;
@@ -689,6 +690,28 @@ export class JobManager {
             let publishedDest = false;
             const expectedKind = entryKindFromStats(srcStat);
 
+            const restoreDisplacedBackupIfNeeded = async (): Promise<void> => {
+              if (!verifiedBackup || publishedDest) return;
+              const rb = await rollbackBackupSafe(
+                verifiedBackup.backupPath,
+                decision.destPath,
+                verifiedBackup.backupIdentity,
+              );
+              if (rb.restored) {
+                verifiedBackup = null;
+              } else {
+                hadUnrestoredBackup = true;
+                job.conflicts.push(
+                  makeConflict({
+                    code: "partial_cleanup",
+                    message: `Displaced backup could not be restored automatically and was preserved on disk: ${basename(verifiedBackup.backupPath)}`,
+                    affectedNames: [basename(verifiedBackup.backupPath)],
+                    affectedCount: 1,
+                  }),
+                );
+              }
+            };
+
             const displaceTargetVerified = async (): Promise<
               { ok: true; backup: VerifiedBackupResult | null } | { ok: false }
             > => {
@@ -771,6 +794,8 @@ export class JobManager {
                 }
                 throw err;
               }
+              // Take immediate rollback ownership BEFORE any subsequent journal write!
+              verifiedBackup = createdBackup;
               await this.journal.upsertBatchItemEvidence(input.op, {
                 itemKey,
                 phase: "backup_created",
@@ -888,14 +913,7 @@ export class JobManager {
                   } catch (error) {
                     const code = (error as NodeJS.ErrnoException)?.code;
                     if (code === "EEXIST") {
-                      if (verifiedBackup) {
-                        const rb = await rollbackBackupSafe(
-                          verifiedBackup.backupPath,
-                          decision.destPath,
-                          verifiedBackup.backupIdentity,
-                        );
-                        if (rb.restored) verifiedBackup = null;
-                      }
+                      await restoreDisplacedBackupIfNeeded();
                       job.conflicts.push(
                         makeConflict({
                           code: "exists",
@@ -907,14 +925,7 @@ export class JobManager {
                       return;
                     }
                     if (code === "EOPNOTSUPP") {
-                      if (verifiedBackup) {
-                        const rb = await rollbackBackupSafe(
-                          verifiedBackup.backupPath,
-                          decision.destPath,
-                          verifiedBackup.backupIdentity,
-                        );
-                        if (rb.restored) verifiedBackup = null;
-                      }
+                      await restoreDisplacedBackupIfNeeded();
                       job.conflicts.push(
                         makeConflict({
                           code: "unsupported",
@@ -1005,14 +1016,7 @@ export class JobManager {
                       }
                     } catch (err) {
                       if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-                        if (verifiedBackup) {
-                          const rb = await rollbackBackupSafe(
-                            verifiedBackup.backupPath,
-                            decision.destPath,
-                            verifiedBackup.backupIdentity,
-                          );
-                          if (rb.restored) verifiedBackup = null;
-                        }
+                        await restoreDisplacedBackupIfNeeded();
                         job.conflicts.push(
                           makeConflict({
                             code: "exists",
@@ -1043,14 +1047,7 @@ export class JobManager {
                       }
                     } catch (err) {
                       if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-                        if (verifiedBackup) {
-                          const rb = await rollbackBackupSafe(
-                            verifiedBackup.backupPath,
-                            decision.destPath,
-                            verifiedBackup.backupIdentity,
-                          );
-                          if (rb.restored) verifiedBackup = null;
-                        }
+                        await restoreDisplacedBackupIfNeeded();
                         job.conflicts.push(
                           makeConflict({
                             code: "exists",
@@ -1173,14 +1170,7 @@ export class JobManager {
                     }
                   } catch (err) {
                     if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-                      if (verifiedBackup) {
-                        const rb = await rollbackBackupSafe(
-                          verifiedBackup.backupPath,
-                          decision.destPath,
-                          verifiedBackup.backupIdentity,
-                        );
-                        if (rb.restored) verifiedBackup = null;
-                      }
+                      await restoreDisplacedBackupIfNeeded();
                       job.conflicts.push(
                         makeConflict({
                           code: "exists",
@@ -1211,14 +1201,7 @@ export class JobManager {
                     }
                   } catch (err) {
                     if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-                      if (verifiedBackup) {
-                        const rb = await rollbackBackupSafe(
-                          verifiedBackup.backupPath,
-                          decision.destPath,
-                          verifiedBackup.backupIdentity,
-                        );
-                        if (rb.restored) verifiedBackup = null;
-                      }
+                      await restoreDisplacedBackupIfNeeded();
                       job.conflicts.push(
                         makeConflict({
                           code: "exists",
@@ -1269,16 +1252,7 @@ export class JobManager {
                 stageDest = null;
                 stageIdentity = undefined;
               }
-              if (verifiedBackup && !publishedDest) {
-                const rb = await rollbackBackupSafe(
-                  verifiedBackup.backupPath,
-                  decision.destPath,
-                  verifiedBackup.backupIdentity,
-                );
-                if (rb.restored) {
-                  verifiedBackup = null;
-                }
-              }
+              await restoreDisplacedBackupIfNeeded();
               throw error;
             } finally {
               if (stageDest && stageIdentity) {
@@ -1309,9 +1283,10 @@ export class JobManager {
             requestHash,
             {
               op: input.op,
-              status: job.status === "completed" ? "committed" : "failed",
+              status: hadUnrestoredBackup ? "indeterminate" : job.status === "completed" ? "committed" : "failed",
               entry: job.committedItems[0],
               conflict: job.conflicts[0],
+              ...(job.conflicts.length > 0 ? { warnings: job.conflicts.slice(0, 10) } : {}),
               message: job.error ? boundWireText(job.error, 512) : undefined,
               committedAt: new Date().toISOString(),
             },
@@ -1329,6 +1304,7 @@ export class JobManager {
             {
               ownerWorkspaceRoot: destResolved.session.workspaceGrant.canonicalPath,
               rawRequestHash,
+              preserveEvidence: hadUnrestoredBackup,
             },
           );
         } catch (settleErr) {
@@ -1342,6 +1318,7 @@ export class JobManager {
       } catch (error) {
         job.status = controller.signal.aborted ? "cancelled" : "failed";
         job.error = boundWireText(error instanceof Error ? error.message : String(error), 512);
+        const preserveEvidence = hadUnrestoredBackup || job.committedItems.length > 0;
         try {
           await this.journal.recordSettled(
             input.op,
@@ -1349,7 +1326,8 @@ export class JobManager {
             requestHash,
             {
               op: input.op,
-              status: "failed",
+              status: preserveEvidence ? "indeterminate" : "failed",
+              ...(job.conflicts.length > 0 ? { warnings: job.conflicts.slice(0, 10) } : {}),
               message: job.error,
               committedAt: new Date().toISOString(),
             },
@@ -1363,6 +1341,11 @@ export class JobManager {
                 policy: input.policy,
                 canonicalSourcePaths: sourcePathsForHash,
               },
+            },
+            {
+              ownerWorkspaceRoot: destResolved.session.workspaceGrant.canonicalPath,
+              rawRequestHash,
+              preserveEvidence,
             },
           );
         } catch (settleErr) {

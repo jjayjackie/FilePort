@@ -795,21 +795,6 @@ export class TrashService {
                 }
                 throw err;
               }
-              await updateEvidence({
-                phase: "backup_created",
-                targetPath: desiredPath,
-                priorTargetRev: verifiedBackup.expectedRev,
-                priorTargetIdentity: verifiedBackup.backupIdentity,
-                backupPath: verifiedBackup.backupPath,
-                backupIdentity: verifiedBackup.backupIdentity,
-                backupKind: verifiedBackup.backupKind,
-                backupExpectedRev: verifiedBackup.expectedRev,
-                backupPlanned: false,
-                stagePath: srcPayload,
-                stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
-                // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
-                stageDisposable: false,
-              });
               finalDest = desiredPath;
             } else {
               let allocated: string | null = null;
@@ -851,15 +836,6 @@ export class TrashService {
             };
           }
 
-          await updateEvidence({
-            phase: "publishing",
-            targetPath: finalDest,
-            stagePath: srcPayload,
-            stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
-            // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
-            stageDisposable: false,
-          });
-
           let restoredDest = false;
           let moveResult: {
             partialSourceCleanupError?: string;
@@ -868,6 +844,33 @@ export class TrashService {
           };
           const warnings: MutationConflict[] = [];
           try {
+            // Keep backup rollback ownership covering BOTH post-displacement journal updates AND publish!
+            if (verifiedBackup) {
+              await updateEvidence({
+                phase: "backup_created",
+                targetPath: desiredPath,
+                priorTargetRev: verifiedBackup.expectedRev,
+                priorTargetIdentity: verifiedBackup.backupIdentity,
+                backupPath: verifiedBackup.backupPath,
+                backupIdentity: verifiedBackup.backupIdentity,
+                backupKind: verifiedBackup.backupKind,
+                backupExpectedRev: verifiedBackup.expectedRev,
+                backupPlanned: false,
+                stagePath: srcPayload,
+                stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+                // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
+                stageDisposable: false,
+              });
+            }
+            await updateEvidence({
+              phase: "publishing",
+              targetPath: finalDest,
+              stagePath: srcPayload,
+              stageIdentity: { dev: String(srcStat.dev), ino: String(srcStat.ino) },
+              // CRITICAL: Trash payload is durable user data — crash recovery MUST NEVER delete it on rollback!
+              stageDisposable: false,
+            });
+
             // Always publish EXCLUSIVELY into the vacated or absent finalDest (NEVER overwrite-capable rename!).
             moveResult = await this.moveCrossVolumeAware({
               sourcePath: srcPayload,
@@ -916,16 +919,29 @@ export class TrashService {
               verifiedBackup = null;
             }
           } catch (error) {
+            let backupUnrestored = false;
             if (verifiedBackup && !restoredDest) {
               // Non-clobbering backup restore: retains backup if a competing entry appeared at desiredPath!
               const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
-              if (rb.restored) verifiedBackup = null;
+              if (rb.restored) {
+                verifiedBackup = null;
+              } else {
+                backupUnrestored = true;
+                warnings.push(
+                  makeConflict({
+                    code: "partial_cleanup",
+                    message: `Displaced restore backup could not be restored automatically and was preserved on disk: ${basename(verifiedBackup.backupPath)}`,
+                    affectedNames: [basename(verifiedBackup.backupPath)],
+                    affectedCount: 1,
+                  }),
+                );
+              }
             }
             if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
               const raced = await statOptional(finalDest);
               return {
                 op: input.op,
-                status: "conflict",
+                status: backupUnrestored ? "indeterminate" : "conflict",
                 conflict: makeConflict({
                   code: "exists",
                   message: `Competing entry appeared at restore destination: ${item.originalName}`,
@@ -933,6 +949,19 @@ export class TrashService {
                     ? await this.fsService.buildEntry(session, targetRootId, finalDest, raced)
                     : undefined,
                 }),
+                ...(warnings.length > 0 ? { warnings, message: warnings[0].message } : {}),
+                committedAt: new Date().toISOString(),
+              };
+            }
+            if (backupUnrestored) {
+              return {
+                op: input.op,
+                status: "indeterminate",
+                warnings,
+                message: safeTruncate(
+                  `${error instanceof Error ? error.message : String(error)}; ${warnings[0].message}`,
+                  512,
+                ),
                 committedAt: new Date().toISOString(),
               };
             }

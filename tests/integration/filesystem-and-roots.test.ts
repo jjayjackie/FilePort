@@ -1838,6 +1838,122 @@ test("Round 5 recovery, filesystem safety, isolation, trash authority/batching, 
       });
       await assert.rejects(() => readPrivateJson(leafFile), OwnerOnlyPermissionError);
     }
+
+    // 14. Post-displacement journal failure during Job Copy Replace AND Trash Restore Replace MUST immediately
+    //     roll back the displaced original file instead of stranding a hidden `.fileport-bak-*` file!
+    const fx2 = await createIsolatedFixture();
+    try {
+      const s2 = await fx2.service.openSession("wks_demo");
+      const srcDir = join(fx2.wsDir, "disp-src");
+      const dstDir = join(fx2.wsDir, "disp-dst");
+      await mkdir(srcDir, { recursive: true });
+      await mkdir(dstDir, { recursive: true });
+      await writeFile(join(srcDir, "target.txt"), "REPLACEMENT-COPY", "utf8");
+      await writeFile(join(dstDir, "target.txt"), "ORIGINAL-JOB-TARGET", "utf8");
+      const srcDirResolved = await fx2.service.fs.resolvePath(s2.session, srcDir);
+      const dstDirResolved = await fx2.service.fs.resolvePath(s2.session, dstDir);
+      const srcList = await fx2.service.fs.listDirectory({
+        session: s2.session,
+        dir: srcDirResolved.directory!.dir,
+        limit: 50,
+        hidden: false,
+        sort: "name",
+        direction: "asc",
+        bypassCache: true,
+      });
+      const srcTarget = srcList.items.find((e) => e.name === "target.txt")!;
+      const origUpsert = fx2.service.journal.upsertBatchItemEvidence.bind(fx2.service.journal);
+      let failJobBackupCreatedOnce = true;
+      fx2.service.journal.upsertBatchItemEvidence = async (op, item) => {
+        if (item.phase === "backup_created" && failJobBackupCreatedOnce) {
+          failJobBackupCreatedOnce = false;
+          throw new Error("Simulated journal failure on job backup_created");
+        }
+        return origUpsert(op, item);
+      };
+      try {
+        const repJob = await fx2.service.jobs.startCopyOrMove({
+          mode: "copy",
+          session: s2.session,
+          entries: [srcTarget.id],
+          destination: dstDirResolved.directory!.dir,
+          policy: "replace",
+          op: randomUUID(),
+        });
+        let repStatus = fx2.service.jobs.getStatus({ session: s2.session, jobId: repJob.jobId, limit: 20 });
+        for (let i = 0; i < 120 && repStatus.status === "running"; i += 1) {
+          await new Promise((r) => setTimeout(r, 25));
+          repStatus = fx2.service.jobs.getStatus({ session: s2.session, jobId: repJob.jobId, limit: 20 });
+        }
+        assert.equal(repStatus.status, "failed");
+      } finally {
+        fx2.service.journal.upsertBatchItemEvidence = origUpsert;
+      }
+      assert.equal(
+        await readFile(join(dstDir, "target.txt"), "utf8"),
+        "ORIGINAL-JOB-TARGET",
+        "Job replace MUST roll back displaced original if backup_created journal write throws!",
+      );
+
+      // Trash Restore Replace: fail `updateEvidence(phase: "backup_created")` right after backup displacement!
+      const trPath = join(fx2.wsDir, "restore-journal-fail.txt");
+      const trCreated = await fx2.service.fs.createEntry({
+        session: s2.session,
+        parent: s2.initialDir.dir,
+        kind: "file",
+        name: "restore-journal-fail.txt",
+        op: randomUUID(),
+      });
+      await writeFile(trPath, "TRASHED-VERSION", "utf8");
+      const trSt = await lstat(trPath, { bigint: true });
+      const trPut = await fx2.service.trash.put({
+        session: s2.session,
+        entries: [{ entry: trCreated.entry!.id, expectedRev: formatRevision(trSt) }],
+        op: randomUUID(),
+      });
+      const trId = trPut.trashed[0].trashId;
+      await writeFile(trPath, "LIVE-ORIGINAL-BEFORE-RESTORE", "utf8");
+
+      const origExec = fx2.service.journal.executeIdempotent.bind(fx2.service.journal);
+      let failTrashBackupCreatedOnce = true;
+      fx2.service.journal.executeIdempotent = async (op, scope, payload, runner, initialEv, opts) =>
+        origExec(
+          op,
+          scope,
+          payload,
+          (updateEv, markPub) =>
+            runner(async (ev) => {
+              if (scope === "trash.restore" && ev.phase === "backup_created" && failTrashBackupCreatedOnce) {
+                failTrashBackupCreatedOnce = false;
+                throw new Error("Simulated journal failure on trash.restore backup_created");
+              }
+              return updateEv(ev);
+            }, markPub),
+          initialEv,
+          opts,
+        );
+      try {
+        await assert.rejects(
+          () =>
+            fx2.service.trash.restore({
+              session: s2.session,
+              trashId: trId,
+              policy: "replace",
+              op: randomUUID(),
+            }),
+          /Simulated journal failure on trash\.restore/,
+        );
+      } finally {
+        fx2.service.journal.executeIdempotent = origExec;
+      }
+      assert.equal(
+        await readFile(trPath, "utf8"),
+        "LIVE-ORIGINAL-BEFORE-RESTORE",
+        "Trash restore replace MUST immediately roll back displaced original if backup_created journal write throws!",
+      );
+    } finally {
+      await fx2.cleanup();
+    }
   } finally {
     await fx.cleanup();
   }

@@ -1065,14 +1065,26 @@ export class OperationJournal {
         rawReceipt = await runner(updateEvidence, markPublished);
       } catch (error) {
         const cur = this.records.get(op);
-        if (filesystemPublished) {
-          // NEVER overwrite recovery evidence with a `failed` receipt after filesystem publication!
+        let unrestoredBackupOnDisk = false;
+        if (!filesystemPublished && cur?.evidence?.backupPath) {
+          const bakSnap = await readStatSnapshot(cur.evidence.backupPath);
+          if (bakSnap && (!cur.evidence.backupIdentity || sameIdentity(bakSnap, cur.evidence.backupIdentity))) {
+            unrestoredBackupOnDisk = true;
+          }
+        }
+        if (filesystemPublished || unrestoredBackupOnDisk) {
+          // NEVER overwrite recovery evidence with a `failed` receipt after filesystem publication
+          // OR while a displaced backup still resides unrestored on disk!
           const indeterminateReceipt = sanitizeReceipt({
             op,
             status: "indeterminate",
-            message: `Post-publication error (filesystem mutation already applied): ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            message: filesystemPublished
+              ? `Post-publication error (filesystem mutation already applied): ${
+                  error instanceof Error ? error.message : String(error)
+                }`
+              : `Operation failed while displaced backup remains on disk: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
             committedAt: new Date().toISOString(),
           });
           const settledIndeterminate = validateJournalRecord({

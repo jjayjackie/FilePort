@@ -989,6 +989,7 @@ export class TransferManager {
     let localTmpId: { dev: bigint; ino: bigint } | null = null;
     let filesystemPublished = false;
     let committedPublishedPath: string | null = null;
+    let activeReplaceBackup: VerifiedBackupResult | null = null;
 
     const cleanupLocalTmp = async () => {
       if (localWriter) {
@@ -1343,6 +1344,8 @@ export class TransferManager {
               }
               throw dispErr;
             }
+            // Take immediate rollback ownership BEFORE any subsequent journal write or publish attempt!
+            activeReplaceBackup = verifiedBackup;
 
             await this.journal.updateIntentEvidence(input.op, {
               phase: "publishing",
@@ -1367,6 +1370,7 @@ export class TransferManager {
                 mode: existingMode,
               });
               filesystemPublished = true;
+              activeReplaceBackup = null;
               committedPublishedPath = desiredPath;
               if (!pub.sourceRemoved) {
                 await unlinkIfOwned(stagePathToPublish, stageIdToPublish.dev, stageIdToPublish.ino);
@@ -1374,31 +1378,49 @@ export class TransferManager {
             } catch (pubErr) {
               const code = (pubErr as NodeJS.ErrnoException)?.code;
               if (code === "EEXIST" || code === "EOPNOTSUPP" || code === "ENOTSUP") {
-                await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+                const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+                if (rb.restored) {
+                  activeReplaceBackup = null;
+                }
                 await cleanupLocalTmp();
-                await this.cleanupUploadLease(lease, "conflict");
+                await this.cleanupUploadLease(lease, rb.restored ? "conflict" : "indeterminate");
                 const raced = await statOptional(desiredPath);
+                const conflict = makeConflict({
+                  code: code === "EEXIST" ? "revision_mismatch" : "unsupported",
+                  message:
+                    code === "EEXIST"
+                      ? `Competing save appeared at destination during replace: ${lease.targetName}`
+                      : pubErr instanceof Error
+                        ? pubErr.message
+                        : "Filesystem does not support exclusive replace publication",
+                  existingEntry: raced
+                    ? await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, raced)
+                    : undefined,
+                });
+                const warnings = rb.restored
+                  ? undefined
+                  : [
+                      makeConflict({
+                        code: "partial_cleanup",
+                        message: `Displaced original could not be restored because destination is occupied; preserved backup ${basename(verifiedBackup.backupPath)}`,
+                        affectedNames: [basename(verifiedBackup.backupPath)],
+                        affectedCount: 1,
+                      }),
+                    ];
                 const conflictReceipt: OperationReceipt = {
                   op: input.op,
-                  status: "conflict",
-                  conflict: makeConflict({
-                    code: code === "EEXIST" ? "revision_mismatch" : "unsupported",
-                    message:
-                      code === "EEXIST"
-                        ? `Competing save appeared at destination during replace: ${lease.targetName}`
-                        : pubErr instanceof Error
-                          ? pubErr.message
-                          : "Filesystem does not support exclusive replace publication",
-                    existingEntry: raced
-                      ? await this.fsService.buildEntry(session, currentRoot.rootId, desiredPath, raced)
-                      : undefined,
-                  }),
+                  status: rb.restored ? "conflict" : "indeterminate",
+                  conflict,
+                  ...(warnings ? { warnings, message: warnings[0].message } : {}),
                   committedAt: new Date().toISOString(),
                 };
                 lease.finalReceipt = conflictReceipt;
                 return conflictReceipt;
               }
-              await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+              const rb = await rollbackBackupSafe(verifiedBackup.backupPath, desiredPath, verifiedBackup.backupIdentity);
+              if (rb.restored) {
+                activeReplaceBackup = null;
+              }
               throw pubErr;
             }
 
@@ -1801,6 +1823,38 @@ export class TransferManager {
           .catch(() => {});
         await this.persistStageManifest(true);
         return indeterminate;
+      }
+      if (activeReplaceBackup) {
+        const rb = await rollbackBackupSafe(activeReplaceBackup.backupPath, desiredPath, activeReplaceBackup.backupIdentity);
+        if (rb.restored) {
+          activeReplaceBackup = null;
+        } else {
+          const retainedName = basename(activeReplaceBackup.backupPath);
+          const warning = makeConflict({
+            code: "partial_cleanup",
+            message: `Replace upload failed and displaced backup could not be restored automatically; preserved on disk as ${retainedName}`,
+            affectedNames: [retainedName],
+            affectedCount: 1,
+          });
+          await cleanupLocalTmp();
+          await this.cleanupUploadLease(lease, "indeterminate", warning.message);
+          const indeterminate: OperationReceipt = {
+            op: input.op,
+            status: "indeterminate",
+            warnings: [warning],
+            message: boundWireText(`${boundedMessage}; ${warning.message}`, 512),
+            committedAt: new Date().toISOString(),
+          };
+          lease.finalReceipt = indeterminate;
+          await this.journal
+            .recordSettled(input.op, "upload", lease.requestHash, indeterminate, undefined, {
+              ownerWorkspaceRoot: session.workspaceGrant.canonicalPath,
+              preserveEvidence: true,
+            })
+            .catch(() => {});
+          await this.persistStageManifest(true);
+          return indeterminate;
+        }
       }
       await cleanupLocalTmp();
       const targetPhase: TransferPhase = lease.abortedByRevocation ? "aborted" : "failed";
