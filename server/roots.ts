@@ -497,7 +497,7 @@ export class RootManager {
     canonicalPath: string;
   }> {
     const resolvedLexical = resolve(targetLexicalPath);
-    const { root } = await this.assertConfinedNoSymlinkAncestors(session, resolvedLexical, {
+    await this.assertConfinedNoSymlinkAncestors(session, resolvedLexical, {
       allowFinalSymlink: false,
     });
     const preStat = await lstat(resolvedLexical, { bigint: true });
