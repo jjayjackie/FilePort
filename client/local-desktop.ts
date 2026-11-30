@@ -1111,6 +1111,109 @@ function createZeroInstallBridge(
         candidates: [],
       };
     },
+    async pasteClipboardToMount(inp) {
+      const resolved = resolveCandidatesSync({
+        mode: "remote_mount",
+        remoteHostId: inp.remoteHostId,
+        remoteHostName: inp.remoteHostName,
+        remoteHomePath: inp.remoteHomePath,
+        sshTargetHint: inp.sshTargetHint,
+        remotePath: inp.remoteDestDir,
+        remoteParentDir: inp.remoteDestDir,
+        remoteFlavor: inp.remoteFlavor,
+        targetKind: "directory",
+        action: "reveal",
+      });
+      if (resolved.status !== "matched" || !resolved.localPath) {
+        return { copiedCount: 0 };
+      }
+      const api = getPaseoClient(fullState.localServerId);
+      const destLocal = resolved.localPath;
+      let command: string;
+      let args: string[];
+
+      if (fullState.os === "win32") {
+        const destB64 = encodeUtf8Base64(destLocal.replaceAll("/", "\\"));
+        const ps = [
+          "$ErrorActionPreference = 'SilentlyContinue';",
+          "Add-Type -AssemblyName System.Windows.Forms;",
+          `$dest = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${destB64}'));`,
+          "$files = [System.Windows.Forms.Clipboard]::GetFileDropList();",
+          "$copied = 0;",
+          "if ($files -and $files.Count -gt 0 -and (Test-Path -LiteralPath $dest -PathType Container)) {",
+          "  foreach ($src in $files) {",
+          "    if (-not $src -or -not (Test-Path -LiteralPath $src)) { continue }",
+          "    $leaf = Split-Path -Leaf $src;",
+          "    $target = Join-Path $dest $leaf;",
+          "    $idx = 1;",
+          "    while (Test-Path -LiteralPath $target) {",
+          "      $base = [System.IO.Path]::GetFileNameWithoutExtension($leaf);",
+          "      $ext = [System.IO.Path]::GetExtension($leaf);",
+          "      $target = Join-Path $dest ($base + ' (' + $idx + ')' + $ext);",
+          "      $idx++;",
+          "    }",
+          "    Copy-Item -LiteralPath $src -Destination $target -Recurse -Force;",
+          "    if (Test-Path -LiteralPath $target) { $copied++ }",
+          "  }",
+          "}",
+          "Write-Output ('===FP_CLIP_COPIED=' + $copied + '===');",
+          "Start-Sleep -Milliseconds 400;",
+        ].join(" ");
+        command = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        args = ["-NoProfile", "-NonInteractive", "-Sta", "-EncodedCommand", encodePowerShellEncodedCommand(ps)];
+      } else if (fullState.os === "darwin") {
+        const shSafe = [
+          'dest="$1"; cnt=0;',
+          'if [ -d "$dest" ]; then',
+          '  list=$(/usr/bin/osascript -l JavaScript -e "ObjC.import(\'AppKit\'); var pb=$.NSPasteboard.generalPasteboard; var u=pb.readObjectsForClassesOptions($([$.NSURL]),$({NSPasteboardURLReadingFileURLsOnlyKey:true})); var o=[]; if(u){for(var i=0;i<Number(u.count);i++){var x=u.objectAtIndex(i); if(x&&x.isFileURL){o.push(ObjC.unwrap(x.path));}}} o.join(\'\\n\');" 2>/dev/null);',
+          '  IFS="',
+          '"; for src in $list; do',
+          '    [ -n "$src" ] && [ -e "$src" ] || continue;',
+          '    name=$(basename "$src"); target="$dest/$name"; n=1;',
+          '    while [ -e "$target" ]; do target="$dest/${name} ($n)"; n=$((n+1)); done;',
+          '    cp -R -- "$src" "$target" && cnt=$((cnt+1));',
+          '  done;',
+          'fi;',
+          'printf "===FP_CLIP_COPIED=%s===\\n" "$cnt"; sleep 1',
+        ].join("");
+        command = "/bin/sh";
+        args = ["-c", shSafe, "fp", destLocal];
+      } else {
+        return { copiedCount: 0 };
+      }
+
+      let handle: Awaited<ReturnType<typeof api.terminals.create>>;
+      try {
+        handle = await api.terminals.create({
+          workspaceId: fullState.workspaceId,
+          cwd: fullState.cwd,
+          name: "FilePort ClipPaste",
+          command,
+          args,
+          size: { rows: 16, cols: 240 },
+        });
+      } catch {
+        return { copiedCount: 0 };
+      }
+
+      try {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const cap = await handle.capture({ stripAnsi: true }).catch(() => null);
+          if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
+            const joined = cap.lines.join("\n");
+            const m = /===FP_CLIP_COPIED=(\d+)===/.exec(joined);
+            if (m) {
+              return { copiedCount: Number.parseInt(m[1], 10) || 0 };
+            }
+          }
+          await delayMs(120);
+        }
+        return { copiedCount: 0 };
+      } finally {
+        void handle.kill().catch(() => {});
+      }
+    },
   };
 
   fullState.bridge = bridge;

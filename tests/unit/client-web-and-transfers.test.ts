@@ -15,7 +15,9 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
  * with a lightweight `react-native` (`Platform.OS = "web"`) shim so we test the EXACT client code
  * across Ubuntu, macOS, and Windows CI without Flow/RN native runtime dependencies.
  */
-async function loadClientModules(options: { paseoClients?: Map<string, unknown>; withLocalStorage?: boolean } = {}) {
+async function loadClientModules(
+  options: { paseoClients?: Map<string, unknown>; withLocalStorage?: boolean; documentMock?: unknown } = {},
+) {
   const [webBuild, transfersBuild, actionsBuild, editorBuild, localDesktopBuild, parsersBuild] = await Promise.all([
     build({
       absWorkingDir: repoRoot,
@@ -119,6 +121,7 @@ async function loadClientModules(options: { paseoClients?: Map<string, unknown>;
     setTimeout,
     clearTimeout,
     crypto: globalThis.crypto,
+    ...(options.documentMock ? { document: options.documentMock } : {}),
     ...(options.withLocalStorage
       ? {
           localStorage: {
@@ -2305,4 +2308,175 @@ test("Internal tree drag-and-drop, child relatedTarget dragleave guard, and canD
   detachDestRow();
   detachSrcRow();
   detachContainer();
+});
+
+test("Universal OS clipboard extraction (Win+V screenshots/HTML/text/JSON, macOS Finder icon detection) and document-level Win+V paste routing", async () => {
+  const docHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+  const bodyEl = { tagName: "BODY" };
+  const outsideEl = { tagName: "DIV" };
+  const inputEl = { tagName: "INPUT" };
+  const contentEditableChild = {
+    tagName: "SPAN",
+    parentElement: { tagName: "DIV", isContentEditable: true },
+  };
+  const docMock = {
+    activeElement: bodyEl as unknown,
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (docHandlers[type] ??= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      docHandlers[type] = (docHandlers[type] ?? []).filter((f) => f !== fn);
+    },
+  };
+
+  const { web, transfers } = await loadClientModules({ withLocalStorage: true, documentMock: docMock });
+  const fixedNow = new Date(2026, 10, 30, 11, 45, 9);
+
+  // 1. Generic screenshot `image.png` (no plainText) -> timestamped `clipboard-20261130-114509.png`, NOT Finder icon!
+  const shotFile = makeFakeFile("image.png", "PNGDATA");
+  const shotPayload = await web.extractBrowserClipboardEvent(
+    {
+      preventDefault() {},
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shotFile }],
+        getData: () => "",
+      },
+    },
+    fixedNow,
+  );
+  assert.equal(shotPayload.items.length, 1);
+  assert.equal(shotPayload.items[0].relativeSegments[0], "clipboard-20261130-114509.png");
+  assert.equal(shotPayload.hasOnlyGenericImage, false);
+
+  // 2. macOS Finder `Cmd+C` of a folder/PDF exposes `image.png` (icon) + plainText filename -> `hasOnlyGenericImage === true`!
+  const finderIconPayload = await web.extractBrowserClipboardEvent(
+    {
+      preventDefault() {},
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shotFile }],
+        getData: (mime: string) => (mime === "text/plain" ? "my-folder" : ""),
+      },
+    },
+    fixedNow,
+  );
+  assert.equal(finderIconPayload.hasOnlyGenericImage, true);
+  assert.equal(finderIconPayload.plainText, "my-folder");
+
+  // 3. Rich HTML `<img src="data:image/png;base64,...">` extraction (Word/Feishu/Browser)
+  const tinyPngB64 = Buffer.from("hello-img").toString("base64");
+  const htmlImgPayload = await web.extractBrowserClipboardEvent(
+    {
+      preventDefault() {},
+      clipboardData: {
+        items: [],
+        getData: (mime: string) =>
+          mime === "text/html" ? `<p><img src="data:image/png;base64,${tinyPngB64}"></p>` : "",
+      },
+    },
+    fixedNow,
+  );
+  assert.equal(htmlImgPayload.items.length, 1);
+  assert.equal(htmlImgPayload.items[0].relativeSegments[0], "clipboard-20261130-114509.png");
+  const decodedImgBuf = await htmlImgPayload.items[0].file!.slice().arrayBuffer();
+  assert.equal(Buffer.from(decodedImgBuf).toString("utf8"), "hello-img");
+
+  // 4. Text & JSON clipboard item creation (`Win+V` text history / macOS Notes)
+  const txtItem = web.makeTextClipboardUploadItem("hello from win+v", fixedNow);
+  assert.equal(txtItem.relativeSegments[0], "clipboard-20261130-114509.txt");
+  assert.equal(Buffer.from(await txtItem.file!.slice().arrayBuffer()).toString("utf8"), "hello from win+v");
+
+  const jsonItem = web.makeTextClipboardUploadItem('{"ok":true}', fixedNow);
+  assert.equal(jsonItem.relativeSegments[0], "clipboard-20261130-114509.json");
+
+  // 5. Document-level `Win+V` paste routing when focus is on `document.body`, cleared on outside click, skipped in inputs!
+  const panelHandlers: Record<string, Array<(ev: unknown) => void>> = {};
+  const panelEl = {
+    contains: () => false,
+    setAttribute: () => {},
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (panelHandlers[type] ??= []).push(fn);
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      panelHandlers[type] = (panelHandlers[type] ?? []).filter((f) => f !== fn);
+    },
+  };
+  const pastedPayloads: Array<{ plainText: string }> = [];
+  const detach = web.attachDropAndPasteTarget(panelEl, {
+    onDragActiveChange: () => {},
+    onDropItems: () => {},
+    onSystemPaste: (p) => {
+      pastedPayloads.push({ plainText: p.plainText });
+    },
+  });
+
+  // Panel is active -> Win+V dispatches `paste` to document with target=body -> MUST route to FilePort!
+  const winVPasteEv = {
+    target: bodyEl,
+    preventDefault() {},
+    clipboardData: { items: [], getData: (m: string) => (m === "text/plain" ? "win-v-snippet" : "") },
+  };
+  for (const fn of docHandlers.paste ?? []) fn(winVPasteEv);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pastedPayloads.length, 1);
+  assert.equal(pastedPayloads[0].plainText, "win-v-snippet");
+
+  // Focus inside an <input> or nested contentEditable -> MUST NOT intercept!
+  docMock.activeElement = inputEl;
+  for (const fn of docHandlers.paste ?? []) {
+    fn({
+      target: inputEl,
+      preventDefault() {},
+      clipboardData: { items: [], getData: () => "ignored-input" },
+    });
+  }
+  docMock.activeElement = contentEditableChild;
+  for (const fn of docHandlers.paste ?? []) {
+    fn({
+      target: contentEditableChild,
+      preventDefault() {},
+      clipboardData: { items: [], getData: () => "ignored-ce" },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pastedPayloads.length, 1);
+
+  // Clicking outside FilePort clears activePasteTarget -> subsequent paste on body MUST NOT intercept!
+  docMock.activeElement = bodyEl;
+  for (const fn of docHandlers.pointerdown ?? []) fn({ target: outsideEl });
+  for (const fn of docHandlers.paste ?? []) {
+    fn({
+      target: bodyEl,
+      preventDefault() {},
+      clipboardData: { items: [], getData: () => "ignored-outside" },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pastedPayloads.length, 1);
+  detach();
+
+  // 6. StagedClipboardBrowserFile streams bytes and closes transfer handle automatically
+  let closedId = "";
+  const stagedData = new TextEncoder().encode("staged-bytes-123");
+  const stagedFile = new transfers.StagedClipboardBrowserFile(
+    {
+      sessionOpen: async () => ({ session: "", initialDir: { dir: "", displayPath: "" } }),
+      dirResolvePath: async () => ({ status: "not_found" }),
+      dirList: async () => ({ items: [], nextCursor: null }),
+      downloadPrepare: async () => ({ jobId: "" }),
+      jobStatus: async () => ({ status: "completed" }),
+      downloadRead: async (_t, off, len) => stagedData.subarray(off, Math.min(stagedData.byteLength, off + len)),
+      downloadRead64: async () => ({ data: "", bytesRead: 0, eof: true }),
+      downloadClose: async (t) => {
+        closedId = t;
+      },
+      trashPut: async () => ({ conflicts: [] }),
+      opStatus: async () => ({ found: false }),
+    },
+    "f".repeat(64),
+    "clip.bin",
+    stagedData.byteLength,
+  );
+  const readBuf = await stagedFile.slice(0, stagedData.byteLength).arrayBuffer();
+  assert.equal(Buffer.from(readBuf).toString("utf8"), "staged-bytes-123");
+  assert.equal(closedId, "f".repeat(64));
 });

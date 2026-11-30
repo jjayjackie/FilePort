@@ -317,7 +317,7 @@ OK           Q:        \\\\sshfs\\alice@dev.local\\projects  WinFsp.Np
   const sshfsRoot = parseWindowsNetUseOutput(`
 Status       Local     Remote                                      Network
 -------------------------------------------------------------------------------
-OK           R:        \\\\sshfs.r\\alice@dev.local\\srv\\projects WinFsp.Np
+OK           R:        \\\\sshfs.r\\alice@dev.local\\srv\\projects  WinFsp.Np
 `);
   assert.equal(sshfsRoot.length, 1);
   assert.deepEqual(

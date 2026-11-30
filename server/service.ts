@@ -10,6 +10,7 @@ import {
   type ResourceLimits,
   type TrashItem,
 } from "../shared/schemas";
+import { DesktopClipboardService, type OsClipboardReaderFn } from "./desktop/clipboard";
 import {
   createDefaultLaunchEnv,
   type DesktopLaunchEnvironment,
@@ -38,6 +39,7 @@ export interface FilePortServiceOptions {
   mountDiscover?: MountDiscoveryFn;
   mountTopology?: OsTopologyFn;
   launchEnv?: DesktopLaunchEnvironment;
+  clipboardReader?: OsClipboardReaderFn;
   /** Soft RPC deadline (ms) before long mutations hand off to background + `op.status` polling (default 20s < Paseo 30s). */
   rpcMutationDeadlineMs?: number;
 }
@@ -55,6 +57,7 @@ export class FilePortService {
   readonly mappings: MountMappingStore;
   readonly mountDiscovery: MountDiscoveryService;
   readonly desktopResolver: DesktopActionResolver;
+  readonly desktopClipboard: DesktopClipboardService;
   private readonly getHostSettings: () => HostSettings;
   private readonly resolveWorkspaceDirectory: (workspaceId: string) => Promise<string>;
   private readonly launchEnv: DesktopLaunchEnvironment;
@@ -85,6 +88,13 @@ export class FilePortService {
       this.launchEnv,
       this.roots,
       this.getHostSettings,
+    );
+    this.desktopClipboard = new DesktopClipboardService(
+      this.roots,
+      this.transfers,
+      this.launchEnv,
+      this.getHostSettings,
+      options.clipboardReader,
     );
   }
 

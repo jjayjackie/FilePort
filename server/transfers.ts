@@ -108,6 +108,7 @@ interface DownloadLease {
   handle: FileHandle | null;
   tempArchivePath: string | null;
   tempArchiveIdentity: { dev: bigint; ino: bigint } | null;
+  clipboardDirectLease?: boolean;
   phase: TransferPhase;
   acknowledgedOffset: number;
   expiresAtMs: number;
@@ -2139,6 +2140,65 @@ export class TransferManager {
     }
   }
 
+  /**
+   * Creates a temporary read-only download lease for a local OS clipboard file (or staged temp PNG/text)
+   * so a remote SSH FilePort workspace can stream it via `download.read` + `TransferQueue`.
+   * Opens the file lazily on first read to avoid FD exhaustion when staging multi-file folders.
+   */
+  async createClipboardFileLease(
+    filePath: string,
+    options: { cleanupTempOnClose?: boolean; displayName?: string } = {},
+  ): Promise<PreparedDownload> {
+    const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+    const fd = await open(filePath, readFlags);
+    let fdStat: BigIntStats;
+    let totalSize: number;
+    let digest: string;
+    try {
+      fdStat = await fd.stat({ bigint: true });
+      if (!fdStat.isFile()) {
+        throw new Error("Clipboard source is not a regular file");
+      }
+      totalSize = Number(fdStat.size);
+      digest = totalSize === 0 ? ZERO_SHA256 : await hashFileHandle(fd, totalSize);
+    } finally {
+      await fd.close().catch(() => {});
+    }
+
+    const fileName = options.displayName ?? basename(filePath);
+    const transfer = randomCap();
+    const expiresAtMs = Date.now() + this.getHostSettings().transferLeaseMs;
+    const lease: DownloadLease = {
+      transfer,
+      direction: "download",
+      sessionId: "0".repeat(64),
+      rootId: "clipboard",
+      sourceCanonicalPath: filePath,
+      grantGeneration: 0,
+      fileName,
+      mimeType: guessMimeType(fileName),
+      totalSize,
+      reservedBytes: -1,
+      sha256: digest,
+      handle: null,
+      tempArchivePath: options.cleanupTempOnClose ? filePath : null,
+      tempArchiveIdentity: options.cleanupTempOnClose ? { dev: fdStat.dev, ino: fdStat.ino } : null,
+      clipboardDirectLease: true,
+      phase: "pending",
+      acknowledgedOffset: 0,
+      expiresAtMs,
+    };
+    this.leases.set(transfer, lease);
+    return {
+      transfer,
+      fileName,
+      mimeType: lease.mimeType,
+      totalSize,
+      sha256: digest,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
   async readDownloadBinary(input: { transfer: string; offset: number; length: number }): Promise<Uint8Array> {
     return this.readDownloadBytes(input.transfer, input.offset, Math.min(input.length, BINARY_CHUNK_BYTES));
   }
@@ -2171,21 +2231,26 @@ export class TransferManager {
         await this.expireLease(lease);
         throw new Error("Download lease expired");
       }
-      const session = this.roots.requireSession(lease.sessionId);
-      const currentAuth = this.roots.findAuthorizingRoot(session, lease.sourceCanonicalPath);
-      if (!currentAuth) {
-        await this.cleanupDownloadLease(lease, "aborted");
-        throw new Error("Root authorization revoked during download");
-      }
-      if (lease.grantGeneration !== this.roots.getGrantGeneration()) {
-        const stillConfined = await this.roots
-          .assertConfinedNoSymlinkAncestors(session, lease.sourceCanonicalPath, { allowFinalSymlink: false })
-          .then(() => true)
-          .catch(() => false);
-        if (!stillConfined) {
+      if (!lease.clipboardDirectLease) {
+        const session = this.roots.requireSession(lease.sessionId);
+        const currentAuth = this.roots.findAuthorizingRoot(session, lease.sourceCanonicalPath);
+        if (!currentAuth) {
           await this.cleanupDownloadLease(lease, "aborted");
-          throw new Error("Root authorization changed during download");
+          throw new Error("Root authorization revoked during download");
         }
+        if (lease.grantGeneration !== this.roots.getGrantGeneration()) {
+          const stillConfined = await this.roots
+            .assertConfinedNoSymlinkAncestors(session, lease.sourceCanonicalPath, { allowFinalSymlink: false })
+            .then(() => true)
+            .catch(() => false);
+          if (!stillConfined) {
+            await this.cleanupDownloadLease(lease, "aborted");
+            throw new Error("Root authorization changed during download");
+          }
+        }
+      } else if (!lease.handle) {
+        const readFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+        lease.handle = await open(lease.sourceCanonicalPath, readFlags);
       }
       if (!lease.handle) throw new Error("Download file handle is closed");
       if (offset >= lease.totalSize) {

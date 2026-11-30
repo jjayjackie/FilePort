@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LayoutChangeEvent, Pressable, Text, View } from "react-native";
 import {
+  clipboardPaste,
   desktopExecute,
   dirList,
   dirParent,
@@ -65,7 +66,7 @@ import { randomUuidClient } from "./crypto";
 import { FileCompareModal } from "./editor";
 import { autoMaterializeMountMappings, resolveUnifiedDesktopBridge } from "./local-desktop";
 import { messages } from "./messages";
-import { executeCrossHostEntryTransfer, useTransferQueue } from "./transfers";
+import { executeCrossHostEntryTransfer, StagedClipboardBrowserFile, useTransferQueue } from "./transfers";
 import {
   Badge,
   Banner,
@@ -85,20 +86,25 @@ import {
   attachTreeKeyboardHandler,
   canDropInternalPayload,
   detectClientMacLike,
+  extractHtmlDataImageItem,
   findDesktopHostBridgeById,
   getSharedFileClipboard,
   isWebPlatform,
+  makeTextClipboardUploadItem,
   notifyWorkspaceFsMutated,
   pickLocalFiles,
+  readAsyncSystemClipboard,
   readStoredJson,
   rememberHostCapabilitiesMeta,
   setSharedFileClipboard,
   subscribeSharedFileClipboard,
   subscribeWorkspaceFsMutated,
+  syncSystemClipboardText,
   toContainerRelativeCoords,
   triggerNativeFileAnchorClick,
   writeStoredJson,
   type DroppedUploadItem,
+  type ExtractedClipboardPayload,
   type InternalDragPayload,
   type RegisteredDesktopHostBridge,
   type SharedFileClipboardState,
@@ -599,6 +605,7 @@ export function FilePortPanel({
   const callJobCancel = useRpc(jobCancel);
   const callOpStatus = useRpc(opStatus);
   const callDesktopExecute = useRpc(desktopExecute);
+  const callClipboardPaste = useRpc(clipboardPaste);
 
   // Primitive device preferences (never depend on fresh useSettings object)
   const prefsReady = devicePrefs.status === "ready";
@@ -1695,6 +1702,8 @@ export function FilePortPanel({
   const writeClipboard = useCallback(
     (mode: "copy" | "cut", entriesToClip: FileEntry[], parentPath: string) => {
       if (!sessionId || entriesToClip.length === 0) return;
+      const echoText = entriesToClip.map((e) => e.displayPath).join("\n");
+      syncSystemClipboardText(echoText);
       setSharedFileClipboard({
         mode,
         hostId: host.id,
@@ -1704,6 +1713,7 @@ export function FilePortPanel({
         sourceParentPath: parentPath,
         entries: entriesToClip,
         copiedAtMs: Date.now(),
+        systemClipboardEcho: echoText,
       });
     },
     [host.id, host.label, sessionId, workspaceId],
@@ -1935,13 +1945,189 @@ export function FilePortPanel({
     [clipboard, currentDir, sessionId, transferEntriesToDestination],
   );
 
-  // Desktop + Internal tree drag-and-drop & clipboard file paste (stable ref avoids mid-drag listener churn!)
+  // Universal OS + FilePort Smart Paste: supports Windows Win+V (images/HTML/text), macOS Finder/WeChat/Feishu/Preview
+  // files/folders/images/text, Windows Explorer files/folders, Linux Wayland/X11, AND FilePort internal clipboard!
+  const handleSmartPaste = useCallback(
+    async (destCap?: string, destPath?: string, browserPayload?: ExtractedClipboardPayload) => {
+      if (!sessionId || !currentDir) return;
+      if (currentDir.mode !== "write") {
+        toast.error(t("conflict.boundary_denied"));
+        return;
+      }
+      const targetCap = destCap ?? currentDir.dir;
+      const targetPath = destPath ?? currentDir.displayPath;
+      const internalClip = clipboard && clipboard.entries.length > 0 ? clipboard : null;
+
+      // 1. Browser PasteEvent already yielded real non-generic files/folders (not a macOS Finder icon PNG)
+      if (browserPayload && browserPayload.items.length > 0 && !browserPayload.hasOnlyGenericImage) {
+        if (browserPayload.skippedCount > 0) {
+          toast.show(t("transfer.droppedSkipped", { count: browserPayload.skippedCount }), { variant: "warning" });
+        }
+        handleUploadItems(browserPayload.items, targetCap, targetPath);
+        return;
+      }
+
+      // 2. Browser PasteEvent text matches FilePort's own copy marker -> execute fast internal copy/move!
+      if (
+        browserPayload &&
+        internalClip?.systemClipboardEcho &&
+        browserPayload.plainText === internalClip.systemClipboardEcho &&
+        !browserPayload.hasOnlyGenericImage &&
+        !extractHtmlDataImageItem(browserPayload.htmlText)
+      ) {
+        await handlePasteClipboard(targetCap, targetPath);
+        return;
+      }
+
+      // 3. Query native OS clipboard on the user's local desktop host when:
+      //    - Right-Click -> Paste (`!browserPayload`)
+      //    - Browser PasteEvent had 0 files (e.g. copied folder in Explorer/Finder)
+      //    - Browser PasteEvent only exposed a generic `image.png` alongside filename text (macOS Finder icon trap!)
+      const shouldQueryNativeOs =
+        !browserPayload || browserPayload.items.length === 0 || browserPayload.hasOnlyGenericImage;
+
+      if (shouldQueryNativeOs) {
+        try {
+          const best = await resolveUnifiedDesktopBridge({
+            currentHostId: host.id,
+            hosts,
+            preferredDesktopHostId,
+          });
+          if (!best || best.isLocalSelf) {
+            if (capabilities?.supportsNativeDesktopOpen) {
+              const res = await callClipboardPaste({
+                session: sessionId,
+                destination: targetCap,
+                policy: "keepBoth",
+                ignoreIfTextEquals: internalClip?.systemClipboardEcho,
+                allowText: true,
+                op: randomUuidClient(),
+              });
+              if (res.status === "unchanged_internal" && internalClip) {
+                await handlePasteClipboard(targetCap, targetPath);
+                return;
+              }
+              if (res.status === "committed" && res.count > 0) {
+                await refreshBranchOrRoot(targetPath);
+                toast.show(t("common.pastedFromSystem", { count: res.count }), { variant: "success" });
+                return;
+              }
+            }
+          } else {
+            // Remote SSH workspace: pull OS clipboard files/folders from the user's local desktop bridge!
+            if (best.bridge.stageClipboard && best.bridge.workspaceRpc) {
+              const staged = await best.bridge.stageClipboard({
+                ignoreIfTextEquals: internalClip?.systemClipboardEcho,
+                allowText: !browserPayload,
+              });
+              if (staged.status === "unchanged_internal" && internalClip) {
+                await handlePasteClipboard(targetCap, targetPath);
+                return;
+              }
+              if (staged.status === "staged" && staged.items.length > 0) {
+                const rpc = best.bridge.workspaceRpc;
+                const uploadItems: DroppedUploadItem[] = [];
+                for (const item of staged.items) {
+                  if (item.kind === "directory") {
+                    uploadItems.push({ kind: "directory", relativeSegments: item.relativeSegments });
+                  } else if (item.transfer) {
+                    const name = item.relativeSegments[item.relativeSegments.length - 1] ?? "clipboard.bin";
+                    uploadItems.push({
+                      kind: "file",
+                      relativeSegments: item.relativeSegments,
+                      file: new StagedClipboardBrowserFile(rpc, item.transfer, name, item.size),
+                    });
+                  }
+                }
+                if (uploadItems.length > 0) {
+                  handleUploadItems(uploadItems, targetCap, targetPath);
+                  return;
+                }
+              }
+            } else if (best.bridge.pasteClipboardToMount) {
+              const mountRes = await best.bridge
+                .pasteClipboardToMount({
+                  remoteHostId: host.id,
+                  remoteHostName: capabilities?.hostname ?? host.label,
+                  remoteHomePath: capabilities?.homePath ?? null,
+                  sshTargetHint: best.sshTargetHint,
+                  remoteDestDir: targetPath,
+                  remoteFlavor: capabilities?.pathFlavor ?? "posix",
+                })
+                .catch(() => ({ copiedCount: 0 }));
+              if (mountRes.copiedCount > 0) {
+                await refreshBranchOrRoot(targetPath);
+                toast.show(t("common.pastedFromSystem", { count: mountRes.copiedCount }), { variant: "success" });
+                return;
+              }
+            }
+          }
+        } catch {
+          // Fall through seamlessly to browser clipboard payload / async clipboard API
+        }
+      }
+
+      // 4. Browser PasteEvent payload or Async Clipboard API (handles Win+V images/screenshots/text/HTML & Web!)
+      const effective = browserPayload ?? (await readAsyncSystemClipboard());
+      if (
+        internalClip &&
+        effective.items.length === 0 &&
+        (!effective.plainText || effective.plainText === internalClip.systemClipboardEcho)
+      ) {
+        await handlePasteClipboard(targetCap, targetPath);
+        return;
+      }
+      if (effective.items.length > 0) {
+        if (effective.skippedCount > 0) {
+          toast.show(t("transfer.droppedSkipped", { count: effective.skippedCount }), { variant: "warning" });
+        }
+        handleUploadItems(effective.items, targetCap, targetPath);
+        return;
+      }
+      if (effective.plainText.length > 0) {
+        handleUploadItems([makeTextClipboardUploadItem(effective.plainText)], targetCap, targetPath);
+        return;
+      }
+      if (internalClip) {
+        await handlePasteClipboard(targetCap, targetPath);
+        return;
+      }
+      toast.show(t("common.clipboardEmpty"), { variant: "info" });
+    },
+    [
+      callClipboardPaste,
+      capabilities?.homePath,
+      capabilities?.hostname,
+      capabilities?.pathFlavor,
+      capabilities?.supportsNativeDesktopOpen,
+      clipboard,
+      currentDir,
+      handlePasteClipboard,
+      handleUploadItems,
+      host.id,
+      host.label,
+      hosts,
+      preferredDesktopHostId,
+      refreshBranchOrRoot,
+      sessionId,
+      t,
+      toast,
+    ],
+  );
+
+  // Desktop + Internal tree drag-and-drop & universal OS clipboard paste (stable ref avoids mid-drag listener churn!)
+  const selectedFolderTarget =
+    selectedEntry && isFolderLikeEntry(selectedEntry)
+      ? { id: selectedEntry.id, displayPath: selectedEntry.displayPath }
+      : null;
   const dropRuntimeRef = useRef({
     currentDir,
     sessionId,
+    selectedFolderTarget,
     allowWiderRootGrants: Boolean(capabilities?.allowWiderRootGrants),
     hostId: host.id,
     handleUploadItems,
+    handleSmartPaste,
     transferEntriesToDestination,
     callDirParent,
     clearAutoExpandTimer,
@@ -1951,9 +2137,11 @@ export function FilePortPanel({
   dropRuntimeRef.current = {
     currentDir,
     sessionId,
+    selectedFolderTarget,
     allowWiderRootGrants: Boolean(capabilities?.allowWiderRootGrants),
     hostId: host.id,
     handleUploadItems,
+    handleSmartPaste,
     transferEntriesToDestination,
     callDirParent,
     clearAutoExpandTimer,
@@ -2032,6 +2220,11 @@ export function FilePortPanel({
         const destCap = target?.id ?? rt.currentDir.dir;
         const destPath = target?.displayPath ?? rt.currentDir.displayPath;
         void rt.transferEntriesToDestination(payload, mode, destCap, destPath, false);
+      },
+      onSystemPaste: (payload) => {
+        const rt = dropRuntimeRef.current;
+        const sel = rt.selectedFolderTarget;
+        void rt.handleSmartPaste(sel?.id ?? rt.currentDir?.dir, sel?.displayPath ?? rt.currentDir?.displayPath, payload);
       },
       onDropItems: (result) => {
         const rt = dropRuntimeRef.current;
@@ -2339,7 +2532,7 @@ export function FilePortPanel({
       hasInternalClipboard: () => Boolean(clipboard && clipboard.entries.length > 0),
       onPaste: () => {
         const dest = selectedEntry && isFolderLikeEntry(selectedEntry) ? selectedEntry : null;
-        void handlePasteClipboard(dest?.id ?? currentDir?.dir, dest?.displayPath ?? currentDir?.displayPath);
+        void handleSmartPaste(dest?.id ?? currentDir?.dir, dest?.displayPath ?? currentDir?.displayPath);
       },
       onCopyPath: () => {
         const pathToCopy = selectedEntry?.displayPath ?? currentDir?.displayPath;
@@ -2370,7 +2563,7 @@ export function FilePortPanel({
     flatSelectableNodes,
     handleGoUp,
     handleMoveToTrash,
-    handlePasteClipboard,
+    handleSmartPaste,
     loadDirectory,
     openFileDirectly,
     panelWidth,
@@ -2513,16 +2706,14 @@ export function FilePortPanel({
         },
       });
     }
-    if (clipboard && clipboard.entries.length > 0) {
-      items.push({
-        id: "paste",
-        group: "clipboard",
-        label: t("menu.paste"),
-        shortcut: isMac ? "⌘V" : "Ctrl+V",
-        disabled: currentDir.mode !== "write",
-        onPress: () => void handlePasteClipboard(dirCapForTarget, dirPathForTarget),
-      });
-    }
+    items.push({
+      id: "paste",
+      group: "clipboard",
+      label: t("menu.paste"),
+      shortcut: isMac ? "⌘V" : "Ctrl+V",
+      disabled: currentDir.mode !== "write",
+      onPress: () => void handleSmartPaste(dirCapForTarget, dirPathForTarget),
+    });
 
     // Group 4: Transfer & Create
     if (target && target.kind === "file") {
@@ -2649,15 +2840,14 @@ export function FilePortPanel({
 
     return items;
   }, [
-    clipboard,
     compareSource,
     currentDir,
     expandedDirs,
     floatingMenu,
     handleDownload,
     handleMoveToTrash,
-    handlePasteClipboard,
     handlePickUpload,
+    handleSmartPaste,
     isMac,
     loadDirectory,
     openConfigureMountModal,

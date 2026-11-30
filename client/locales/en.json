@@ -236,6 +236,8 @@
     "crossHostPasteUnsupported": "Cross-host paste is not supported; download and upload instead.",
     "movedSuccess": "Moved {{count}} item(s)",
     "copiedSuccess": "Copied {{count}} item(s)",
+    "pastedFromSystem": "Pasted {{count}} item(s) from clipboard",
+    "clipboardEmpty": "Clipboard is empty",
     "cannotDropIntoSelf": "Cannot move a folder into itself",
     "createFailed": "Could not create entry.",
     "renameFailed": "Could not rename entry.",

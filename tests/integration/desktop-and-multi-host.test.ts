@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1264,6 +1264,133 @@ test("DesktopActionResolver auto-resolves SMB home share with zero manual mappin
       executed[0].args.some((a) => a.includes("README.md")),
       `Expected revealed path to include README.md, got: ${JSON.stringify(executed[0].args)}`,
     );
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("DesktopClipboardService pastes OS files/folders (with keepBoth), images, text, detects unchanged internal marker, and stages leases for remote upload", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-os-clip-")));
+  const wsDir = join(root, "workspace");
+  const externalDir = join(root, "external-src");
+  const dataDir = join(root, "data");
+  await mkdir(wsDir, { recursive: true });
+  await mkdir(join(externalDir, "copied-folder", "sub"), { recursive: true });
+  await writeFile(join(externalDir, "hello.txt"), "from-os-file", "utf8");
+  await writeFile(join(externalDir, "copied-folder", "sub", "deep.txt"), "from-os-folder", "utf8");
+
+  let nextSnap:
+    | { kind: "files"; paths: string[] }
+    | { kind: "image"; tempPngPath: string }
+    | { kind: "text"; text: string }
+    | { kind: "empty" } = {
+    kind: "files",
+    paths: [join(externalDir, "hello.txt"), join(externalDir, "copied-folder")],
+  };
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => wsDir,
+    clipboardReader: async (stagingDir) => {
+      if (nextSnap.kind === "image") {
+        const tmpImg = join(stagingDir, `mock-shot-${randomUUID()}.png`);
+        await writeFile(tmpImg, Buffer.from("MOCK_PNG_BYTES"));
+        return { kind: "image", tempPngPath: tmpImg };
+      }
+      return nextSnap;
+    },
+  });
+
+  try {
+    await svc.init();
+    const sess = await svc.openSession("wks_clip");
+
+    // 1. Paste OS files + nested folder into workspace
+    const paste1 = await svc.desktopClipboard.pasteIntoSession({
+      session: sess.session,
+      destination: sess.initialDir.dir,
+      policy: "keepBoth",
+      allowText: true,
+      op: randomUUID(),
+    });
+    assert.equal(paste1.status, "committed");
+    assert.equal(paste1.count, 2);
+    assert.equal(await readFile(join(wsDir, "hello.txt"), "utf8"), "from-os-file");
+    assert.equal(await readFile(join(wsDir, "copied-folder", "sub", "deep.txt"), "utf8"), "from-os-folder");
+
+    // 2. Pasting again uses keepBoth collision naming without overwriting existing file!
+    const paste2 = await svc.desktopClipboard.pasteIntoSession({
+      session: sess.session,
+      destination: sess.initialDir.dir,
+      policy: "keepBoth",
+      allowText: true,
+      op: randomUUID(),
+    });
+    assert.equal(paste2.status, "committed");
+    assert.equal(paste2.count, 2);
+    assert.notEqual(paste2.createdNames[0], "hello.txt");
+
+    // 3. Paste OS screenshot image -> creates timestamped PNG!
+    nextSnap = { kind: "image", tempPngPath: "" };
+    const pasteImg = await svc.desktopClipboard.pasteIntoSession({
+      session: sess.session,
+      destination: sess.initialDir.dir,
+      policy: "keepBoth",
+      allowText: true,
+      op: randomUUID(),
+    });
+    assert.equal(pasteImg.status, "committed");
+    assert.equal(pasteImg.count, 1);
+    assert.match(pasteImg.createdNames[0], /^clipboard-\d{8}-\d{6}.*\.png$/);
+    assert.equal(await readFile(join(wsDir, pasteImg.createdNames[0]), "utf8"), "MOCK_PNG_BYTES");
+
+    // 4. Unchanged internal clipboard marker returns `unchanged_internal`
+    nextSnap = { kind: "text", text: "/workspace/foo.ts" };
+    const unchanged = await svc.desktopClipboard.pasteIntoSession({
+      session: sess.session,
+      destination: sess.initialDir.dir,
+      policy: "keepBoth",
+      ignoreIfTextEquals: "/workspace/foo.ts",
+      allowText: true,
+      op: randomUUID(),
+    });
+    assert.equal(unchanged.status, "unchanged_internal");
+
+    // 5. External JSON text snippet creates `.json` file!
+    nextSnap = { kind: "text", text: '{"from":"win+v"}' };
+    const pasteJson = await svc.desktopClipboard.pasteIntoSession({
+      session: sess.session,
+      destination: sess.initialDir.dir,
+      policy: "keepBoth",
+      ignoreIfTextEquals: "/workspace/foo.ts",
+      allowText: true,
+      op: randomUUID(),
+    });
+    assert.equal(pasteJson.status, "committed");
+    assert.match(pasteJson.createdNames[0], /^clipboard-\d{8}-\d{6}.*\.json$/);
+    assert.equal(await readFile(join(wsDir, pasteJson.createdNames[0]), "utf8"), '{"from":"win+v"}');
+
+    // 6. Stage OS files for remote SSH upload & stream via `readDownloadBinary` + `closeDownload`
+    nextSnap = {
+      kind: "files",
+      paths: [join(externalDir, "hello.txt"), join(externalDir, "copied-folder")],
+    };
+    const staged = await svc.desktopClipboard.stageForRemoteUpload({ allowText: false });
+    assert.equal(staged.status, "staged");
+    const fileItems = staged.items.filter((it) => it.kind === "file");
+    assert.equal(fileItems.length, 2);
+    const helloItem = fileItems.find((it) => it.relativeSegments.join("/") === "hello.txt")!;
+    assert.ok(helloItem?.transfer);
+    const bytes = await svc.transfers.readDownloadBinary({
+      transfer: helloItem.transfer!,
+      offset: 0,
+      length: helloItem.size,
+    });
+    assert.equal(Buffer.from(bytes).toString("utf8"), "from-os-file");
+    for (const it of fileItems) {
+      if (it.transfer) await svc.transfers.closeDownload(it.transfer);
+    }
   } finally {
     await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });

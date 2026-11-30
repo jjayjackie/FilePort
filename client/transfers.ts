@@ -1499,3 +1499,80 @@ export async function executeCrossHostEntryTransfer(input: {
     sourceCleaned,
   };
 }
+
+/**
+ * Streaming `BrowserFileLike` backed by an already-staged clipboard download lease on a local desktop host,
+ * letting a remote SSH FilePort workspace pull OS clipboard files/folders/screenshots with constant memory.
+ */
+export class StagedClipboardBrowserFile implements BrowserFileLike {
+  readonly name: string;
+  readonly size: number;
+  private closed = false;
+  private preferBase64 = false;
+
+  constructor(
+    private readonly rpc: CrossHostWorkspaceRpc,
+    private readonly transferId: string,
+    name: string,
+    size: number,
+  ) {
+    this.name = name;
+    this.size = size;
+  }
+
+  private async closeIfOpen(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.rpc.downloadClose(this.transferId).catch(() => {});
+  }
+
+  slice(start = 0, end = this.size): { arrayBuffer(): Promise<ArrayBuffer> } {
+    const clampedStart = Math.max(0, start);
+    const clampedEnd = Math.min(this.size, Math.max(clampedStart, end));
+    return {
+      arrayBuffer: async () => {
+        if (clampedEnd <= clampedStart) {
+          if (this.size === 0) await this.closeIfOpen();
+          return new ArrayBuffer(0);
+        }
+        const totalWanted = clampedEnd - clampedStart;
+        const out = new Uint8Array(totalWanted);
+        try {
+          let cursor = clampedStart;
+          let written = 0;
+          while (cursor < clampedEnd) {
+            const remaining = clampedEnd - cursor;
+            let chunk: Uint8Array;
+            if (!this.preferBase64) {
+              try {
+                const len = Math.min(BINARY_CHUNK_BYTES, remaining);
+                chunk = await this.rpc.downloadRead(this.transferId, cursor, len);
+              } catch {
+                this.preferBase64 = true;
+                const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+                const res = await this.rpc.downloadRead64(this.transferId, cursor, len);
+                chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
+              }
+            } else {
+              const len = Math.min(BASE64_RAW_CHUNK_BYTES, remaining);
+              const res = await this.rpc.downloadRead64(this.transferId, cursor, len);
+              chunk = decodeBase64(res.data, BASE64_RAW_CHUNK_BYTES);
+            }
+            if (chunk.byteLength === 0) break;
+            const take = Math.min(chunk.byteLength, totalWanted - written);
+            out.set(chunk.subarray(0, take), written);
+            written += take;
+            cursor += take;
+          }
+          if (clampedEnd >= this.size) {
+            await this.closeIfOpen();
+          }
+          return out.buffer.slice(0, written);
+        } catch (error) {
+          await this.closeIfOpen();
+          throw error;
+        }
+      },
+    };
+  }
+}

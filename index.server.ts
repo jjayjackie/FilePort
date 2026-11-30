@@ -1,5 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  clipboardPaste,
+  desktopClipboardStage,
   desktopExecute,
   desktopInfo,
   desktopOpen,
@@ -397,6 +399,14 @@ export default function contribute(server: PluginServerContext) {
       preferredLocalPath: input.preferredLocalPath,
       terminalId: input.terminalId,
     });
+  });
+  server.handle(clipboardPaste, async (input) => {
+    await ensureReady();
+    return service.desktopClipboard.pasteIntoSession(input);
+  });
+  server.handle(desktopClipboardStage, async (input) => {
+    await ensureReady();
+    return service.desktopClipboard.stageForRemoteUpload(input);
   });
 
   return async () => {

@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-import { DOWNLOAD_BLOB_LIMIT_BYTES, isValidSegmentName } from "../shared/frames";
+import { decodeBase64, DOWNLOAD_BLOB_LIMIT_BYTES, isValidSegmentName } from "../shared/frames";
 import type {
   DesktopActionKind,
   DesktopExecuteResult,
@@ -150,6 +150,29 @@ export interface RegisteredDesktopHostBridge {
     mappings: MountMapping[];
     error?: string;
   }>;
+  stageClipboard?(input: {
+    ignoreIfTextEquals?: string;
+    allowText?: boolean;
+  }): Promise<{
+    status: "staged" | "unchanged_internal" | "empty" | "unavailable";
+    items: Array<{
+      kind: "file" | "directory";
+      relativeSegments: string[];
+      size: number;
+      transfer?: string;
+      sha256?: string;
+    }>;
+    skippedCount: number;
+    reason?: string;
+  }>;
+  pasteClipboardToMount?(input: {
+    remoteHostId: string;
+    remoteHostName?: string;
+    remoteHomePath?: string | null;
+    sshTargetHint?: string;
+    remoteDestDir: string;
+    remoteFlavor: PlatformFlavor;
+  }): Promise<{ copiedCount: number }>;
 }
 
 export interface SharedFileClipboardState {
@@ -161,6 +184,16 @@ export interface SharedFileClipboardState {
   sourceParentPath: string;
   entries: FileEntry[];
   copiedAtMs: number;
+  systemClipboardEcho?: string;
+}
+
+export interface ExtractedClipboardPayload {
+  items: DroppedUploadItem[];
+  skippedCount: number;
+  hasOnlyGenericImage: boolean;
+  plainText: string;
+  htmlText: string;
+  uriListText: string;
 }
 
 export interface InternalDragPayload {
@@ -196,6 +229,9 @@ interface EventTargetLike {
   querySelector?(selector: string): { click?(): void } | null;
   contains?(other: unknown): boolean;
   setAttribute?(name: string, value: string): void;
+  getAttribute?(name: string): string | null;
+  parentElement?: EventTargetLike | null;
+  activeElement?: EventTargetLike | null;
   draggable?: boolean;
   tagName?: string;
   isContentEditable?: boolean;
@@ -248,9 +284,12 @@ interface DragEventLike {
 
 interface ClipboardEventLike {
   preventDefault(): void;
+  stopPropagation?(): void;
   clipboardData?: {
+    types?: ArrayLike<string>;
     items?: ArrayLike<DataTransferItemLike>;
     files?: ArrayLike<BrowserFileLike>;
+    getData?(format: string): string;
   } | null;
   target?: EventTargetLike | null;
 }
@@ -308,9 +347,19 @@ interface DocumentLike {
   };
 }
 
+interface ClipboardItemLike {
+  readonly types?: readonly string[];
+  getType(type: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; text?(): Promise<string> }>;
+}
+
 interface NavigatorLike {
   platform?: string;
   userAgent?: string;
+  clipboard?: {
+    read?(): Promise<ClipboardItemLike[]>;
+    readText?(): Promise<string>;
+    writeText?(text: string): Promise<void>;
+  };
 }
 
 const STORAGE_PREFIX = "file-port:v1:";
@@ -591,9 +640,353 @@ export function attachFloatingMenuWebDismiss(menuNode: unknown, onClose: () => v
 }
 
 function isEditableElement(target: EventTargetLike | null | undefined): boolean {
-  if (!target) return false;
-  const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+  let cur: EventTargetLike | null | undefined = target;
+  for (let depth = 0; cur && depth < 8; depth += 1) {
+    const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(cur.isContentEditable)) {
+      return true;
+    }
+    if (typeof cur.getAttribute === "function") {
+      const ce = cur.getAttribute("contenteditable");
+      if (ce === "" || ce === "true" || ce === "plaintext-only") return true;
+      if (cur.getAttribute("role") === "textbox") return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function utf8EncodeToBytes(value: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    let code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (code <= 0x7f) {
+      bytes.push(code);
+    } else if (code <= 0x7ff) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code <= 0xffff) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+/** Pure in-memory `BrowserFileLike` for clipboard images, screenshots, HTML images, and text snippets. */
+export class MemoryBrowserFile implements BrowserFileLike {
+  readonly name: string;
+  readonly size: number;
+  readonly type: string;
+  private readonly bytes: Uint8Array;
+
+  constructor(name: string, bytes: Uint8Array, type = "application/octet-stream") {
+    this.name = name;
+    this.bytes = bytes;
+    this.size = bytes.byteLength;
+    this.type = type;
+  }
+
+  slice(start = 0, end = this.size): { arrayBuffer(): Promise<ArrayBuffer> } {
+    const s = Math.max(0, start);
+    const e = Math.min(this.size, Math.max(s, end));
+    const sub = this.bytes.slice(s, e);
+    return {
+      arrayBuffer: async () => sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength) as ArrayBuffer,
+    };
+  }
+}
+
+export function formatClipboardTimestampName(ext: string, now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const cleanExt = ext.replace(/[^a-z0-9]/gi, "").toLowerCase() || "bin";
+  return `clipboard-${stamp}.${cleanExt}`;
+}
+
+function mimeToExt(mime: string | undefined): string {
+  const lower = (mime ?? "").toLowerCase();
+  if (lower.includes("png")) return "png";
+  if (lower.includes("jpeg") || lower.includes("jpg")) return "jpg";
+  if (lower.includes("webp")) return "webp";
+  if (lower.includes("gif")) return "gif";
+  if (lower.includes("bmp")) return "bmp";
+  if (lower.includes("svg")) return "svg";
+  return "bin";
+}
+
+const GENERIC_CLIPBOARD_IMAGE_RE = /^(?:image|pasted|clipboard|screenshot)\.(png|jpe?g|gif|webp|bmp|tiff?)$/i;
+
+export function makeTextClipboardUploadItem(text: string, now = new Date()): DroppedUploadItem {
+  let ext = "txt";
+  const trimmed = text.trim();
+  if (
+    trimmed.length >= 2 &&
+    trimmed.length <= 2 * 1024 * 1024 &&
+    ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null) ext = "json";
+    } catch {
+      // Keep .txt
+    }
+  }
+  const name = formatClipboardTimestampName(ext, now);
+  const bytes = utf8EncodeToBytes(text);
+  return {
+    kind: "file",
+    relativeSegments: [name],
+    file: new MemoryBrowserFile(name, bytes, ext === "json" ? "application/json" : "text/plain; charset=utf-8"),
+  };
+}
+
+export function extractHtmlDataImageItem(html: string, now = new Date()): DroppedUploadItem | null {
+  if (!html) return null;
+  const match = /src=["'](data:image\/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+))["']/i.exec(html);
+  if (!match) return null;
+  const rawSubtype = match[2].toLowerCase();
+  const ext = rawSubtype === "jpeg" ? "jpg" : rawSubtype;
+  const b64 = match[3].replace(/\s+/g, "");
+  try {
+    const bytes = decodeBase64(b64, 32 * 1024 * 1024);
+    if (bytes.byteLength === 0) return null;
+    const name = formatClipboardTimestampName(ext, now);
+    return {
+      kind: "file",
+      relativeSegments: [name],
+      file: new MemoryBrowserFile(name, bytes, `image/${rawSubtype}`),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function syncSystemClipboardText(text: string): void {
+  if (Platform.OS !== "web" || !text) return;
+  try {
+    const nav = (globalThis as { navigator?: NavigatorLike }).navigator;
+    if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+      void nav.clipboard.writeText(text).catch(() => {});
+    }
+  } catch {
+    // Ignore clipboard write restrictions
+  }
+}
+
+/**
+ * Synchronously captures all `ClipboardEvent.clipboardData` representations (files, directory handles/entries,
+ * `Win+V` screenshots/images, rich HTML embedded images, `text/uri-list`, and plain text) BEFORE Chromium
+ * invalidates `clipboardData`, then resolves them cleanly into an `ExtractedClipboardPayload`.
+ */
+export async function extractBrowserClipboardEvent(
+  ev: ClipboardEventLike,
+  now = new Date(),
+): Promise<ExtractedClipboardPayload> {
+  const dt = ev.clipboardData;
+  const plainText = typeof dt?.getData === "function" ? dt.getData("text/plain") || "" : "";
+  const htmlText = typeof dt?.getData === "function" ? dt.getData("text/html") || "" : "";
+  const uriListText = typeof dt?.getData === "function" ? dt.getData("text/uri-list") || "" : "";
+
+  const captured: CapturedDropItem[] = [];
+  const rawFileNames: string[] = [];
+  const dtItems = dt?.items;
+  if (dtItems && dtItems.length > 0) {
+    for (let i = 0; i < dtItems.length; i += 1) {
+      const item = dtItems[i];
+      if (!item || item.kind !== "file") continue;
+      const flat = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+      if (flat?.name) rawFileNames.push(flat.name);
+      captured.push({
+        handlePromise:
+          typeof item.getAsFileSystemHandle === "function"
+            ? item.getAsFileSystemHandle().catch(() => null)
+            : null,
+        webkitEntry: typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null,
+        flatFile: flat,
+      });
+    }
+  } else if (dt?.files) {
+    for (let i = 0; i < dt.files.length; i += 1) {
+      const flat = dt.files[i];
+      if (!flat) continue;
+      if (flat.name) rawFileNames.push(flat.name);
+      captured.push({ handlePromise: null, webkitEntry: null, flatFile: flat });
+    }
+  }
+
+  const resolved = await resolveCapturedDropItems(captured);
+  let hasOnlyGenericImage = false;
+  const items: DroppedUploadItem[] = [];
+  let genericIdx = 0;
+
+  if (resolved.items.length > 0) {
+    const allGenericImgs = resolved.items.every(
+      (it) =>
+        it.kind === "file" &&
+        it.relativeSegments.length === 1 &&
+        (GENERIC_CLIPBOARD_IMAGE_RE.test(it.relativeSegments[0]) || !it.file?.name),
+    );
+    hasOnlyGenericImage = allGenericImgs && (plainText.trim().length > 0 || uriListText.trim().length > 0);
+    for (const it of resolved.items) {
+      if (
+        it.kind === "file" &&
+        it.relativeSegments.length === 1 &&
+        it.file &&
+        (GENERIC_CLIPBOARD_IMAGE_RE.test(it.relativeSegments[0]) || !isValidSegmentName(it.relativeSegments[0]))
+      ) {
+        const extMatch = GENERIC_CLIPBOARD_IMAGE_RE.exec(it.relativeSegments[0]);
+        const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg") : mimeToExt(it.file.type);
+        const base = formatClipboardTimestampName(ext, now);
+        const finalName = genericIdx === 0 ? base : base.replace(`.${ext}`, `-${genericIdx}.${ext}`);
+        genericIdx += 1;
+        const origFile = it.file;
+        items.push({
+          kind: "file",
+          relativeSegments: [finalName],
+          file: {
+            name: finalName,
+            size: origFile.size,
+            type: origFile.type,
+            slice: (s, e) => origFile.slice(s, e),
+          },
+        });
+      } else {
+        items.push(it);
+      }
+    }
+  } else if (htmlText) {
+    const htmlImg = extractHtmlDataImageItem(htmlText, now);
+    if (htmlImg) {
+      items.push(htmlImg);
+    }
+  }
+
+  return {
+    items,
+    skippedCount: resolved.skippedCount,
+    hasOnlyGenericImage: hasOnlyGenericImage && rawFileNames.length > 0,
+    plainText,
+    htmlText,
+    uriListText,
+  };
+}
+
+/**
+ * Reads the OS system clipboard via the Async Clipboard API (`navigator.clipboard.read()` / `readText()`),
+ * enabling Right-Click -> Paste for screenshots, copied images, rich HTML images, and `Win+V` / macOS app text.
+ */
+export async function readAsyncSystemClipboard(now = new Date()): Promise<ExtractedClipboardPayload> {
+  const empty: ExtractedClipboardPayload = {
+    items: [],
+    skippedCount: 0,
+    hasOnlyGenericImage: false,
+    plainText: "",
+    htmlText: "",
+    uriListText: "",
+  };
+  if (Platform.OS !== "web") return empty;
+  const nav = (globalThis as { navigator?: NavigatorLike }).navigator;
+  if (!nav?.clipboard) return empty;
+
+  let plainText = "";
+  let htmlText = "";
+  let uriListText = "";
+  const items: DroppedUploadItem[] = [];
+
+  if (typeof nav.clipboard.read === "function") {
+    try {
+      const clipItems = await nav.clipboard.read();
+      let imgIndex = 0;
+      for (const clipItem of clipItems) {
+        const types = clipItem.types ?? [];
+        const imgType = types.find((t) =>
+          t === "image/png" || t === "image/jpeg" || t === "image/webp" || t === "image/gif",
+        );
+        if (imgType) {
+          try {
+            const blob = await clipItem.getType(imgType);
+            const buf = await blob.arrayBuffer();
+            if (buf.byteLength > 0) {
+              const ext = mimeToExt(imgType);
+              const base = formatClipboardTimestampName(ext, now);
+              const name = imgIndex === 0 ? base : base.replace(`.${ext}`, `-${imgIndex}.${ext}`);
+              imgIndex += 1;
+              items.push({
+                kind: "file",
+                relativeSegments: [name],
+                file: new MemoryBrowserFile(name, new Uint8Array(buf), imgType),
+              });
+            }
+          } catch {
+            // Ignore unreadable clipboard image blob
+          }
+        }
+        if (!htmlText && types.includes("text/html")) {
+          try {
+            const blob = await clipItem.getType("text/html");
+            htmlText = typeof blob.text === "function" ? await blob.text() : "";
+          } catch {
+            // Ignore
+          }
+        }
+        if (!uriListText && types.includes("text/uri-list")) {
+          try {
+            const blob = await clipItem.getType("text/uri-list");
+            uriListText = typeof blob.text === "function" ? await blob.text() : "";
+          } catch {
+            // Ignore
+          }
+        }
+        if (!plainText && types.includes("text/plain")) {
+          try {
+            const blob = await clipItem.getType("text/plain");
+            plainText = typeof blob.text === "function" ? await blob.text() : "";
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    } catch {
+      // Fall back to readText() when clipboard.read() permission is denied or unsupported
+    }
+  }
+
+  if (items.length === 0 && htmlText) {
+    const htmlImg = extractHtmlDataImageItem(htmlText, now);
+    if (htmlImg) items.push(htmlImg);
+  }
+
+  if (!plainText && typeof nav.clipboard.readText === "function") {
+    try {
+      plainText = (await nav.clipboard.readText()) || "";
+    } catch {
+      // Ignore permission errors
+    }
+  }
+
+  return {
+    items,
+    skippedCount: 0,
+    hasOnlyGenericImage: items.length > 0 && (plainText.trim().length > 0 || uriListText.trim().length > 0),
+    plainText,
+    htmlText,
+    uriListText,
+  };
 }
 
 const INTERNAL_DRAG_MIME = "application/x-fileport-entries";
@@ -814,6 +1207,7 @@ export function attachDropAndPasteTarget<T = unknown>(
     getDropTarget?: () => T | null;
     onDragActiveChange(active: boolean): void;
     onDropItems(result: DropCollectionResult & { target: T | null }): void;
+    onSystemPaste?(payload: ExtractedClipboardPayload): void;
     onInternalDrop?(info: {
       payload: InternalDragPayload;
       target: T | null;
@@ -827,7 +1221,33 @@ export function attachDropAndPasteTarget<T = unknown>(
     return () => {};
   }
   const el = node as EventTargetLike;
+  const doc = (globalThis as { document?: EventTargetLike }).document;
+  const registry = getDesktopBridgeRegistry();
+  registry.mountedPasteTargets.add(el);
+  if (registry.mountedPasteTargets.size === 1 && !registry.activePasteTarget) {
+    registry.activePasteTarget = el;
+  }
+  try {
+    el.setAttribute?.("tabindex", "-1");
+  } catch {
+    // Ignore read-only mock nodes
+  }
+
   let dragDepth = 0;
+
+  const markActive = () => {
+    registry.activePasteTarget = el;
+  };
+
+  const onDocPointerDown = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    if (!ev.target) return;
+    if (ev.target === el || el.contains?.(ev.target)) {
+      registry.activePasteTarget = el;
+    } else if (registry.activePasteTarget === el) {
+      registry.activePasteTarget = null;
+    }
+  };
 
   const isInternalEvent = (ev: DragEventLike): boolean =>
     Boolean(getActiveInternalDrag() || hasInternalDragType(ev.dataTransfer));
@@ -927,9 +1347,31 @@ export function attachDropAndPasteTarget<T = unknown>(
     });
   };
 
-  const onPaste = (raw: unknown) => {
+  const handlePasteEvent = (raw: unknown, fromDocument: boolean) => {
     const ev = raw as ClipboardEventLike;
-    if (isEditableElement(ev.target)) return;
+    if (registry.handledPasteEvents.has(raw as object)) return;
+    if (isEditableElement(ev.target) || isEditableElement(doc?.activeElement)) return;
+    if (fromDocument) {
+      const targetInsideEl = Boolean(ev.target && (ev.target === el || el.contains?.(ev.target)));
+      const activeInsideEl = Boolean(doc?.activeElement && (doc.activeElement === el || el.contains?.(doc.activeElement)));
+      if (!targetInsideEl && !activeInsideEl && registry.activePasteTarget !== el) {
+        return;
+      }
+    }
+    registry.handledPasteEvents.add(raw as object);
+    registry.lastPasteEventMs = Date.now();
+
+    if (callbacks.onSystemPaste) {
+      ev.preventDefault();
+      // Capture synchronous clipboardData immediately BEFORE returning from the event tick!
+      const payloadPromise = extractBrowserClipboardEvent(ev);
+      void payloadPromise.then((payload) => {
+        callbacks.onSystemPaste?.(payload);
+      });
+      return;
+    }
+
+    // Legacy fallback when `onSystemPaste` is not provided
     const files: BrowserFileLike[] = [];
     const items = ev.clipboardData?.items;
     if (items) {
@@ -957,18 +1399,39 @@ export function attachDropAndPasteTarget<T = unknown>(
     callbacks.onDropItems({ items: collected, skippedCount: 0, target: null });
   };
 
+  const onElPaste = (raw: unknown) => handlePasteEvent(raw, false);
+  const onDocPaste = (raw: unknown) => handlePasteEvent(raw, true);
+
+  el.addEventListener("pointerdown", markActive);
+  el.addEventListener("focusin", markActive);
+  el.addEventListener("contextmenu", markActive);
   el.addEventListener("dragenter", onDragEnter);
   el.addEventListener("dragover", onDragOver);
   el.addEventListener("dragleave", onDragLeave);
   el.addEventListener("drop", onDrop);
-  el.addEventListener("paste", onPaste);
+  el.addEventListener("paste", onElPaste);
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("pointerdown", onDocPointerDown, true);
+    doc.addEventListener("paste", onDocPaste);
+  }
 
   return () => {
+    registry.mountedPasteTargets.delete(el);
+    if (registry.activePasteTarget === el) {
+      registry.activePasteTarget = null;
+    }
+    el.removeEventListener("pointerdown", markActive);
+    el.removeEventListener("focusin", markActive);
+    el.removeEventListener("contextmenu", markActive);
     el.removeEventListener("dragenter", onDragEnter);
     el.removeEventListener("dragover", onDragOver);
     el.removeEventListener("dragleave", onDragLeave);
     el.removeEventListener("drop", onDrop);
-    el.removeEventListener("paste", onPaste);
+    el.removeEventListener("paste", onElPaste);
+    if (doc && typeof doc.removeEventListener === "function") {
+      doc.removeEventListener("pointerdown", onDocPointerDown, true);
+      doc.removeEventListener("paste", onDocPaste);
+    }
   };
 }
 
@@ -1183,7 +1646,17 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
       ev.preventDefault();
       cb.onCut();
     } else if (mod && !ev.shiftKey && lower === "v") {
-      if (cb.hasInternalClipboard()) {
+      const doc = (globalThis as { document?: EventTargetLike }).document;
+      if (doc && typeof doc.addEventListener === "function") {
+        // Let the browser dispatch the native `paste` event so OS clipboards (`Win+V`, Finder, WeChat, screenshots)
+        // are ALWAYS inspected first; fall back to `cb.onPaste()` only if no `paste` event fires within 60ms!
+        const triggeredAt = Date.now();
+        setTimeout(() => {
+          const reg = getDesktopBridgeRegistry();
+          if (reg.lastPasteEventMs >= triggeredAt) return;
+          cb.onPaste();
+        }, 60);
+      } else if (cb.hasInternalClipboard()) {
         ev.preventDefault();
         cb.onPaste();
       }
@@ -1353,6 +1826,10 @@ interface DesktopBridgeRegistry {
   clipboard: SharedFileClipboardState | null;
   clipboardLoaded: boolean;
   activeInternalDrag: InternalDragPayload | null;
+  activePasteTarget: EventTargetLike | null;
+  mountedPasteTargets: Set<EventTargetLike>;
+  handledPasteEvents: WeakSet<object>;
+  lastPasteEventMs: number;
 }
 
 const DESKTOP_BRIDGE_SYMBOL = "__filePortDesktopBridgeV2__";
@@ -1369,6 +1846,10 @@ function getDesktopBridgeRegistry(): DesktopBridgeRegistry {
     if (existing.clipboard === undefined) existing.clipboard = null;
     if (existing.clipboardLoaded === undefined) existing.clipboardLoaded = false;
     if (existing.activeInternalDrag === undefined) existing.activeInternalDrag = null;
+    if (existing.activePasteTarget === undefined) existing.activePasteTarget = null;
+    if (!(existing.mountedPasteTargets instanceof Set)) existing.mountedPasteTargets = new Set();
+    if (!(existing.handledPasteEvents instanceof WeakSet)) existing.handledPasteEvents = new WeakSet();
+    if (typeof existing.lastPasteEventMs !== "number") existing.lastPasteEventMs = 0;
     return existing as DesktopBridgeRegistry;
   }
   const created: DesktopBridgeRegistry = {
@@ -1379,6 +1860,10 @@ function getDesktopBridgeRegistry(): DesktopBridgeRegistry {
     clipboard: null,
     clipboardLoaded: false,
     activeInternalDrag: null,
+    activePasteTarget: null,
+    mountedPasteTargets: new Set(),
+    handledPasteEvents: new WeakSet(),
+    lastPasteEventMs: 0,
   };
   g[DESKTOP_BRIDGE_SYMBOL] = created;
   return created;

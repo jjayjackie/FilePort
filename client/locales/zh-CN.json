@@ -236,6 +236,8 @@
     "crossHostPasteUnsupported": "不支持跨主机直接粘贴，请先下载后再上传。",
     "movedSuccess": "已移动 {{count}} 项",
     "copiedSuccess": "已复制 {{count}} 项",
+    "pastedFromSystem": "已从系统剪贴板粘贴 {{count}} 个项目",
+    "clipboardEmpty": "剪贴板为空",
     "cannotDropIntoSelf": "不能将文件夹移动到其自身或子目录中",
     "createFailed": "无法创建条目。",
     "renameFailed": "无法重命名条目。",

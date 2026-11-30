@@ -20,6 +20,7 @@ import {
   type RegisteredDesktopHostBridge,
 } from "./client/web";
 import {
+  desktopClipboardStage,
   desktopExecute,
   desktopInfo,
   dirList,
@@ -197,6 +198,12 @@ export default function contribute(client: PluginClientContext) {
         notifyDesktopMappingsChanged();
       }
       return res;
+    },
+    stageClipboard(input) {
+      return client.rpc(desktopClipboardStage, {
+        ignoreIfTextEquals: input.ignoreIfTextEquals,
+        allowText: input.allowText ?? false,
+      });
     },
   };
 

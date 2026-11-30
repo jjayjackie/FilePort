@@ -703,3 +703,46 @@ export const desktopExecute = defineRpc({
   }),
   output: DesktopExecuteResultSchema,
 });
+
+export const clipboardPaste = defineRpc({
+  name: "clipboard.paste",
+  input: z.strictObject({
+    session: CapSchema,
+    destination: CapSchema,
+    policy: ConflictPolicySchema.default("keepBoth"),
+    ignoreIfTextEquals: z.string().max(65536).optional(),
+    allowText: z.boolean().default(true),
+    op: OpIdSchema,
+  }),
+  output: z.strictObject({
+    status: z.enum(["committed", "unchanged_internal", "empty", "unavailable"]),
+    count: z.number().int().nonnegative(),
+    createdNames: z.array(SegmentNameSchema).max(200),
+    skippedCount: z.number().int().nonnegative().default(0),
+    reason: z.string().max(256).optional(),
+  }),
+});
+
+export const desktopClipboardStage = defineRpc({
+  name: "desktop.clipboard-stage",
+  input: z.strictObject({
+    ignoreIfTextEquals: z.string().max(65536).optional(),
+    allowText: z.boolean().default(false),
+  }),
+  output: z.strictObject({
+    status: z.enum(["staged", "unchanged_internal", "empty", "unavailable"]),
+    items: z
+      .array(
+        z.strictObject({
+          kind: z.enum(["file", "directory"]),
+          relativeSegments: z.array(SegmentNameSchema).min(1).max(64),
+          size: z.number().int().nonnegative(),
+          transfer: CapSchema.optional(),
+          sha256: Sha256HexSchema.optional(),
+        }),
+      )
+      .max(2000),
+    skippedCount: z.number().int().nonnegative().default(0),
+    reason: z.string().max(256).optional(),
+  }),
+});
