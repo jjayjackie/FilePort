@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, win32 as pathWin32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { isSafeSshHost, isSafeSshUser, quotePosixSingleArg } from "../../shared/frames";
@@ -53,7 +53,7 @@ export function getTrustedWindowsInstallRoots(envVars: NodeJS.ProcessEnv = proce
   pushValid(envVars["ProgramFiles(x86)"]);
   const localAppData = envVars.LOCALAPPDATA?.trim();
   if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
-    roots.push(join(localAppData, "Microsoft", "WindowsApps"));
+    roots.push(pathWin32.join(localAppData, "Microsoft", "WindowsApps"));
   }
   return roots;
 }
@@ -98,21 +98,26 @@ export async function resolveTrustedWindowsExecutable(
   const directCandidates: string[] = [];
 
   if (lower === "explorer.exe") {
-    directCandidates.push(join(sysRoot, "explorer.exe"), join(sysRoot, "System32", "explorer.exe"));
+    directCandidates.push(
+      pathWin32.join(sysRoot, "explorer.exe"),
+      pathWin32.join(sysRoot, "System32", "explorer.exe"),
+    );
   } else if (lower === "powershell.exe") {
-    directCandidates.push(join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+    directCandidates.push(
+      pathWin32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    );
   } else if (lower === "ssh.exe") {
-    directCandidates.push(join(sysRoot, "System32", "OpenSSH", "ssh.exe"));
+    directCandidates.push(pathWin32.join(sysRoot, "System32", "OpenSSH", "ssh.exe"));
     if (programFiles && /^[a-zA-Z]:\\/.test(programFiles)) {
       directCandidates.push(
-        join(programFiles, "OpenSSH", "ssh.exe"),
-        join(programFiles, "Git", "usr", "bin", "ssh.exe"),
+        pathWin32.join(programFiles, "OpenSSH", "ssh.exe"),
+        pathWin32.join(programFiles, "Git", "usr", "bin", "ssh.exe"),
       );
     }
   } else if (lower === "wt.exe") {
     const localAppData = envVars.LOCALAPPDATA?.trim();
     if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
-      directCandidates.push(join(localAppData, "Microsoft", "WindowsApps", "wt.exe"));
+      directCandidates.push(pathWin32.join(localAppData, "Microsoft", "WindowsApps", "wt.exe"));
     }
   } else if (/^[a-zA-Z]:\\/.test(executable) && isTrustedWindowsInstallPath(executable, envVars)) {
     directCandidates.push(executable);
@@ -127,7 +132,7 @@ export async function resolveTrustedWindowsExecutable(
   }
 
   // Fallback: run `System32\where.exe` with `cwd: sysRoot` and strictly accept ONLY candidates in trusted install roots!
-  const whereExe = join(sysRoot, "System32", "where.exe");
+  const whereExe = pathWin32.join(sysRoot, "System32", "where.exe");
   try {
     const { stdout } = await execFileAsync(whereExe, [executable], {
       cwd: sysRoot,

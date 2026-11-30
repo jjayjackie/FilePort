@@ -1,4 +1,4 @@
-import { access, constants, stat } from "node:fs/promises";
+import { access, constants, lstat, realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { DiscoveredMount } from "../../../shared/schemas";
 import { isPathWithin } from "../../roots";
@@ -62,21 +62,37 @@ export class MountDiscoveryService {
   }> {
     const { mounts } = await this.discover(true);
     const normalizedLocal = resolve(localTargetPath);
+    const canonicalLocal = await realpath(normalizedLocal).catch(() => normalizedLocal);
 
-    const covering: DiscoveredMount[] = [];
+    const covering: Array<{ mount: DiscoveredMount; specificity: number }> = [];
     for (const mount of mounts) {
       if (!mount.localMountpoint) continue;
       if (!mount.localMountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mount.localMountpoint)) {
         continue;
       }
-      if (isPathWithin(mount.localMountpoint, normalizedLocal)) {
-        covering.push(mount);
+      // Never treat a symlink at the mountpoint leaf as a live mount, while normalizing
+      // OS ancestor symlinks (macOS `/var` -> `/private/var`, Windows 8.3 short paths) into
+      // a single canonical coordinate space for accurate nested-mount specificity ordering.
+      const mountLstat = await lstat(mount.localMountpoint).catch(() => null);
+      if (mountLstat?.isSymbolicLink()) {
+        continue;
+      }
+      const canonicalMountpoint = mountLstat
+        ? await realpath(mount.localMountpoint).catch(() => resolve(mount.localMountpoint))
+        : resolve(mount.localMountpoint);
+      const lexicalMatch = isPathWithin(mount.localMountpoint, normalizedLocal);
+      const canonicalMatch = isPathWithin(canonicalMountpoint, canonicalLocal);
+      if (lexicalMatch || canonicalMatch) {
+        covering.push({
+          mount,
+          specificity: canonicalMountpoint.length,
+        });
       }
     }
 
     // Select the most specific (longest) effective mount covering the FINAL target path FIRST!
-    covering.sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0));
-    const best = covering[0];
+    covering.sort((a, b) => b.specificity - a.specificity);
+    const best = covering[0]?.mount;
     if (!best) {
       return {
         live: false,

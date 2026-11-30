@@ -1,7 +1,7 @@
 import { access, constants, lstat, open, readlink, realpath } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, posix as pathPosix, relative, resolve, sep, win32 as pathWin32 } from "node:path";
 import { z } from "zod";
 import {
   isUnsafeWindowsNamespace,
@@ -98,15 +98,39 @@ export function isPathWithin(
   childCanonical: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const normParent = resolve(parentCanonical);
-  const normChild = resolve(childCanonical);
+  const p = platform === "win32" ? pathWin32 : pathPosix;
+  const normParent = p.resolve(parentCanonical);
+  const normChild = p.resolve(childCanonical);
   const rel =
     platform === "win32"
-      ? relative(normParent.toLowerCase(), normChild.toLowerCase())
-      : relative(normParent, normChild);
+      ? p.relative(normParent.toLowerCase(), normChild.toLowerCase())
+      : p.relative(normParent, normChild);
   if (rel === "") return true;
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  if (rel === ".." || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel)) return false;
   return true;
+}
+
+/**
+ * Resolves the nearest existing ancestor of a not-yet-present path via `realpath` and re-appends
+ * the remaining segments, so macOS `/var` -> `/private/var`, `/tmp` -> `/private/tmp`, and
+ * Windows 8.3 short paths (`RUNNER~1` -> `runneradmin`) match once the offline directory returns.
+ */
+async function canonicalizeNearestExistingAncestor(rawPath: string): Promise<string> {
+  const abs = resolve(rawPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  for (;;) {
+    const real = await realpath(cursor).catch(() => null);
+    if (real) {
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    tail.push(basename(cursor));
+    cursor = parent;
+  }
 }
 
 export function isFilesystemRoot(targetPath: string): boolean {
@@ -257,6 +281,10 @@ export class RootManager {
         if (!verified) {
           if (cfg.mode === "read") {
             nextUnavailableRead.set(resolvedRaw, { rawPath: resolvedRaw, label: cfg.label });
+            const ancestorCanonical = await canonicalizeNearestExistingAncestor(resolvedRaw);
+            if (ancestorCanonical !== resolvedRaw) {
+              nextUnavailableRead.set(ancestorCanonical, { rawPath: resolvedRaw, label: cfg.label });
+            }
             const prev = prevConfiguredByRaw.get(resolvedRaw);
             if (prev && prev.canonicalPath !== resolvedRaw) {
               nextUnavailableRead.set(prev.canonicalPath, { rawPath: resolvedRaw, label: cfg.label });
