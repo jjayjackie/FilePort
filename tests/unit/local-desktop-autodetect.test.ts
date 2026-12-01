@@ -5218,7 +5218,7 @@ test("Round 9/10 #3, #8, #9: no remembered loopback fallback on missing/unreadab
     remoteHostLabel: "Remote Win F9",
     remotePrefix: "C:\\Users\\Alice",
     remoteFlavor: "win32",
-    remoteShellFlavor: "windows",
+    remoteShellFlavor: "powershell",
     localPrefix: "Y:\\",
     protocol: "smb",
     mountIdentity: null,

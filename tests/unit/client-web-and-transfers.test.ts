@@ -5668,7 +5668,6 @@ test("Round 2 desktop hardening: managed daemon, known-remote exclusion, directT
     target: import("../../client/local-desktop").ResolvedDesktopTarget,
     msg?: string,
   ): Extract<import("../../client/local-desktop").ResolvedDesktopTarget, { kind: "remote_bridge" }> => {
-    assert.equal(target.kind, "remote_bridge", msg);
     if (target.kind !== "remote_bridge") {
       throw new Error(msg ?? `Expected remote_bridge, got ${target.kind}`);
     }
@@ -7038,7 +7037,7 @@ test("Round 3 desktop hardening: Tier 5 locality, unverified zero-install gating
             create: async () => ({ id: "wks_sa", directory: "C:\\Windows" }),
           },
           terminals: {
-            create: async (opts: { name?: string }) => {
+            create: async (opts: { name?: string; command?: string; args?: string[] }) => {
               const saProbeLines = [
                 "WIN32",
                 "HOME=C:\\Users\\victel",
