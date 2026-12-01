@@ -1083,10 +1083,18 @@ test("Round 14 #7: Windows MAX_PATH working-directory handoff verifies short pat
         "Add-Type -TypeDefinition @'",
         env.localDesktop.WIN_FP_CSHARP_SOURCE,
         "'@;",
+        "Add-Type -TypeDefinition @'",
+        env.localDesktop.WIN_FP_CHILD_VERIFY_CSHARP_SOURCE,
+        "'@;",
         `$psExe = "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";`,
+        `$shortDir = ${psQuote(winTmp)};`,
         `$uncomp = ${psQuote(deepUncomp)};`,
         `$comp = ${psQuote(deepComp)};`,
         "$parentOk = ([FpWinPath]::Parent($uncomp + '\\file.txt') -eq $uncomp);",
+        "$vh0 = [IntPtr]::Zero;",
+        "$ov0 = [FpWinPath]::OpenVerified($shortDir, $true, [uint32]0, '', '', [ref]$vh0);",
+        "$lt0 = if ($ov0 -eq 'OK') { [FpWinPath]::LT($vh0, $shortDir, $psExe) } else { 'OV0:' + $ov0 };",
+        "[FpWinPath]::CloseVerified($vh0);",
         "$vh1 = [IntPtr]::Zero;",
         "$ov1 = [FpWinPath]::OpenVerified($uncomp, $true, [uint32]0, '', '', [ref]$vh1);",
         "$lt1 = if ($ov1 -eq 'OK') { [FpWinPath]::LT($vh1, $uncomp, $psExe) } else { 'OV1:' + $ov1 };",
@@ -1098,7 +1106,7 @@ test("Round 14 #7: Windows MAX_PATH working-directory handoff verifies short pat
         // Clean up any child PowerShell spawned by LT during the real handoff test!
         "try { Get-CimInstance Win32_Process -Filter \"ParentProcessId=$PID\" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } catch {}",
         "Start-Sleep -Milliseconds 250;",
-        "@{ parentOk=$parentOk; ov1=$ov1; lt1=$lt1; ov2=$ov2; lt2=$lt2 } | ConvertTo-Json -Compress;",
+        "@{ parentOk=$parentOk; ov0=$ov0; lt0=$lt0; ov1=$ov1; lt1=$lt1; ov2=$ov2; lt2=$lt2 } | ConvertTo-Json -Compress;",
       ].join("\n");
 
       const scriptFile = join(winTmp, "test-r14-longpath.ps1");
@@ -1110,12 +1118,16 @@ test("Round 14 #7: Windows MAX_PATH working-directory handoff verifies short pat
       );
       const out = JSON.parse(rawOut.trim()) as {
         parentOk: boolean;
+        ov0: string;
+        lt0: string;
         ov1: string;
         lt1: string;
         ov2: string;
         lt2: string;
       };
       assert.equal(out.parentOk, true, "Pure Parent() helper must handle >280-char paths without PathTooLongException");
+      assert.equal(out.ov0, "OK", `OpenVerified must open normal dir, got: ${out.ov0}`);
+      assert.equal(out.lt0, "OK", `Normal short dir LT handoff MUST succeed with OK, got: ${out.lt0}`);
       assert.equal(out.ov1, "OK", `OpenVerified must open >280-char dir via \\\\?\\ prefix, got: ${out.ov1}`);
       assert.equal(out.lt1, "PATH_TOO_LONG", `Uncompressible >280-char dir MUST return PATH_TOO_LONG, got: ${out.lt1}`);
       assert.equal(out.ov2, "OK", `OpenVerified must open compressible >265-char dir, got: ${out.ov2}`);
