@@ -3099,8 +3099,8 @@ export function FilePortPanel({
             // and route publication strictly through the remote host's TransferQueue + targetCap!
             const expectedBridge = target.bridge;
             const expectedBridgeId = expectedBridge.hostId ?? expectedBridge.cachedInfo?.selfServerId ?? null;
-            const rpc = expectedBridge.workspaceRpc;
-            const staged = await expectedBridge.stageClipboard({
+            const rpc = target.bridge.workspaceRpc;
+            const staged = await target.bridge.stageClipboard({
               ignoreIfTextEquals: internalClip?.systemClipboardEcho,
               allowText: !browserPayload,
             });
@@ -3152,7 +3152,7 @@ export function FilePortPanel({
             // Zero-local-plugin SSH desktop bridge: read-only local clipboard staging published strictly via remote TransferQueue + targetCap!
             const expectedBridge = target.bridge;
             const expectedBridgeId = expectedBridge.hostId ?? expectedBridge.cachedInfo?.selfServerId ?? null;
-            const localRead = await expectedBridge.readLocalClipboardItems({
+            const localRead = await target.bridge.readLocalClipboardItems({
               ignoreIfTextEquals: internalClip?.systemClipboardEcho,
             });
             if (!(await revalidateSourceBridge(expectedBridge, expectedBridgeId, initialPanelBridge))) {

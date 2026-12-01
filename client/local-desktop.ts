@@ -209,10 +209,10 @@ export function clearZeroInstallDesktopCache(): void {
   clearClientMappingsStore();
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+function withTimeout<T, F = T>(promise: Promise<T>, timeoutMs: number, fallback: F): Promise<T | F> {
   if (timeoutMs <= 0) return Promise.resolve(fallback);
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const timeoutPromise = new Promise<T>((resolve) => {
+  const timeoutPromise = new Promise<F>((resolve) => {
     timer = setTimeout(() => resolve(fallback), timeoutMs);
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
