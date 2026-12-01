@@ -268,10 +268,15 @@ export default function contribute(client: PluginClientContext) {
           return { revision: "rev-0-empty", mappings: [] };
         }
         let res = await client.rpc(mappingList, {});
-        if (!(await stillAuthorized())) {
-          return res;
-        }
         const effectiveId = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? selfId;
+        if (!(await stillAuthorized())) {
+          return effectiveId
+            ? {
+                revision: res.revision,
+                mappings: mergeDaemonMappingsWithClientVisibility(effectiveId, res.mappings),
+              }
+            : res;
+        }
         if (effectiveId) {
           const selectRpcReplaceIds = (
             fullReplaceIds: readonly string[],

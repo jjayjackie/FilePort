@@ -28,6 +28,9 @@ import {
   expandCandidateSshHosts,
   extractWindowsShareTargets,
   inferMountRemotePrefixes,
+  isAutoMappingExportCompatible,
+  isSshMountPortCompatible,
+  isSshMountProtocol,
   joinPathForFlavor,
   parseAllDarwinMountpoints,
   parseAllLinuxMountpoints,
@@ -39,6 +42,7 @@ import {
   parseSshTargetHint,
   parseWindowsNetUseOutput,
   parseWindowsSmbMappingsJson,
+  resolveEffectiveSshPortForHost,
   resolveFallbackSshEndpoint,
   sanitizeSftpUri,
   sha256HexPure,
@@ -158,7 +162,36 @@ const peerReadSeq = new Map<string, number>();
 const registeredBridgeRefreshedAt = new Map<RegisteredDesktopHostBridge, number>();
 const registeredBridgeRefreshSeq = new Map<RegisteredDesktopHostBridge, number>();
 const registeredBridgeInvalidated = new Set<RegisteredDesktopHostBridge>();
+const registeredBridgeInvalidatedAt = new Map<RegisteredDesktopHostBridge, number>();
 const hostInspectCache = new Map<string, CachedHostInspect>();
+
+function isRegisteredBridgeCurrentlyFresh(bridge: RegisteredDesktopHostBridge): boolean {
+  if (bridge.key.startsWith("zero-install:")) {
+    const bid = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+    if (!bid) return false;
+    const peerInfo = hostInspectCache.get(bid);
+    return Boolean(
+      peerInfo?.hostsListOk &&
+        peerInfo.peersAtMs !== undefined &&
+        Date.now() - peerInfo.peersAtMs < HOST_CACHE_TTL_MS,
+    );
+  }
+  if (!bridge.cachedInfo) return false;
+  if (bridge.cachedInfoRefreshedAt === 0) return false;
+  const ownAt = bridge.cachedInfoRefreshedAt ?? 0;
+  const trackedAt = registeredBridgeRefreshedAt.get(bridge) ?? 0;
+  const invalidatedAt = registeredBridgeInvalidatedAt.get(bridge) ?? 0;
+  if (typeof bridge.refreshInfoWithStatus === "function") {
+    if (ownAt <= 0 || Date.now() - ownAt >= HOST_CACHE_TTL_MS) return false;
+    if (registeredBridgeInvalidated.has(bridge) && ownAt <= invalidatedAt) return false;
+    return true;
+  }
+  if (registeredBridgeInvalidated.has(bridge)) {
+    return ownAt > invalidatedAt && Date.now() - ownAt < HOST_CACHE_TTL_MS;
+  }
+  const effectiveAt = Math.max(ownAt, trackedAt);
+  return effectiveAt > 0 && Date.now() - effectiveAt < HOST_CACHE_TTL_MS;
+}
 const rememberedHostEndpoints = new Map<string, { meta: PaseoHostEndpointMeta; updatedAtMs: number }>();
 
 function syncZeroInstallBridgeSnapshots(state: ZeroInstallLocalState, refreshedAt?: number): void {
@@ -204,6 +237,7 @@ export function clearZeroInstallDesktopCache(): void {
   registeredBridgeRefreshedAt.clear();
   registeredBridgeRefreshSeq.clear();
   registeredBridgeInvalidated.clear();
+  registeredBridgeInvalidatedAt.clear();
   hostInspectCache.clear();
   rememberedHostEndpoints.clear();
   clearClientMappingsStore();
@@ -869,7 +903,10 @@ async function runLocalHostProbe(
           if (hints.port) attrs.push(`port=${hints.port}`);
           if (hints.user) attrs.push(`user=${hints.user}`);
           const suffix = `/sftp:${attrs.join(",")}`;
-          return gvfsDirs.find((dir) => dir.endsWith(suffix)) ?? null;
+          const fuseBase = gvfsDirs.find((dir) => dir.endsWith(suffix)) ?? null;
+          if (!fuseBase) return null;
+          const cleanPrefix = hints.remotePrefix.replace(/\/+$/, "");
+          return cleanPrefix && cleanPrefix !== "/" ? `${fuseBase}${cleanPrefix}` : fuseBase;
         }),
       );
     }
@@ -1310,7 +1347,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "        for ln in fdi:",
   '            if ln.startswith("mnt_id:"): return ln.split(":", 1)[1].strip()',
   "    return None",
-  "def gio_uri_to_local_path(gio_bin, uri, gio_env, exp_host, exp_user, exp_port):",
+  "def gio_uri_to_local_path(gio_bin, uri, gio_env, exp_host, exp_user, exp_port, exp_path):",
   "    try:",
   "        import gi",
   '        gi.require_version("Gio", "2.0")',
@@ -1329,6 +1366,8 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '                if iu.scheme != "sftp" or not iu.hostname or iu.hostname.lower() != exp_host:',
   "                    return None",
   "                if (urllib.parse.unquote(iu.username) if iu.username else None) != exp_user or iu.port != exp_port:",
+  "                    return None",
+  "                if exp_path is not None and norm_uri_path(iu.path) != exp_path:",
   "                    return None",
   '            ilm = re.search(r"(?m)^\\s*local\\s+path:\\s*(/[^\\r\\n]+)", ip.stdout, re.I)',
   "            if ilm:",
@@ -1365,28 +1404,23 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "    norm_share = os.path.normpath(share_dir)",
   '    for block in re.split(r"(?m)^\\s*Mount\\(\\d+\\):", pr.stdout)[1:]:',
   '        head_ln = block.splitlines()[0] if block.splitlines() else ""',
-  '        um = re.search(r"default_location=(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"activation_root=(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"Mount\\s+root:\\s*(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"->\\s*(sftp://[^\\s\\r\\n]+)", head_ln, re.I)',
-  "        if not um: continue",
-  "        bu = urllib.parse.urlparse(um.group(1).strip())",
-  '        if bu.scheme != "sftp" or not bu.hostname: continue',
-  "        if bu.hostname.lower() != exp_host: continue",
-  "        if (urllib.parse.unquote(bu.username) if bu.username else None) != exp_user: continue",
-  "        if bu.port != exp_port: continue",
-  "        if exp_path is not None and norm_uri_path(bu.path) != exp_path: continue",
-  '        rm = re.search(r"->\\s*(sftp://[^\\s\\r\\n]+)", head_ln, re.I) or re.search(r"Mount\\s+root:\\s*(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"activation_root=(sftp://[^\\s\\r\\n]+)", block, re.I) or um',
+  '        rm = re.search(r"->\\s*(sftp://[^\\s\\r\\n]+)", head_ln, re.I) or re.search(r"Mount\\s+root:\\s*(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"activation_root=(sftp://[^\\s\\r\\n]+)", block, re.I) or re.search(r"default_location=(sftp://[^\\s\\r\\n]+)", block, re.I)',
+  "        if not rm: continue",
   "        ru = urllib.parse.urlparse(rm.group(1).strip())",
-  '        if ru.scheme != "sftp" or not ru.hostname or ru.hostname.lower() != exp_host: continue',
-  "        if (urllib.parse.unquote(ru.username) if ru.username else None) != exp_user or ru.port != exp_port: continue",
+  '        if ru.scheme != "sftp" or not ru.hostname: continue',
+  "        if ru.hostname.lower() != exp_host: continue",
+  "        if (urllib.parse.unquote(ru.username) if ru.username else None) != exp_user: continue",
+  "        if ru.port != exp_port: continue",
+  "        root_path = norm_uri_path(ru.path)",
+  "        if exp_path is not None and root_path != exp_path: continue",
   '        lm = re.search(r"(?:local_path=|->\\s*)(/[^\\r\\n]+)", block, re.I)',
   "        if lm:",
   "            if os.path.normpath(lm.group(1).strip()) == norm_share: return True",
   "            continue",
   "        root_uri = rm.group(1).strip()",
-  "        root_path = norm_uri_path(ru.path)",
-  "        resolved_local = gio_uri_to_local_path(gio_bin, root_uri, gio_env, exp_host, exp_user, exp_port)",
+  "        resolved_local = gio_uri_to_local_path(gio_bin, root_uri, gio_env, exp_host, exp_user, exp_port, root_path)",
   "        if not resolved_local: continue",
   "        if resolved_local == norm_share: return True",
-  '        if root_path != "/" and resolved_local == os.path.normpath(norm_share + root_path): return True',
   '    blk("GVFS_SHARE_OFFLINE")',
   "def resolve_linux_terminal(pref, child_argv):",
   '    allowed = {"alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "rxvt-unicode", "st"}',
@@ -1613,9 +1647,9 @@ const WIN_FP_CSHARP_CORE_BODY = [
   "static B SO(S a,S b){return a.StartsWith(b,O);}",
   "static S Fl(P h,S m){Ops.Close(h);return m;}",
   "sealed class NativeOps:IFpWinOps{",
-  "public P Open(S p,U a,U s,U f,out int e){var h=CreateFileW(p,a,s,Z,3,f,Z);e=Ok(h)?0:LE();return h;}",
+  "public P Open(S p,U a,U s,U f,out int e){var h=CreateFileW(EX(p),a,s,Z,3,f,Z);e=Ok(h)?0:LE();return h;}",
   "public S Final(P h,U f,out int e){e=0;var b=new SB(1024);U n=GetFinalPathNameByHandleW(h,b,1024,f);if(n>=1024){b=new SB((int)n+2);n=GetFinalPathNameByHandleW(h,b,(U)b.Capacity,f);}if(n==0){e=LE();return null;}return b.ToString();}",
-  "public U Attr(S p,out int e){U a=GetFileAttributesW(p);e=a==~0u?LE():0;return a;}",
+  "public U Attr(S p,out int e){U a=GetFileAttributesW(EX(p));e=a==~0u?LE():0;return a;}",
   "public B Info(P h,out U a,out U v,out int e){BHI b;if(!GetFileInformationByHandle(h,out b)){a=v=0;e=LE();return false;}a=b.a;v=b.v;e=0;return true;}",
   "public void Close(P h){CloseHandle(h);}",
   "}",
@@ -1623,6 +1657,9 @@ const WIN_FP_CSHARP_CORE_BODY = [
   'static S St(S s){return SW(s,@"\\\\?\\UNC\\")?@"\\\\"+s.Substring(8):SO(s,@"\\\\?\\")?s.Substring(4):s;}',
   'static B Dt(S p){p+=@"\\";return p.IndexOf(@"\\..\\",O)>=0||p.IndexOf(@"\\.\\",O)>=0;}',
   'public static S Clean(S x){if(N(x))return "";var p=x.Replace(\'/\',\'\\\\\').TrimEnd(\'\\\\\');if(p=="")return p;B u=SO(p,@"\\\\");var b=u?p.Substring(2):p;while(b.Contains(@"\\\\"))b=b.Replace(@"\\\\",@"\\");return u?@"\\\\"+b:b;}',
+  'static S EX(S p){if(N(p)||SO(p,@"\\\\?\\"))return p;var c=Clean(p);if(c.Length==2&&c[1]==\':\')c+=@"\\";if(c.Length<248)return p;return SO(c,@"\\\\")?@"\\\\?\\UNC\\"+c.Substring(2):(c.Length>=2&&c[1]==\':\'?@"\\\\?\\"+c:p);}',
+  'static S PD(S p){var c=Clean(p);if(N(c)||(c.Length==2&&c[1]==\':\'))return "";int m=SO(c,@"\\\\")?c.IndexOf(\'\\\\\',2):(c.Length>2&&c[1]==\':\'&&c[2]==\'\\\\\'?2:-1);if(m>2)m=c.IndexOf(\'\\\\\',m+1);if(m<0)return "";int sl=c.LastIndexOf(\'\\\\\');return sl<m?"":(sl==2&&c[1]==\':\'?c.Substring(0,3):(sl==m?c.Substring(0,m):c.Substring(0,sl)));}',
+  'public static S Parent(S p){return PD(p);}',
   'public static B In(S r,S c){r=Clean(r);c=Clean(c);return !N(r)&&!N(c)&&(E(c,r)||SW(c,r+@"\\"));}',
   "static int QR(S p,out int e){U a=Ops.Attr(p,out e),ha,hv;if(a!=~0u)return(a&1024)!=0?1:0;int oe,ie;var h=Ops.Open(p,0,7,0x2200000,out oe);if(!Ok(h)){if(oe!=0)e=oe;return -1;}try{if(!Ops.Info(h,out ha,out hv,out ie)){if(ie!=0)e=ie;return -1;}return(ha&1024)!=0?1:0;}finally{Ops.Close(h);}}",
   'static S CR(S x){int e,s=VerifyNoReparse(x,out e);return s==0?null:s==1?"SYMLINK":"ERR:REPARSE_UNKNOWN:"+e;}',
@@ -1662,6 +1699,7 @@ export const WIN_FP_CSHARP_SOURCE = [
   "[StructLayout(LayoutKind.Sequential,CharSet=C)]struct SI{public int cb;public S r,d,t;public int x,y,xs,ys,xc,yc,fa,fl;public short sw,r2;public P r3,i,o,e;}",
   "[StructLayout(LayoutKind.Sequential)]struct PI{public P hp,ht;public int pid,tid;}",
   '[DllImport("mpr",CharSet=C)]static extern U WNetGetConnectionW(S l,SB r,ref U n);',
+  '[DllImport("kernel32",SetLastError=true,CharSet=C)]static extern U GetShortPathNameW(S l,SB s,U c);',
   '[DllImport("kernel32",SetLastError=true,CharSet=C)]static extern B CreateProcessW(S a,SB c,P pa,P ta,B inh,U fl,P env,S cd,ref SI si,out PI pi);',
   '[DllImport("kernel32",SetLastError=true)]static extern U WaitForSingleObject(P h,U ms);',
   '[DllImport("kernel32",SetLastError=true)]static extern B GetExitCodeProcess(P h,out U ec);',
@@ -1669,9 +1707,10 @@ export const WIN_FP_CSHARP_SOURCE = [
   'static S UW(S r){return SO(r,"OK:")?r.Substring(3):SO(r,"SMB:")?r.Substring(4):null;}',
   'static B MC(S a,S b){var r=UW(Resolve(a));return !N(r)&&!N(b)&&E(Clean(r),Clean(b));}',
   'static S Sh(S d){U n=1024,rc;var b=new SB(1024);var l=d.Substring(0,2);if((rc=WNetGetConnectionW(l,b,ref n))==234){b=new SB((int)n);rc=WNetGetConnectionW(l,b,ref n);}return rc==0?b.ToString():"";}',
+  'static S SP(S p){var ep=EX(p);var sb=new SB(1024);U n=GetShortPathNameW(ep,sb,1024);if(n>=1024){sb=new SB((int)n+2);n=GetShortPathNameW(ep,sb,(U)sb.Capacity);}if(n==0)return null;var s=St(sb.ToString());return s.Length==2&&s[1]==\':\'?s+"\\\\":s;}',
   'public static S OpenVerified(S exp,B rd,U ev,S eg,S es,out P vh){vh=Z;if(N(exp))return "ERR:EMPTY";int ce,ie,ge;U ha,hv;var h=Ops.Open(exp,0x00100081u,3,0x2200000,out ce);if(!Ok(h))return "ERR:OPEN:"+ce;if(!Ops.Info(h,out ha,out hv,out ie))return Fl(h,"ERR:INFO:"+ie);if((ha&1024)!=0)return Fl(h,"SYMLINK");if(rd&&(ha&16)==0)return Fl(h,"ERR:NOT_DIR");if(ev!=0&&hv!=ev)return Fl(h,"ERR:MOUNT_SERIAL");if(!N(eg)){var gp=Ops.Final(h,1,out ge);if(N(gp)||!SW(gp,eg))return Fl(h,"ERR:MOUNT_GUID");}var cr=CR(exp);if(cr!=null)return Fl(h,cr);var r=ResolveHandle(h,exp);var u=UW(r);if(u==null)return Fl(h,r);var cg=Clean(u);if(!E(cg,Clean(exp)))return Fl(h,"ERR:MISMATCH");if(!N(es)&&SO(cg,@"\\\\")&&!In(es,cg))return Fl(h,"ERR:MOUNT_SHARE");vh=h;return "OK";}',
-  'public static S G(S lt,S et,S lp,S ep,S lm,S em,B nt,B d,U ev,S eg,S es,out S ld,out P vh){vh=Z;ld="";if(!N(lm)&&IsReparsePoint(lm))return "MOUNT_SYMLINK";if(!MC(lt,et)||!MC(lp,ep))return "TARGET_CHANGED";if(!N(lm)&&!MC(lm,em))return "MOUNT_CHANGED";ld=d?et:(System.IO.Path.GetDirectoryName(et)??"");var hp=nt?ld:et;if(!In(ep,et)||(!N(em)&&!In(em,et)))return "ESCAPE";if(!In(ep,hp)||(!N(em)&&!In(em,hp)))return "DIR_ESCAPE";var st=OpenVerified(hp,nt||d,ev,eg,es,out vh);if(st!="OK")return st;if(!MC(lt,et))return Fl(vh,"TARGET_CHANGED");if(!N(es)&&!N(lm)&&lm.Length>1&&lm[1]==\':\'&&!E(Clean(Sh(lm)),Clean(es)))return Fl(vh,"MOUNT_CHANGED");return "OK";}',
-  'public static S LT(P vh,S ld,S px){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");B cr;using(var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,en,out cr)){if(!cr)return "SPAWN_FAIL";var cs=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(CC));var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps="$ErrorActionPreference=\'Stop\';try{Add-Type -TypeDefinition @\'\\n"+cs+"\\n\'@\\n$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));if(-not [FpC]::V([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\')){exit 77}}catch{exit 78}";var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi))return "SPAWN_FAIL";try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){U ec;if(WaitForSingleObject(pi.hp,0)==258u)return "OK";return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":"SPAWN_EXIT:"+ec):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec)){if(ec==0&&ev.WaitOne(0))return "OK";return "SPAWN_EXIT:"+ec;}return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
+  'public static S G(S lt,S et,S lp,S ep,S lm,S em,B nt,B d,U ev,S eg,S es,out S ld,out P vh){vh=Z;ld="";if(!N(lm)&&IsReparsePoint(lm))return "MOUNT_SYMLINK";if(!MC(lt,et)||!MC(lp,ep))return "TARGET_CHANGED";if(!N(lm)&&!MC(lm,em))return "MOUNT_CHANGED";ld=d?et:PD(et);var hp=nt?ld:et;if(!In(ep,et)||(!N(em)&&!In(em,et)))return "ESCAPE";if(!In(ep,hp)||(!N(em)&&!In(em,hp)))return "DIR_ESCAPE";var st=OpenVerified(hp,nt||d,ev,eg,es,out vh);if(st!="OK")return st;if(!MC(lt,et))return Fl(vh,"TARGET_CHANGED");if(!N(es)&&!N(lm)&&lm.Length>1&&lm[1]==\':\'&&!E(Clean(Sh(lm)),Clean(es)))return Fl(vh,"MOUNT_CHANGED");return "OK";}',
+  'public static S LT(P vh,S ld,S px){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;if(wd.Length>258){var sp=SP(wd);if(N(sp)||sp.Length>258)return "PATH_TOO_LONG";int sce;var sh=Ops.Open(sp,0x00100081u,3,0x2200000,out sce);if(!Ok(sh))return "PATH_TOO_LONG";try{BHI sb2;if(!GetFileInformationByHandle(sh,out sb2))return "PATH_TOO_LONG";if((sb2.a&1024)!=0)return "SYMLINK";if((sb2.a&16)==0||sb2.v!=b.v||sb2.k!=b.k||sb2.l!=b.l)return "TARGET_CHANGED";var scr=CR(sp);if(scr!=null)return scr;var su=UW(ResolveHandle(sh,sp));if(su==null||!E(Clean(su),Clean(ld)))return "TARGET_CHANGED";}finally{Ops.Close(sh);}wd=sp;}var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");B cr;using(var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,en,out cr)){if(!cr)return "SPAWN_FAIL";var cs=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(CC));var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps="$ErrorActionPreference=\'Stop\';try{Add-Type -TypeDefinition @\'\\n"+cs+"\\n\'@\\n$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));if(-not [FpC]::V([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\')){exit 77}}catch{exit 78}";var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi)){int pe=LE();return(wd.Length>=248&&(pe==206||pe==267))?"PATH_TOO_LONG":"SPAWN_FAIL";}try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){U ec;if(WaitForSingleObject(pi.hp,0)==258u)return "OK";return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":"SPAWN_EXIT:"+ec):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec)){if(ec==0&&ev.WaitOne(0))return "OK";return "SPAWN_EXIT:"+ec;}return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
   'public static B NM(S[] l,S et,S ep,S em){int b=Math.Max(Clean(ep).Length,Clean(em).Length);if(l!=null)foreach(var s in l){var t=(s??"").Trim();if(t.Length>2&&char.IsLetter(t[0])&&t[1]==\':\'&&t[2]==\'\\\\\'&&In(t,et)&&Clean(t).Length>b)return true;}return false;}',
   "public static void CloseVerified(P h){if(Ok(h))Ops.Close(h);}",
   "}",
@@ -1683,7 +1722,7 @@ const WIN_FP_CSHARP_LINES = [
   "'@;",
   "function B64([string]$s){if(-not $s){return ''};[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s))}",
   "function UW([string]$r){if($r -and $r.StartsWith('OK:')){return $r.Substring(3)};if($r -and $r.StartsWith('SMB:')){return $r.Substring(4)};return $null}",
-  "function RA([string]$p){$c=$p;for($i=0;$i -lt 32;$i++){$d=try{[IO.Path]::GetDirectoryName($c)}catch{$null};if(-not $d -or $d -eq $c){break};$r=UW([FpWinPath]::Resolve($d));if($r){return $r};$c=$d};return ''}",
+  "function RA([string]$p){$c=$p;for($i=0;$i -lt 32;$i++){$d=if($c){[FpWinPath]::Parent($c)}else{''};if(-not $d -or $d -eq $c){break};$r=UW([FpWinPath]::Resolve($d));if($r){return $r};$c=$d};return ''}",
   "function EndOut([string]$m){Write-Output $m;Start-Sleep -Milliseconds 400;exit 0}",
 ];
 
@@ -2191,6 +2230,7 @@ async function runVerifiedLaunchTerminal(
           const code = blocked[1].toUpperCase();
           if (
             code === "NO_OBJECT_HANDOFF" ||
+            code === "PATH_TOO_LONG" ||
             code === "NO_TERMINAL" ||
             code === "NO_SSH" ||
             code === "NO_FILE_MANAGER" ||
@@ -2198,7 +2238,10 @@ async function runVerifiedLaunchTerminal(
           ) {
             return {
               status: "unsupported",
-              reason: `Desktop host cannot perform this action in zero-install mode (${blocked[1]})`,
+              reason:
+                code === "PATH_TOO_LONG"
+                  ? "Target directory path exceeds the Windows working-directory length limit (PATH_TOO_LONG)"
+                  : `Desktop host cannot perform this action in zero-install mode (${blocked[1]})`,
             };
           }
           return {
@@ -2751,7 +2794,10 @@ function parseLiveMountSnapshotFromVerifyTokens(tokens: {
           if (hints.port) attrs.push(`port=${hints.port}`);
           if (hints.user) attrs.push(`user=${hints.user}`);
           const suffix = `/sftp:${attrs.join(",")}`;
-          return gvfsDirs.find((dir) => dir.endsWith(suffix)) ?? null;
+          const fuseBase = gvfsDirs.find((dir) => dir.endsWith(suffix)) ?? null;
+          if (!fuseBase) return null;
+          const cleanPrefix = hints.remotePrefix.replace(/\/+$/, "");
+          return cleanPrefix && cleanPrefix !== "/" ? `${fuseBase}${cleanPrefix}` : fuseBase;
         }),
       );
     }
@@ -3617,8 +3663,11 @@ function createZeroInstallBridge(
           const hintUserMismatch = Boolean(
             parsedHint?.user && (mapping.sshUser?.trim() || "") !== parsedHint.user,
           );
+          const expectedHintPort = parsedHint
+            ? resolveEffectiveSshPortForHost(parsedHint.host, parsedHint.port, fullState.sshAliases)
+            : null;
           const hintPortMismatch =
-            parsedHint?.port !== undefined && (mapping.sshPort ?? 22) !== parsedHint.port;
+            expectedHintPort !== null && (mapping.sshPort ?? 22) !== expectedHintPort;
           const hostNotCurrent = !sshHostMatches(mapping.sshHost);
           if (hintHostMismatch || hintUserMismatch || hintPortMismatch || hostNotCurrent) {
             continue;
@@ -3628,7 +3677,7 @@ function createZeroInstallBridge(
             // by a matching live SSH mount (`sshfs`/`sftp`/`fuse-t`) — never an SMB/NFS mount!
             const mappingHostSet = expandCandidateSshHosts([mapping.sshHost], fullState.sshAliases);
             const hasCorroboratingSshMount = fullState.mounts.some((mnt) => {
-              if (mnt.protocol !== "sshfs" && mnt.protocol !== "sftp" && mnt.protocol !== "fuse-t") {
+              if (!isSshMountProtocol(mnt.protocol)) {
                 return false;
               }
               if (!sshHostMatches(mnt.remoteHost) || !hasHostInSet(mappingHostSet, mnt.remoteHost)) {
@@ -3638,9 +3687,8 @@ function createZeroInstallBridge(
                 return false;
               }
               if (
-                mnt.remotePort !== null &&
-                mnt.remotePort !== undefined &&
-                (mapping.sshPort ?? 22) !== mnt.remotePort
+                (mapping.sshPort ?? 22) !==
+                resolveEffectiveSshPortForHost(mnt.remoteHost, mnt.remotePort, fullState.sshAliases)
               ) {
                 return false;
               }
@@ -3659,7 +3707,22 @@ function createZeroInstallBridge(
           }
           return mapping.mountIdentity ? mnt.mountId === mapping.mountIdentity : true;
         });
-        if (!liveMount || !mountHostMatches(liveMount.remoteHost)) {
+        if (
+          !liveMount ||
+          !mountHostMatches(liveMount.remoteHost) ||
+          !isSshMountPortCompatible(liveMount, parsedHint, fullState.sshAliases) ||
+          (isSshMountProtocol(liveMount.protocol) &&
+            mapping.sshPort !== null &&
+            mapping.sshPort !== undefined &&
+            mapping.sshPort !==
+              resolveEffectiveSshPortForHost(liveMount.remoteHost, liveMount.remotePort, fullState.sshAliases)) ||
+          !isAutoMappingExportCompatible(liveMount, mapping.remotePrefix, {
+            remotePath,
+            remoteHomePath: req.remoteHomePath,
+            sshUser: parsedHint?.user ?? liveMount.remoteUser,
+            remoteFlavor,
+          })
+        ) {
           continue;
         }
       }
@@ -3810,9 +3873,17 @@ function createZeroInstallBridge(
     }> = [];
 
     if (candidateHosts.size > 0) {
+      const requiresLocalFsMount = req.action === "open-native-terminal" || req.action === "open-default";
       for (const mount of fullState.mounts) {
         if (isLinuxUriOnlyRevealAction && (mount.localMountpoint || !mount.remoteUri)) continue;
+        if (
+          requiresLocalFsMount &&
+          (!mount.localMountpoint || (req.action === "open-native-terminal" && !mount.supportsPosixCwd))
+        ) {
+          continue;
+        }
         if (!mountHostMatches(mount.remoteHost)) continue;
+        if (!isSshMountPortCompatible(mount, parsedHint, fullState.sshAliases)) continue;
         const inferred = inferMountRemotePrefixes(mount, {
           remotePath,
           remoteHomePath: req.remoteHomePath,
@@ -5847,12 +5918,14 @@ async function refreshRegisteredBridgeFresh(
     const ownAt = bridge.cachedInfoRefreshedAt ?? 0;
     if (!forceRefresh && bridge.cachedInfo && ownAt > 0 && Date.now() - ownAt < HOST_CACHE_TTL_MS) {
       registeredBridgeInvalidated.delete(bridge);
+      registeredBridgeInvalidatedAt.delete(bridge);
       registeredBridgeRefreshedAt.set(bridge, ownAt);
       return { info: bridge.cachedInfo, fresh: true };
     }
     const res = await bridge.refreshInfoWithStatus().catch(() => ({ status: "failed" as const }));
     if (res.status === "ok") {
       registeredBridgeInvalidated.delete(bridge);
+      registeredBridgeInvalidatedAt.delete(bridge);
       registeredBridgeRefreshedAt.set(bridge, res.refreshedAt);
       return { info: res.info, fresh: true };
     }
@@ -5861,6 +5934,7 @@ async function refreshRegisteredBridgeFresh(
       const liveFresh = Boolean(bridge.cachedInfo && liveAt > 0 && Date.now() - liveAt < HOST_CACHE_TTL_MS);
       if (liveFresh) {
         registeredBridgeInvalidated.delete(bridge);
+        registeredBridgeInvalidatedAt.delete(bridge);
         registeredBridgeRefreshedAt.set(bridge, liveAt);
       }
       return { info: bridge.cachedInfo, fresh: liveFresh };
@@ -5869,10 +5943,12 @@ async function refreshRegisteredBridgeFresh(
     const liveAt = bridge.cachedInfoRefreshedAt ?? 0;
     if (liveAt > 0 && Date.now() - liveAt < HOST_CACHE_TTL_MS && bridge.cachedInfo) {
       registeredBridgeInvalidated.delete(bridge);
+      registeredBridgeInvalidatedAt.delete(bridge);
       registeredBridgeRefreshedAt.set(bridge, liveAt);
       return { info: bridge.cachedInfo, fresh: true };
     }
     registeredBridgeInvalidated.add(bridge);
+    registeredBridgeInvalidatedAt.set(bridge, Date.now());
     registeredBridgeRefreshedAt.set(bridge, 0);
     return { info: bridge.cachedInfo, fresh: false };
   }
@@ -5894,6 +5970,7 @@ async function refreshRegisteredBridgeFresh(
     if (info) {
       bridge.cachedInfo = info;
       registeredBridgeInvalidated.delete(bridge);
+      registeredBridgeInvalidatedAt.delete(bridge);
       const refreshedAt =
         bridge.cachedInfoRefreshedAt && bridge.cachedInfoRefreshedAt > 0
           ? bridge.cachedInfoRefreshedAt
@@ -5905,10 +5982,12 @@ async function refreshRegisteredBridgeFresh(
     const liveAt = bridge.cachedInfoRefreshedAt ?? 0;
     if (liveAt > lastRefreshed && Date.now() - liveAt < HOST_CACHE_TTL_MS && bridge.cachedInfo) {
       registeredBridgeInvalidated.delete(bridge);
+      registeredBridgeInvalidatedAt.delete(bridge);
       registeredBridgeRefreshedAt.set(bridge, liveAt);
       return { info: bridge.cachedInfo, fresh: true };
     }
     registeredBridgeInvalidated.add(bridge);
+    registeredBridgeInvalidatedAt.set(bridge, Date.now());
     registeredBridgeRefreshedAt.set(bridge, 0);
     bridge.cachedInfoRefreshedAt = 0;
     return { info: bridge.cachedInfo, fresh: false };
@@ -5992,10 +6071,8 @@ async function resolveDesktopInternal(input: {
     eligibleToRefresh.map((b) => refreshRegisteredBridgeFresh(b, Boolean(input.forceRefresh))),
   );
   const bridgeFreshMap = new Map<RegisteredDesktopHostBridge, boolean>();
-  const bridgeInfoMap = new Map<RegisteredDesktopHostBridge, DesktopInfoSnapshot | null>();
   for (let i = 0; i < eligibleToRefresh.length; i += 1) {
     bridgeFreshMap.set(eligibleToRefresh[i], Boolean(refreshResults[i]?.fresh));
-    bridgeInfoMap.set(eligibleToRefresh[i], refreshResults[i]?.info ?? eligibleToRefresh[i].cachedInfo);
   }
 
   // Re-read authoritative locality AFTER awaiting bridge refreshes so mid-refresh registry changes take effect immediately!
@@ -6052,25 +6129,15 @@ async function resolveDesktopInternal(input: {
   const currentHasGui: boolean | null =
     input.currentHostHasGui ?? selfBridge?.cachedInfo?.capabilities.supportsNativeDesktopOpen ?? null;
 
-  const isPeerDataFreshFor = (bridge: RegisteredDesktopHostBridge): boolean => {
-    if (bridge.key.startsWith("zero-install:")) {
-      const bid = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
-      if (!bid) return false;
-      const peerInfo = hostInspectCache.get(bid);
-      return Boolean(
-        peerInfo?.hostsListOk &&
-          peerInfo.peersAtMs !== undefined &&
-          Date.now() - peerInfo.peersAtMs < HOST_CACHE_TTL_MS,
-      );
-    }
-    return bridgeFreshMap.get(bridge) === true;
-  };
+  const isPeerDataFreshFor = (bridge: RegisteredDesktopHostBridge): boolean =>
+    isRegisteredBridgeCurrentlyFresh(bridge);
 
   // Prefer current authoritative registry metadata; treat an authoritative profile with NO SSH endpoint as explicit absence!
   const resolveSshHintFor = (
     bridge: RegisteredDesktopHostBridge,
     liveEndpoint: PaseoHostEndpointMeta | null,
     isAuthoritativeProfile: boolean,
+    snapshotOverride?: DesktopInfoSnapshot | null,
   ): string | undefined => {
     if (isAuthoritativeProfile) {
       return pickValidSshTargetHint(liveEndpoint?.sshTargetHint);
@@ -6078,13 +6145,16 @@ async function resolveDesktopInternal(input: {
     const endpointHint = pickValidSshTargetHint(liveEndpoint?.sshTargetHint);
     if (endpointHint) return endpointHint;
     if (!isPeerDataFreshFor(bridge)) return undefined;
-    const bridgeInfo = bridgeInfoMap.get(bridge) ?? bridge.cachedInfo;
+    const bridgeInfo = snapshotOverride ?? bridge.cachedInfo;
     return pickValidSshTargetHint(
       bridgeInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId)?.targetDescription,
     );
   };
 
-  const buildRemoteTarget = (bridge: RegisteredDesktopHostBridge): ResolvedDesktopTarget => {
+  const buildRemoteTarget = (
+    bridge: RegisteredDesktopHostBridge,
+    snapshotOverride?: DesktopInfoSnapshot | null,
+  ): ResolvedDesktopTarget => {
     const liveRegPresent = hasPaseoDaemonRegistry();
     const liveProfile = liveRegPresent ? (readPaseoHostEndpoints(input.hosts).get(input.currentHostId) ?? null) : null;
     const effectiveLive = liveRegPresent ? liveProfile : currentEndpoint;
@@ -6092,7 +6162,7 @@ async function resolveDesktopInternal(input: {
     return {
       kind: "remote_bridge",
       bridge,
-      sshTargetHint: resolveSshHintFor(bridge, effectiveLive, sshTargetAuthoritative),
+      sshTargetHint: resolveSshHintFor(bridge, effectiveLive, sshTargetAuthoritative, snapshotOverride),
       sshTargetAuthoritative,
       remoteAddresses:
         effectiveLive && effectiveLive.addresses.length > 0 ? effectiveLive.addresses.slice(0, 16) : undefined,
@@ -6101,10 +6171,39 @@ async function resolveDesktopInternal(input: {
 
   const returnAutomaticRemote = async (
     bridge: RegisteredDesktopHostBridge,
+    opts?: { requireLivePeer?: boolean },
   ): Promise<ResolvedDesktopTarget | null> => {
     const bid = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
     if (!bid || !(await isCandidateStillLocalLive(bid))) return null;
-    return buildRemoteTarget(bridge);
+    if (bridge.key.startsWith("zero-install:")) {
+      const warmed = stateByLocalServerId.get(bid);
+      if (!warmed || warmed.revoked || !warmed.supportsNativeDesktopOpen) return null;
+      const baseSnap = bridge.cachedInfo;
+      if (!baseSnap || baseSnap.capabilities.supportsNativeDesktopOpen !== true) return null;
+      if (opts?.requireLivePeer) {
+        const latestInspect = hostInspectCache.get(bid);
+        const peerFresh = Boolean(
+          latestInspect?.hostsListOk &&
+            latestInspect.peersAtMs !== undefined &&
+            Date.now() - latestInspect.peersAtMs < HOST_CACHE_TTL_MS,
+        );
+        if (!peerFresh || !latestInspect!.connectedHosts.some((h) => h.serverId === input.currentHostId)) {
+          return null;
+        }
+        return buildRemoteTarget(bridge, { ...baseSnap, connectedHosts: latestInspect!.connectedHosts });
+      }
+      return buildRemoteTarget(bridge, baseSnap);
+    }
+    if (!listDesktopHostBridges().includes(bridge)) return null;
+    const liveSnapshot = bridge.cachedInfo;
+    if (!liveSnapshot || liveSnapshot.capabilities.supportsNativeDesktopOpen !== true) return null;
+    if (opts?.requireLivePeer) {
+      if (!isPeerDataFreshFor(bridge)) return null;
+      if (!liveSnapshot.connectedHosts.some((h) => h.serverId === input.currentHostId)) {
+        return null;
+      }
+    }
+    return buildRemoteTarget(bridge, liveSnapshot);
   };
 
   const returnAutomaticSelf = async (
@@ -6247,14 +6346,15 @@ async function resolveDesktopInternal(input: {
   >();
 
   for (const b of otherGuiBridges) {
-    if (!bridgeFreshMap.get(b)) continue;
-    if (b.cachedInfo?.connectedHosts.some((h) => h.serverId === input.currentHostId)) {
-      const bid = b.hostId ?? b.cachedInfo?.selfServerId ?? b.key;
+    if (!bridgeFreshMap.get(b) || !isPeerDataFreshFor(b)) continue;
+    const liveSnap = b.cachedInfo;
+    if (liveSnap?.connectedHosts.some((h) => h.serverId === input.currentHostId)) {
+      const bid = b.hostId ?? liveSnap.selfServerId ?? b.key;
       peerCandidates.set(bid, {
         serverId: bid,
         guiBridge: b,
         hostSummary: null,
-        connectedHosts: b.cachedInfo.connectedHosts,
+        connectedHosts: liveSnap.connectedHosts,
         peersAuthoritative: true,
         peerSeq: 0,
       });
@@ -6309,7 +6409,7 @@ async function resolveDesktopInternal(input: {
 
   if (uniquePeer) {
     if (uniquePeer.guiBridge) {
-      const confirmed = await returnAutomaticRemote(uniquePeer.guiBridge);
+      const confirmed = await returnAutomaticRemote(uniquePeer.guiBridge, { requireLivePeer: true });
       if (confirmed) return confirmed;
     }
     if (uniquePeer.hostSummary && (await isCandidateStillLocalLive(uniquePeer.serverId))) {
@@ -6331,7 +6431,7 @@ async function resolveDesktopInternal(input: {
             (Boolean(latestInspect?.hostsListOk) &&
               latestInspect!.connectedHosts.some((p) => p.serverId === input.currentHostId)));
         if (peerStillValid) {
-          const confirmed = await returnAutomaticRemote(ensured.bridge);
+          const confirmed = await returnAutomaticRemote(ensured.bridge, { requireLivePeer: true });
           if (confirmed) return confirmed;
         }
       }
@@ -6698,25 +6798,7 @@ export async function autoMaterializeMountMappings(input: {
   const liveRegistryPresent = hasPaseoDaemonRegistry();
   const liveProfile = liveRegistryPresent ? (readPaseoHostEndpoints().get(input.remoteHostId) ?? null) : null;
   const remoteEndpoint = liveRegistryPresent ? liveProfile : getEffectiveHostEndpointMeta(input.remoteHostId);
-  const peerInfo = desktopHostId ? hostInspectCache.get(desktopHostId) : undefined;
-  const peerFresh = input.bridge.key.startsWith("zero-install:")
-    ? Boolean(
-        peerInfo?.hostsListOk &&
-          peerInfo.peersAtMs !== undefined &&
-          Date.now() - peerInfo.peersAtMs < HOST_CACHE_TTL_MS,
-      )
-    : typeof input.bridge.refreshInfoWithStatus === "function"
-      ? Boolean(
-          (input.bridge.cachedInfoRefreshedAt ?? 0) > 0 &&
-            Date.now() - (input.bridge.cachedInfoRefreshedAt ?? 0) < HOST_CACHE_TTL_MS,
-        )
-      : Boolean(
-          !registeredBridgeInvalidated.has(input.bridge) &&
-            Math.max(input.bridge.cachedInfoRefreshedAt ?? 0, registeredBridgeRefreshedAt.get(input.bridge) ?? 0) > 0 &&
-            Date.now() -
-              Math.max(input.bridge.cachedInfoRefreshedAt ?? 0, registeredBridgeRefreshedAt.get(input.bridge) ?? 0) <
-              HOST_CACHE_TTL_MS,
-        );
+  const peerFresh = isRegisteredBridgeCurrentlyFresh(input.bridge);
   // Authoritative profile with no SSH endpoint is an explicit absence — never fall back to stale input/peer hints!
   const validSshHint =
     liveRegistryPresent && liveProfile !== null
@@ -6754,6 +6836,7 @@ export async function autoMaterializeMountMappings(input: {
   for (const mount of mountsRes.mounts) {
     if (!mount.localMountpoint) continue;
     if (!hostMatches(mount.remoteHost)) continue;
+    if (!isSshMountPortCompatible(mount, parsedHint, sshAliases)) continue;
 
     const normMountLocal = normalizeLocalPrefixKey(mount.localMountpoint);
     const sameIdentityAlreadyMapped = mappings.some(
@@ -6791,7 +6874,12 @@ export async function autoMaterializeMountMappings(input: {
       remoteFlavor,
     });
 
-    const exactPrefix = candidates.find((c) => c.confidence === "exact")?.remotePrefix ?? null;
+    // Apply the exact same export rules as direct automatic resolution (`cand.confidence === "exact" || !mount.remotePrefix`):
+    // NEVER probe or save a guessed fallback prefix for a mount with a known, nonmatching export!
+    const eligibleCandidates = candidates.filter(
+      (cand) => cand.confidence === "exact" || !mount.remotePrefix,
+    );
+    const exactPrefix = eligibleCandidates.find((c) => c.confidence === "exact")?.remotePrefix ?? null;
     // When replacing a stale auto-mapping at the same drive/mountpoint, require an exact export match!
     if (staleAutosAtSameLocal.length > 0 && !exactPrefix) {
       continue;
@@ -6800,6 +6888,7 @@ export async function autoMaterializeMountMappings(input: {
 
     if (
       !chosenPrefix &&
+      !mount.remotePrefix &&
       zeroState &&
       !zeroState.revoked &&
       zeroState.supportsNativeDesktopOpen &&
@@ -6807,7 +6896,7 @@ export async function autoMaterializeMountMappings(input: {
       isAbsolutePathForFlavor(sampleRemotePath, remoteFlavor)
     ) {
       const probeItems: Array<{ remotePrefix: string; localTestPath: string }> = [];
-      for (const cand of candidates) {
+      for (const cand of eligibleCandidates) {
         if (cand.confidence !== "fallback") continue;
         const m = matchRemotePrefix(cand.remotePrefix, sampleRemotePath, remoteFlavor, localFlavor);
         if (!m.matched || m.relativeSegments.length === 0) continue;

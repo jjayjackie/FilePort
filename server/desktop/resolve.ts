@@ -34,8 +34,12 @@ import {
 import {
   expandCandidateSshHosts,
   inferMountRemotePrefixes,
+  isAutoMappingExportCompatible,
+  isSshMountPortCompatible,
+  isSshMountProtocol,
   parseSshConfigAliases,
   parseSshTargetHint,
+  resolveEffectiveSshPortForHost,
   resolveFallbackSshEndpoint,
   sanitizeSftpUri,
   type SshConfigAliasEntry,
@@ -54,6 +58,16 @@ function normalizeLocalPrefixForCompare(raw: string): string {
 
 function stripMdnsSuffixServer(host: string): string {
   return host.replace(/\.(local|lan)$/i, "");
+}
+
+class DesktopRevalidationError extends Error {
+  readonly executeStatus: "mount_offline" | "unavailable";
+
+  constructor(message: string, executeStatus: "mount_offline" | "unavailable") {
+    super(message);
+    this.name = "DesktopRevalidationError";
+    this.executeStatus = executeStatus;
+  }
 }
 
 const SSH_CONFIG_CACHE_TTL_MS = 30_000;
@@ -384,8 +398,11 @@ export class DesktopActionResolver {
           const hintUserMismatch = Boolean(
             parsedHint?.user && (mapping.sshUser?.trim() || "") !== parsedHint.user,
           );
+          const expectedHintPort = parsedHint
+            ? resolveEffectiveSshPortForHost(parsedHint.host, parsedHint.port, aliases)
+            : null;
           const hintPortMismatch =
-            parsedHint?.port !== undefined && (mapping.sshPort ?? 22) !== parsedHint.port;
+            expectedHintPort !== null && (mapping.sshPort ?? 22) !== expectedHintPort;
           const hostNotCurrent = !matchSets.hasHost(matchSets.sshSet, mapping.sshHost);
           if (hintHostMismatch || hintUserMismatch || hintPortMismatch || hostNotCurrent) {
             continue;
@@ -395,7 +412,7 @@ export class DesktopActionResolver {
             const snap = await ensureFreshSnapshot();
             const mappingHostSet = expandCandidateSshHosts([mapping.sshHost], aliases);
             const hasCorroboratingSshMount = snap.mounts.some((mnt) => {
-              if (mnt.protocol !== "sshfs" && mnt.protocol !== "sftp" && mnt.protocol !== "fuse-t") {
+              if (!isSshMountProtocol(mnt.protocol)) {
                 return false;
               }
               if (!matchSets.hasHost(mappingHostSet, mnt.remoteHost)) {
@@ -405,9 +422,8 @@ export class DesktopActionResolver {
                 return false;
               }
               if (
-                mnt.remotePort !== null &&
-                mnt.remotePort !== undefined &&
-                (mapping.sshPort ?? 22) !== mnt.remotePort
+                (mapping.sshPort ?? 22) !==
+                resolveEffectiveSshPortForHost(mnt.remoteHost, mnt.remotePort, aliases)
               ) {
                 return false;
               }
@@ -419,7 +435,7 @@ export class DesktopActionResolver {
           }
         }
       } else if (mapping.id.startsWith("map-auto-")) {
-        const { matchSets } = await ensureSshMatchContext();
+        const { aliases, matchSets } = await ensureSshMatchContext();
         const snap = await ensureFreshSnapshot();
         const liveVerify = await this.discovery.verifyLiveMount(
           mapping.localPrefix,
@@ -432,7 +448,18 @@ export class DesktopActionResolver {
           !liveMount?.localMountpoint ||
           normalizeLocalPrefixForCompare(liveMount.localMountpoint) !==
             normalizeLocalPrefixForCompare(mapping.localPrefix) ||
-          !matchSets.hasHost(matchSets.mountSet, liveMount.remoteHost)
+          !matchSets.hasHost(matchSets.mountSet, liveMount.remoteHost) ||
+          !isSshMountPortCompatible(liveMount, parsedHint, aliases) ||
+          (isSshMountProtocol(liveMount.protocol) &&
+            mapping.sshPort !== null &&
+            mapping.sshPort !== undefined &&
+            mapping.sshPort !== resolveEffectiveSshPortForHost(liveMount.remoteHost, liveMount.remotePort, aliases)) ||
+          !isAutoMappingExportCompatible(liveMount, mapping.remotePrefix, {
+            remotePath,
+            remoteHomePath: input.remoteHomePath,
+            sshUser: parsedHint?.user ?? liveMount.remoteUser,
+            remoteFlavor: input.remoteFlavor,
+          })
         ) {
           continue;
         }
@@ -810,8 +837,14 @@ export class DesktopActionResolver {
     }> = [];
 
     if (mountCandidateHosts.size > 0 && input.action !== "open-ssh-terminal") {
+      const requiresLocalFsMount = input.action === "open-native-terminal" || input.action === "open-default";
       const hostMounts = mounts.filter(
-        (m) => m.remoteHost && mountCandidateHosts.has(m.remoteHost.toLowerCase()),
+        (m) =>
+          m.remoteHost &&
+          mountCandidateHosts.has(m.remoteHost.toLowerCase()) &&
+          isSshMountPortCompatible(m, parsedHint, sshAliases) &&
+          (!requiresLocalFsMount ||
+            (Boolean(m.localMountpoint) && (input.action !== "open-native-terminal" || m.supportsPosixCwd))),
       );
       for (const mount of hostMounts) {
         const inferredCandidates = inferMountRemotePrefixes(mount, {
@@ -1098,14 +1131,32 @@ export class DesktopActionResolver {
         candidates: resolved.candidates,
       };
     }
-    const opened = await this.openAction(
-      {
+    let opened: {
+      launched: boolean;
+      effectiveAction: DesktopActionKind;
+      targetLabel: string;
+      detail?: string;
+    };
+    try {
+      opened = await this.openAction({
         deviceId: "direct",
         actionToken: resolved.actionToken,
         terminalId: input.terminalId,
-      },
-      { skipImmediateReverify: true },
-    );
+      });
+    } catch (error) {
+      if (error instanceof DesktopRevalidationError) {
+        return {
+          status: error.executeStatus,
+          effectiveAction: null,
+          targetLabel: null,
+          resolvedLocalPath: resolved.resolvedLocalPath,
+          detail: null,
+          reason: error.message,
+          candidates: [],
+        };
+      }
+      throw error;
+    }
     return {
       status: "launched",
       effectiveAction: opened.effectiveAction,
@@ -1117,21 +1168,17 @@ export class DesktopActionResolver {
     };
   }
 
-  async openAction(
-    input: {
-      deviceId?: string;
-      actionToken: string;
-      terminalId?: string;
-    },
-    internalOpts?: { skipImmediateReverify?: boolean },
-  ): Promise<{
+  async openAction(input: {
+    deviceId?: string;
+    actionToken: string;
+    terminalId?: string;
+  }): Promise<{
     launched: boolean;
     effectiveAction: DesktopActionKind;
     targetLabel: string;
     detail?: string;
   }> {
     const deviceId = input.deviceId?.trim() || "direct";
-    const skipImmediateReverify = Boolean(internalOpts?.skipImmediateReverify);
     this.pruneTokens();
     const pending = this.pendingTokens.get(input.actionToken);
     if (!pending || pending.deviceId !== deviceId) {
@@ -1142,60 +1189,77 @@ export class DesktopActionResolver {
     const effectiveTerminal = input.terminalId?.trim() || this.getHostSettings().preferredTerminal || "auto";
 
     let verifiedKind = pending.verifiedEntryKind;
-    if (!skipImmediateReverify) {
-      if (pending.mode === "local_workspace") {
-        if (!pending.localSession || !pending.localTargetCap) {
-          throw new Error("Local desktop action token missing workspace authorization");
-        }
+    if (pending.mode === "local_workspace") {
+      if (!pending.localSession || !pending.localTargetCap) {
+        throw new DesktopRevalidationError("Local desktop action token missing workspace authorization", "unavailable");
+      }
+      try {
         const { session, handle } = this.roots.requireHandle(pending.localSession, pending.localTargetCap);
         await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: false });
+      } catch (error) {
+        throw new DesktopRevalidationError(
+          error instanceof Error ? error.message : String(error),
+          "unavailable",
+        );
       }
+    }
 
-      if (pending.mappingId && pending.mappingRevision) {
-        const current = await this.mappingStore.list();
-        if (current.revision !== pending.mappingRevision) {
-          throw new Error("Mount mappings changed since resolution; resolve again before opening");
-        }
-        const mapping = current.mappings.find((m) => m.id === pending.mappingId && m.enabled);
-        if (!mapping) {
-          throw new Error("Mount mapping was disabled or removed before launch");
-        }
+    if (pending.mappingId && pending.mappingRevision) {
+      const current = await this.mappingStore.list();
+      const status = pending.expectedMountId ? "mount_offline" : "unavailable";
+      if (current.revision !== pending.mappingRevision) {
+        throw new DesktopRevalidationError(
+          "Mount mappings changed since resolution; resolve again before opening",
+          status,
+        );
       }
+      const mapping = current.mappings.find((m) => m.id === pending.mappingId && m.enabled);
+      if (!mapping) {
+        throw new DesktopRevalidationError("Mount mapping was disabled or removed before launch", status);
+      }
+    }
 
-      // Revalidate effective mount on the **final target path** (requiring exact liveInstanceId equality when captured)!
-      if (pending.expectedMountId) {
-        if (pending.localPath && pending.localMountpoint) {
-          const live = await this.discovery.verifyLiveMount(
-            pending.localPath,
-            pending.expectedMountId,
-            pending.expectedLiveInstanceId,
+    // Revalidate effective mount on the **final target path** against a FRESH unbounded scan
+    // (requiring exact liveInstanceId equality when captured) immediately before launch!
+    if (pending.expectedMountId) {
+      if (pending.localPath && pending.localMountpoint) {
+        const live = await this.discovery.verifyLiveMount(
+          pending.localPath,
+          pending.expectedMountId,
+          pending.expectedLiveInstanceId,
+        );
+        if (!live.live) {
+          throw new DesktopRevalidationError(
+            live.reason ?? "Mounted filesystem went offline or was remounted before launch",
+            "mount_offline",
           );
-          if (!live.live) {
-            throw new Error(live.reason ?? "Mounted filesystem went offline or was remounted before launch");
-          }
-        } else {
-          const { mounts } = await this.discovery.discover(true);
-          const match = mounts.find(
-            (m) =>
-              m.mountId === pending.expectedMountId &&
-              (!pending.expectedLiveInstanceId || m.liveInstanceId === pending.expectedLiveInstanceId),
-          );
-          if (!match) {
-            throw new Error("GVFS mount is no longer active or was remounted");
-          }
+        }
+      } else {
+        const { mounts } = await this.discovery.captureFreshSnapshot();
+        const match = mounts.find(
+          (m) =>
+            m.mountId === pending.expectedMountId &&
+            (!pending.expectedLiveInstanceId || m.liveInstanceId === pending.expectedLiveInstanceId),
+        );
+        if (!match) {
+          throw new DesktopRevalidationError("GVFS mount is no longer active or was remounted", "mount_offline");
         }
       }
+    }
 
-      if (pending.localPath) {
-        const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
-        if (!recheck.ok) {
-          throw new Error(recheck.reason);
-        }
-        if (pending.expectedLocalDev && recheck.dev !== pending.expectedLocalDev) {
-          throw new Error("Target filesystem device changed between resolution and launch; resolve again");
-        }
-        verifiedKind = recheck.actualKind;
+    if (pending.localPath) {
+      const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
+      const status = pending.expectedMountId ? "mount_offline" : "unavailable";
+      if (!recheck.ok) {
+        throw new DesktopRevalidationError(recheck.reason, status);
       }
+      if (pending.expectedLocalDev && recheck.dev !== pending.expectedLocalDev) {
+        throw new DesktopRevalidationError(
+          "Target filesystem device changed between resolution and launch; resolve again",
+          status,
+        );
+      }
+      verifiedKind = recheck.actualKind;
     }
 
     if (pending.effectiveAction === "open-default") {

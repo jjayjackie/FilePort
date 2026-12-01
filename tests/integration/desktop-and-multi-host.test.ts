@@ -2681,3 +2681,293 @@ test("Round 7 server regressions: atomic replaceMappingIds promotion, SSH mount 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Round 14 server #3, #5, #8: executeAction launch-time mount/revision revalidation, SSH port compatibility, and URI-only native-terminal exclusion", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r14-srv-")));
+  const dataDir = join(root, "data");
+  const mountDir = join(root, "mnt-port");
+  const targetDir = join(mountDir, "app");
+  const targetFile = join(targetDir, "main.ts");
+  await mkdir(targetDir, { recursive: true });
+  await writeFile(targetFile, "export const r14 = true;\n", "utf8");
+
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  const executed: ExecCommand[] = [];
+  let discoverCallCount = 0;
+  let flipMountOnSecondDiscover = false;
+  let currentMounts: DiscoveredMount[] = [
+    {
+      mountId: "sshfs-2222-id",
+      liveInstanceId: "live-2222-v1",
+      protocol: "sshfs",
+      localMountpoint: mountDir,
+      remoteUri: null,
+      remoteHost: "portbox.internal",
+      remoteUser: "alice",
+      remotePort: 2222,
+      remotePrefix: "/srv/repo",
+      mountRoot: "/",
+      fsType: simPlatform === "win32" ? "WinFsp.Np" : "macfuse",
+      requiresExplicitMapping: false,
+      supportsPosixCwd: true,
+      note: null,
+    },
+  ];
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async (cmd) => {
+        executed.push(cmd);
+      },
+    },
+    mountDiscover: async () => {
+      discoverCallCount += 1;
+      if (flipMountOnSecondDiscover && discoverCallCount >= 2) {
+        return currentMounts.map((m) => ({
+          ...m,
+          mountId: "sshfs-replaced-evil-share",
+          liveInstanceId: "live-replaced-v2",
+        }));
+      }
+      return currentMounts;
+    },
+  });
+
+  try {
+    await svc.init();
+
+    // #3a: Share replaced between resolveAction snapshot and openAction inside executeAction -> MUST refuse launch!
+    discoverCallCount = 0;
+    flipMountOnSecondDiscover = true;
+    const midSwapRes = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2222",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(
+      midSwapRes.status,
+      "mount_offline",
+      `executeAction MUST catch share replacement at launch time, got: ${JSON.stringify(midSwapRes)}`,
+    );
+    assert.equal(executed.length, 0, "Replaced share MUST NEVER be launched");
+    assert.ok(discoverCallCount >= 2, "executeAction MUST perform fresh launch-time mount discovery");
+
+    // #3b: Mapping-backed executeAction catches concurrent mapping revision change before launch!
+    flipMountOnSecondDiscover = false;
+    const initList = await svc.mappings.list();
+    const savedMap = await svc.mappings.save(initList.revision, {
+      id: "map-r14-revcheck",
+      desktopHostId: "local",
+      remoteHostId: "srv_r14_rev",
+      remoteHostLabel: "PortBox Rev",
+      remotePrefix: "/srv/repo",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountDir,
+      protocol: "sshfs",
+      mountIdentity: "sshfs-2222-id",
+      sshHost: "portbox.internal",
+      sshUser: "alice",
+      sshPort: 2222,
+      enabled: true,
+    });
+    assert.equal(savedMap.status, "saved");
+    const origList = svc.mappings.list.bind(svc.mappings);
+    let mutatedDuringResolve = false;
+    svc.mappings.list = async () => {
+      const res = await origList();
+      if (!mutatedDuringResolve) {
+        mutatedDuringResolve = true;
+        // Simulate concurrent mapping revision bump right after resolution read mappings!
+        await svc.mappings.save(res.revision, {
+          ...res.mappings[0]!,
+          enabled: false,
+        });
+      }
+      return res;
+    };
+    try {
+      const revChangedRes = await svc.desktopResolver.executeAction({
+        mode: "remote_mount",
+        remoteHostId: "srv_r14_rev",
+        remoteHostName: "portbox.internal",
+        sshTargetHint: "ssh://alice@portbox.internal:2222",
+        remotePath: "/srv/repo/app/main.ts",
+        remoteParentDir: "/srv/repo/app",
+        remoteFlavor: "posix",
+        action: "reveal",
+      });
+      assert.equal(
+        revChangedRes.status,
+        "mount_offline",
+        `executeAction MUST reject mapping revision change before launch, got: ${JSON.stringify(revChangedRes)}`,
+      );
+      assert.equal(executed.length, 0);
+    } finally {
+      svc.mappings.list = origList;
+    }
+
+    // #5: Server SSH port compatibility on direct mount selection AND saved map-auto-* validation!
+    // Mount is on port 2223; profile hints on 2222 AND default-22 MUST NOT match; 2223 MUST match!
+    currentMounts = [
+      {
+        mountId: "sshfs-2223-id",
+        liveInstanceId: "live-2223-v1",
+        protocol: "sshfs",
+        localMountpoint: mountDir,
+        remoteUri: null,
+        remoteHost: "portbox.internal",
+        remoteUser: "alice",
+        remotePort: 2223,
+        remotePrefix: "/srv/repo",
+        mountRoot: "/",
+        fsType: simPlatform === "win32" ? "WinFsp.Np" : "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    const portMismatchExplicit = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port_only",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2222",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(portMismatchExplicit.status, "unbound", "Port 2223 mount MUST NOT satisfy port 2222 profile");
+
+    const portMismatchDefault = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port_only",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(portMismatchDefault.status, "unbound", "Port 2223 mount MUST NOT satisfy default-22 profile");
+
+    // Saved map-auto-* bound to port 2223 mount MUST also reject port 2222 profile AND nonmatching export!
+    const curList = await svc.mappings.list();
+    const saveAutoPort = await svc.mappings.save(curList.revision, {
+      id: "map-auto-r14-port",
+      desktopHostId: "local",
+      remoteHostId: "srv_r14_port_only",
+      remoteHostLabel: "PortBox",
+      remotePrefix: "/srv/repo",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountDir,
+      protocol: "sshfs",
+      mountIdentity: "sshfs-2223-id",
+      sshHost: "portbox.internal",
+      sshUser: "alice",
+      sshPort: 2223,
+      enabled: true,
+    });
+    assert.equal(saveAutoPort.status, "saved");
+    const autoPortMismatch = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port_only",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2222",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(autoPortMismatch.status, "unbound", "Saved map-auto-* on port 2223 MUST reject port 2222 profile");
+
+    // Matching port 2223 launches cleanly!
+    const portMatchOk = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port_only",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2223",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(portMatchOk.status, "launched");
+    assert.equal(executed.length, 1);
+
+    // #8: URI-only GVFS mount excluded before open-native-terminal ranking (local wins cleanly; URI-only returns unbound)!
+    const uriOnlyMount: DiscoveredMount = {
+      mountId: "gvfs-uri-only-r14",
+      liveInstanceId: undefined,
+      protocol: "sftp",
+      localMountpoint: null,
+      remoteUri: "sftp://alice@uribox.internal/srv/repo",
+      remoteHost: "uribox.internal",
+      remoteUser: "alice",
+      remotePort: null,
+      remotePrefix: "/srv/repo",
+      mountRoot: "/",
+      fsType: "gvfs-sftp",
+      requiresExplicitMapping: false,
+      supportsPosixCwd: false,
+      note: "URI only",
+    };
+    const localUriPeerMount: DiscoveredMount = {
+      mountId: "sshfs-uribox-local",
+      liveInstanceId: "live-uribox-local",
+      protocol: "sshfs",
+      localMountpoint: mountDir,
+      remoteUri: null,
+      remoteHost: "uribox.internal",
+      remoteUser: "alice",
+      remotePort: null,
+      remotePrefix: "/srv/repo",
+      mountRoot: "/",
+      fsType: simPlatform === "win32" ? "WinFsp.Np" : "macfuse",
+      requiresExplicitMapping: false,
+      supportsPosixCwd: true,
+      note: null,
+    };
+    // Both URI-only + local mount: open-native-terminal MUST pick local mount without ambiguity!
+    currentMounts = [uriOnlyMount, localUriPeerMount];
+    const mixedNativeTerm = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r14",
+      remoteHostId: "srv_r14_uri",
+      remoteHostName: "uribox.internal",
+      sshTargetHint: "ssh://alice@uribox.internal",
+      remotePath: "/srv/repo/app",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "open-native-terminal",
+    });
+    assert.equal(mixedNativeTerm.status, "matched", "Usable local mount MUST beat URI-only GVFS without ambiguity");
+
+    // URI-only mount alone: open-native-terminal MUST return unbound (not unavailable) so panel falls back to SSH!
+    currentMounts = [uriOnlyMount];
+    const uriOnlyNativeTerm = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r14",
+      remoteHostId: "srv_r14_uri",
+      remoteHostName: "uribox.internal",
+      sshTargetHint: "ssh://alice@uribox.internal",
+      remotePath: "/srv/repo/app",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "open-native-terminal",
+    });
+    assert.equal(uriOnlyNativeTerm.status, "unbound", "URI-only GVFS alone MUST return unbound for open-native-terminal");
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});

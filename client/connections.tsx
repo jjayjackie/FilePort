@@ -1255,6 +1255,16 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
 
   const handleSaveMapping = async () => {
     if (mutationsDisabled || !remoteHostId.trim() || !remotePrefix.trim() || !localPrefix.trim()) return;
+    const trimmedPort = sshPort.trim();
+    let validEditedPort: number | null = null;
+    if (trimmedPort !== "") {
+      const parsedPort = /^\d{1,5}$/.test(trimmedPort) ? Number.parseInt(trimmedPort, 10) : Number.NaN;
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        toast.error(t("connections.invalidSshPort"));
+        return;
+      }
+      validEditedPort = parsedPort;
+    }
     const expectedSelectionKey = selectionKeyRef.current;
     const expectedDesktopIdentity = activeDesktopIdentityRef.current;
     const expectedPreferredHostId = persistedDesktopHostIdRef.current;
@@ -1338,12 +1348,6 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
           : null;
       const effectiveProto: MountProtocol = coveringMount?.protocol ?? protocol;
       const isSshProto = effectiveProto === "sshfs" || effectiveProto === "sftp" || effectiveProto === "fuse-t";
-      const trimmedPort = sshPort.trim();
-      const parsedPort = /^\d+$/.test(trimmedPort) ? Number.parseInt(trimmedPort, 10) : null;
-      const validEditedPort =
-        parsedPort !== null && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
-          ? parsedPort
-          : null;
       const sshEdited = sshEditedRef.current;
 
       let resolvedSshHost: string | null;

@@ -7013,9 +7013,10 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
   assert.equal(gvfsLaunches.length, 1);
   const gvfsReq = extractVerifiedLaunchReq(gvfsLaunches[0]);
   assert.ok(gvfsReq && gvfsReq.mode === "posix");
+  assert.equal(gvfsReq.expectedCanonicalTarget, `${gvfsMountDir}/srv/repo/src`, "GVFS path translation MUST use mount root /, not default_location");
   assert.equal(gvfsReq.expectedCanonicalMountpoint, gvfsMountDir, "GVFS guard MUST keep share dir for containment");
   assert.equal(gvfsReq.expectedKernelMountpoint, "/run/user/1000/gvfs", "GVFS guard MUST pass enclosing FUSE kernel mountpoint separately");
-  assert.equal(gvfsReq.expectedGvfsUri, "sftp://alice@prod.internal/srv/repo", "GVFS guard MUST pass specific live GIO SFTP URI");
+  assert.equal(gvfsReq.expectedGvfsUri, "sftp://alice@prod.internal/", "GVFS guard MUST pass mount-root live GIO SFTP URI matching share dir");
   assert.equal(gvfsReq.expectedLiveInstanceId, "linux-mnt-91");
   assert.equal(gvfsReq.expectedMountFsType, "fuse.gvfsd-fuse");
 
@@ -7552,13 +7553,13 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
       };
 
       const shareDir = "/run/user/1000/gvfs/sftp:host=prod.internal,user=alice";
-      // Real `gio mount -li` (mount root `-> sftp://alice@prod.internal/`, default_location `/srv/repo`, NO `local_path=`!)
-      // resolved through real `gio info` (`local path: <shareDir>`) -> MUST pass!
+      // Real `gio mount -li` (mount root `-> sftp://alice@prod.internal/`, default_location `/home/alice`, NO `local_path=`!)
+      // verified with matching mount-root URI `sftp://alice@prod.internal/` -> MUST pass!
       const okRootOut = runGvfsCase(
         [
           "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/",
           "  Type: GDaemonMount",
-          "  default_location=sftp://alice@prod.internal/srv/repo",
+          "  default_location=sftp://alice@prod.internal/home/alice",
           "  can_unmount=1",
         ].join("\n"),
         [
@@ -7568,13 +7569,55 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
           `local path: ${shareDir}`,
         ].join("\n"),
         shareDir,
-        "sftp://alice@prod.internal/srv/repo",
+        "sftp://alice@prod.internal/",
       );
-      assert.ok(okRootOut.includes("GVFS_OK"), `Real gio mount -li + gio info root path must pass, got: ${okRootOut}`);
+      assert.ok(okRootOut.includes("GVFS_OK"), `Real gio mount -li + gio info mount-root path must pass, got: ${okRootOut}`);
+
+      // Round 14 #2: passing default_location URI (`.../home/alice`) for a FUSE root dir (`shareDir` = `/`) MUST reject!
+      const mismatchedDefaultLocOut = runGvfsCase(
+        [
+          "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/",
+          "  Type: GDaemonMount",
+          "  default_location=sftp://alice@prod.internal/home/alice",
+          "  can_unmount=1",
+        ].join("\n"),
+        [
+          "display name: /",
+          "type: directory",
+          "uri: sftp://alice@prod.internal/",
+          `local path: ${shareDir}`,
+        ].join("\n"),
+        shareDir,
+        "sftp://alice@prod.internal/home/alice",
+      );
+      assert.ok(
+        mismatchedDefaultLocOut.includes("===FP_LAUNCH_BLOCKED=GVFS_SHARE_OFFLINE==="),
+        `default_location URI MUST NOT pass FUSE root verification, got: ${mismatchedDefaultLocOut}`,
+      );
 
       // Real `gio mount -li` where `->` prints subpath URI (`sftp://alice@prod.internal/srv/repo/`) and
-      // `gio info` resolves `local path:` to `<shareDir>/srv/repo` -> MUST ALSO pass!
+      // `gio info` resolves `local path:` to `<shareDir>/srv/repo`:
+      // - When `shareDir` IS `<shareDir>/srv/repo` -> MUST pass!
+      // - When `shareDir` is `<shareDir>` (root, not `/srv/repo`) -> MUST reject!
       const okSubOut = runGvfsCase(
+        [
+          "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/srv/repo/",
+          "  Type: GDaemonMount",
+          "  default_location=sftp://alice@prod.internal/srv/repo/",
+          "  can_unmount=1",
+        ].join("\n"),
+        [
+          "display name: repo",
+          "type: directory",
+          "uri: sftp://alice@prod.internal/srv/repo/",
+          `local path: ${shareDir}/srv/repo`,
+        ].join("\n"),
+        `${shareDir}/srv/repo`,
+        "sftp://alice@prod.internal/srv/repo",
+      );
+      assert.ok(okSubOut.includes("GVFS_OK"), `Real gio mount -li + gio info exact subpath shareDir must pass, got: ${okSubOut}`);
+
+      const wrongSubBaseOut = runGvfsCase(
         [
           "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/srv/repo/",
           "  Type: GDaemonMount",
@@ -7590,16 +7633,19 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
         shareDir,
         "sftp://alice@prod.internal/srv/repo",
       );
-      assert.ok(okSubOut.includes("GVFS_OK"), `Real gio mount -li + gio info subpath must pass, got: ${okSubOut}`);
+      assert.ok(
+        wrongSubBaseOut.includes("===FP_LAUNCH_BLOCKED=GVFS_SHARE_OFFLINE==="),
+        `Subpath URI resolving to shareDir/srv/repo MUST reject root shareDir, got: ${wrongSubBaseOut}`,
+      );
 
       // Wrong URI path (/srv/other vs /srv/repo) -> MUST reject!
       const wrongPathOut = runGvfsCase(
         [
-          "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/",
+          "Mount(0): sftp on prod.internal -> sftp://alice@prod.internal/srv/other",
           "  default_location=sftp://alice@prod.internal/srv/other",
         ].join("\n"),
-        ["uri: sftp://alice@prod.internal/", `local path: ${shareDir}`].join("\n"),
-        shareDir,
+        ["uri: sftp://alice@prod.internal/srv/other", `local path: ${shareDir}/srv/other`].join("\n"),
+        `${shareDir}/srv/other`,
         "sftp://alice@prod.internal/srv/repo",
       );
       assert.ok(

@@ -210,6 +210,7 @@
     "sshHost": "SSH 主机（可选）",
     "sshUser": "SSH 用户名（可选）",
     "sshPort": "SSH 端口（可选）",
+    "invalidSshPort": "SSH 端口必须为 1 到 65535 之间的整数。",
     "saveMapping": "保存映射",
     "updateMapping": "更新映射",
     "editMapping": "编辑",

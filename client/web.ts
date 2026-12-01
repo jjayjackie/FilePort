@@ -2141,25 +2141,47 @@ interface StoredClientMappingsBlob {
   unsuppressedLegacyKeys?: string[];
 }
 
+const hasOwnProp = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
+function nullProtoRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function ownGet<T>(rec: Record<string, T> | undefined | null, key: string): T | undefined {
+  if (!rec || !hasOwnProp(rec, key)) return undefined;
+  return rec[key];
+}
+
+function cloneNullProtoRecord<T>(rec: Record<string, T> | undefined | null): Record<string, T> {
+  const out = nullProtoRecord<T>();
+  if (!rec) return out;
+  for (const key of Object.keys(rec)) {
+    out[key] = rec[key];
+  }
+  return out;
+}
+
 let memoryClientMappingsFallback: StoredClientMappingsBlob = {
   version: 0,
   mappings: [],
   unsyncedIds: [],
-  pendingReplacements: {},
-  pendingOpGens: {},
+  pendingReplacements: nullProtoRecord<string[]>(),
+  pendingOpGens: nullProtoRecord<number>(),
   nextOpGen: 0,
-  pendingDeletes: {},
-  pendingDeleteGens: {},
+  pendingDeletes: nullProtoRecord<string[]>(),
+  pendingDeleteGens: nullProtoRecord<Record<string, number>>(),
   nextDeleteGen: 0,
   suppressedAutoKeys: [],
   unsuppressedLegacyKeys: [],
 };
-let memoryHostMetaFallback: Record<string, CachedHostCapabilitiesMeta> = {};
+let memoryHostMetaFallback: Record<string, CachedHostCapabilitiesMeta> = nullProtoRecord<CachedHostCapabilitiesMeta>();
 
 function sanitizePendingReplacements(raw: unknown): Record<string, string[]> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+  const out = nullProtoRecord<string[]>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const src = raw as Record<string, unknown>;
+  for (const key of Object.keys(src)) {
+    const value = ownGet(src, key);
     if (!key || !Array.isArray(value)) continue;
     const deduped = [...new Set(value.filter((id): id is string => typeof id === "string" && id.length > 0))];
     if (deduped.length > 0) {
@@ -2177,13 +2199,13 @@ function sanitizePendingOpGens(
   const srcGens =
     rawGens && typeof rawGens === "object" && !Array.isArray(rawGens)
       ? (rawGens as Record<string, unknown>)
-      : {};
+      : null;
   let maxGen =
     typeof rawNextGen === "number" && Number.isSafeInteger(rawNextGen) && rawNextGen >= 0 ? rawNextGen : 0;
-  const out: Record<string, number> = {};
+  const out = nullProtoRecord<number>();
   for (const key of unsyncedIds) {
     if (!key) continue;
-    const g = srcGens[key];
+    const g = ownGet(srcGens, key);
     const normalizedGen = typeof g === "number" && Number.isSafeInteger(g) && g > 0 ? g : 1;
     out[key] = normalizedGen;
     if (normalizedGen > maxGen) maxGen = normalizedGen;
@@ -2199,19 +2221,21 @@ function sanitizePendingDeleteGens(
   const srcGens =
     rawGens && typeof rawGens === "object" && !Array.isArray(rawGens)
       ? (rawGens as Record<string, unknown>)
-      : {};
+      : null;
   let maxGen =
     typeof rawNextGen === "number" && Number.isSafeInteger(rawNextGen) && rawNextGen >= 0 ? rawNextGen : 0;
-  const out: Record<string, Record<string, number>> = {};
-  for (const [scope, ids] of Object.entries(pendingDeletes)) {
-    if (!scope || ids.length === 0) continue;
+  const out = nullProtoRecord<Record<string, number>>();
+  for (const scope of Object.keys(pendingDeletes)) {
+    const ids = ownGet(pendingDeletes, scope);
+    if (!scope || !ids || ids.length === 0) continue;
+    const rawScopeVal = ownGet(srcGens, scope);
     const rawScope =
-      srcGens[scope] && typeof srcGens[scope] === "object" && !Array.isArray(srcGens[scope])
-        ? (srcGens[scope] as Record<string, unknown>)
-        : {};
-    const scopeMap: Record<string, number> = {};
+      rawScopeVal && typeof rawScopeVal === "object" && !Array.isArray(rawScopeVal)
+        ? (rawScopeVal as Record<string, unknown>)
+        : null;
+    const scopeMap = nullProtoRecord<number>();
     for (const id of ids) {
-      const g = rawScope[id];
+      const g = ownGet(rawScope, id);
       const normalizedGen = typeof g === "number" && Number.isSafeInteger(g) && g > 0 ? g : 1;
       scopeMap[id] = normalizedGen;
       if (normalizedGen > maxGen) maxGen = normalizedGen;
@@ -2222,10 +2246,13 @@ function sanitizePendingDeleteGens(
 }
 
 function clonePendingDeleteGens(raw?: Record<string, Record<string, number>>): Record<string, Record<string, number>> {
-  const out: Record<string, Record<string, number>> = {};
+  const out = nullProtoRecord<Record<string, number>>();
   if (!raw) return out;
-  for (const [scope, map] of Object.entries(raw)) {
-    out[scope] = { ...map };
+  for (const scope of Object.keys(raw)) {
+    const map = ownGet(raw, scope);
+    if (map) {
+      out[scope] = cloneNullProtoRecord(map);
+    }
   }
   return out;
 }
@@ -2404,8 +2431,11 @@ export function clearSuppressedAutoMountsForHost(remoteHostId?: string, desktopH
 
 export function rememberHostCapabilitiesMeta(meta: CachedHostCapabilitiesMeta): void {
   const stored = readStoredJson<Record<string, CachedHostCapabilitiesMeta>>(HOST_META_STORAGE_KEY);
-  const current = stored && typeof stored === "object" ? { ...stored } : { ...memoryHostMetaFallback };
-  const prev = current[meta.hostId];
+  const current =
+    stored && typeof stored === "object" && !Array.isArray(stored)
+      ? cloneNullProtoRecord(stored)
+      : cloneNullProtoRecord(memoryHostMetaFallback);
+  const prev = ownGet(current, meta.hostId);
   current[meta.hostId] = {
     ...meta,
     workspaceRootPath: meta.workspaceRootPath ?? prev?.workspaceRootPath ?? null,
@@ -2416,10 +2446,10 @@ export function rememberHostCapabilitiesMeta(meta: CachedHostCapabilitiesMeta): 
 
 export function readHostCapabilitiesMeta(hostId: string): CachedHostCapabilitiesMeta | null {
   const stored = readStoredJson<Record<string, CachedHostCapabilitiesMeta>>(HOST_META_STORAGE_KEY);
-  if (stored && typeof stored === "object") {
-    memoryHostMetaFallback = stored;
+  if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+    memoryHostMetaFallback = cloneNullProtoRecord(stored);
   }
-  return memoryHostMetaFallback[hostId] ?? null;
+  return ownGet(memoryHostMetaFallback, hostId) ?? null;
 }
 
 export function clearClientMappingsStore(): void {
@@ -2427,16 +2457,16 @@ export function clearClientMappingsStore(): void {
     version: 0,
     mappings: [],
     unsyncedIds: [],
-    pendingReplacements: {},
-    pendingOpGens: {},
+    pendingReplacements: nullProtoRecord<string[]>(),
+    pendingOpGens: nullProtoRecord<number>(),
     nextOpGen: 0,
-    pendingDeletes: {},
-    pendingDeleteGens: {},
+    pendingDeletes: nullProtoRecord<string[]>(),
+    pendingDeleteGens: nullProtoRecord<Record<string, number>>(),
     nextDeleteGen: 0,
     suppressedAutoKeys: [],
     unsuppressedLegacyKeys: [],
   };
-  memoryHostMetaFallback = {};
+  memoryHostMetaFallback = nullProtoRecord<CachedHostCapabilitiesMeta>();
   removeStoredKey(LOCAL_MAPPINGS_STORAGE_KEY);
   removeStoredKey(HOST_META_STORAGE_KEY);
   setSharedFileClipboard(null);
@@ -2530,8 +2560,8 @@ export function saveClientMappingLocal(
   const nextMappings = [...store.mappings.filter((m) => !isReplacedInScope(m)), effectiveMapping];
 
   const unsynced = new Set(store.unsyncedIds ?? []);
-  const pendingReplacements: Record<string, string[]> = { ...(store.pendingReplacements ?? {}) };
-  const pendingOpGens: Record<string, number> = { ...(store.pendingOpGens ?? {}) };
+  const pendingReplacements = cloneNullProtoRecord(store.pendingReplacements);
+  const pendingOpGens = cloneNullProtoRecord(store.pendingOpGens);
   let nextOpGen = store.nextOpGen ?? 0;
   const inheritedReplacementIds: string[] = [];
 
@@ -2545,7 +2575,7 @@ export function saveClientMappingLocal(
     ];
     if (!otherDesktopHasPrevId) prevKeys.push(prev.id);
     for (const pk of prevKeys) {
-      const carried = pendingReplacements[pk];
+      const carried = ownGet(pendingReplacements, pk);
       if (carried) {
         inheritedReplacementIds.push(...carried);
       }
@@ -2579,7 +2609,9 @@ export function saveClientMappingLocal(
     (m) => m.id === effectiveMapping.id && m.desktopHostId !== targetDesktop && m.desktopHostId !== "local",
   );
   // If another pending operation in this same desktop scope queued `effectiveMapping.id` for deletion, drop it from that list.
-  for (const [k, ids] of Object.entries(pendingReplacements)) {
+  for (const k of Object.keys(pendingReplacements)) {
+    const ids = ownGet(pendingReplacements, k);
+    if (!ids) continue;
     const parsed = parsePendingMappingKey(k);
     if (
       parsed.desktopHostId === null ||
@@ -2592,10 +2624,10 @@ export function saveClientMappingLocal(
     }
   }
 
-  const nextPendingDeletes: Record<string, string[]> = { ...(store.pendingDeletes ?? {}) };
+  const nextPendingDeletes = cloneNullProtoRecord(store.pendingDeletes);
   const nextPendingDeleteGens = clonePendingDeleteGens(store.pendingDeleteGens);
   for (const delScope of targetDesktop !== "local" ? [targetDesktop, "local"] : ["local"]) {
-    const existingDeletes = nextPendingDeletes[delScope];
+    const existingDeletes = ownGet(nextPendingDeletes, delScope);
     if (!existingDeletes) continue;
     const filtered = existingDeletes.filter((id) => id !== effectiveMapping.id);
     if (filtered.length === 0) {
@@ -2603,7 +2635,8 @@ export function saveClientMappingLocal(
       delete nextPendingDeleteGens[delScope];
     } else if (filtered.length !== existingDeletes.length) {
       nextPendingDeletes[delScope] = filtered;
-      if (nextPendingDeleteGens[delScope]) delete nextPendingDeleteGens[delScope][effectiveMapping.id];
+      const scopeGenMap = ownGet(nextPendingDeleteGens, delScope);
+      if (scopeGenMap) delete scopeGenMap[effectiveMapping.id];
     }
   }
 
@@ -2611,8 +2644,8 @@ export function saveClientMappingLocal(
     unsynced.add(pendingKey);
     const mergedReplacements = [
       ...new Set([
-        ...(pendingReplacements[pendingKey] ?? []),
-        ...(!otherHasSameId ? (pendingReplacements[effectiveMapping.id] ?? []) : []),
+        ...(ownGet(pendingReplacements, pendingKey) ?? []),
+        ...(!otherHasSameId ? (ownGet(pendingReplacements, effectiveMapping.id) ?? []) : []),
         ...inheritedReplacementIds,
         ...replaceSet,
       ]),
@@ -2722,8 +2755,8 @@ export function removeClientMappingLocal(
         return true;
       })
     : (store.unsyncedIds ?? []);
-  const nextPendingReplacements: Record<string, string[]> = { ...(store.pendingReplacements ?? {}) };
-  const nextPendingDeletes: Record<string, string[]> = { ...(store.pendingDeletes ?? {}) };
+  const nextPendingReplacements = cloneNullProtoRecord(store.pendingReplacements);
+  const nextPendingDeletes = cloneNullProtoRecord(store.pendingDeletes);
   const nextPendingDeleteGens = clonePendingDeleteGens(store.pendingDeleteGens);
   let nextDeleteGen = store.nextDeleteGen ?? 0;
   const carriedSuperseded = new Set<string>();
@@ -2733,7 +2766,7 @@ export function removeClientMappingLocal(
       if (parsed.mappingId !== mappingId) continue;
       if (parsed.desktopHostId === null) {
         if (!otherStillHasId) {
-          for (const rid of nextPendingReplacements[rawKey] ?? []) {
+          for (const rid of ownGet(nextPendingReplacements, rawKey) ?? []) {
             if (rid) carriedSuperseded.add(rid);
           }
           delete nextPendingReplacements[rawKey];
@@ -2742,7 +2775,7 @@ export function removeClientMappingLocal(
         parsed.desktopHostId === removed.desktopHostId ||
         (targetDesktop && parsed.desktopHostId === targetDesktop)
       ) {
-        for (const rid of nextPendingReplacements[rawKey] ?? []) {
+        for (const rid of ownGet(nextPendingReplacements, rawKey) ?? []) {
           if (rid) carriedSuperseded.add(rid);
         }
         delete nextPendingReplacements[rawKey];
@@ -2753,8 +2786,10 @@ export function removeClientMappingLocal(
     // Preserve both the removed row ID AND every superseded replacement ID it carried
     // as generation-tagged tombstones so in-flight saves or daemon reconnects never resurrect them!
     const deleteScope = targetDesktop || removed?.desktopHostId || "local";
-    const mergedDeletes = new Set<string>(nextPendingDeletes[deleteScope] ?? []);
-    const scopeGens = (nextPendingDeleteGens[deleteScope] = { ...(nextPendingDeleteGens[deleteScope] ?? {}) });
+    const mergedDeletes = new Set<string>(ownGet(nextPendingDeletes, deleteScope) ?? []);
+    const scopeGens = (nextPendingDeleteGens[deleteScope] = cloneNullProtoRecord(
+      ownGet(nextPendingDeleteGens, deleteScope),
+    ));
     const idsToTombstone = [mappingId, ...carriedSuperseded].filter((id) => Boolean(id));
     for (const id of idsToTombstone) {
       mergedDeletes.add(id);
@@ -2781,7 +2816,7 @@ export function removeClientMappingLocal(
     mappings: nextMappings,
     unsyncedIds: nextUnsynced,
     pendingReplacements: nextPendingReplacements,
-    pendingOpGens: store.pendingOpGens ?? {},
+    pendingOpGens: cloneNullProtoRecord(store.pendingOpGens),
     nextOpGen: store.nextOpGen ?? 0,
     pendingDeletes: nextPendingDeletes,
     pendingDeleteGens: nextPendingDeleteGens,
@@ -2810,6 +2845,39 @@ export const PASEO_DAEMON_REGISTRY_STORAGE_KEY = "@paseo:daemon-registry";
 function isLoopbackHostname(rawHost: string): boolean {
   const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return h === "localhost" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/**
+ * Classifies a Paseo `directPipe` path strictly against recognized local Windows named pipe
+ * namespaces (`\\.\pipe\...`, `\\?\pipe\...`, `//./pipe/...`, `//?/pipe/...`). Any UNC pipe
+ * addressed to another computer (`\\remotehost\pipe\...`) is classified as remote, never local.
+ */
+function classifyDirectPipePath(
+  rawPath: string,
+): { kind: "local" } | { kind: "remote"; host: string } | { kind: "unknown" } {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.length > 512) return { kind: "unknown" };
+  const normalized = trimmed.replaceAll("/", "\\");
+  const pipeMatch = /^\\\\([^\\]+)\\pipe\\(.+)$/i.exec(normalized);
+  if (pipeMatch) {
+    const host = pipeMatch[1].trim();
+    const pipeName = pipeMatch[2].trim();
+    if (!pipeName || pipeName.replace(/\\+/g, "").length === 0) {
+      return { kind: "unknown" };
+    }
+    if (host === "." || host === "?") {
+      return { kind: "local" };
+    }
+    return { kind: "remote", host };
+  }
+  const uncMatch = /^\\\\([^\\]+)\\.+$/.exec(normalized);
+  if (uncMatch) {
+    const host = uncMatch[1].trim();
+    if (host && host !== "." && host !== "?") {
+      return { kind: "remote", host };
+    }
+  }
+  return { kind: "unknown" };
 }
 
 function parseDirectTcpHost(rawEndpoint: string): string | null {
@@ -2910,9 +2978,22 @@ export function parsePaseoDaemonRegistryJson(
       const conn = rawConn as Record<string, unknown>;
       const type = typeof conn.type === "string" ? conn.type : "";
 
-      if (type === "directPipe" || type === "directSocket") {
-        if (typeof conn.path === "string" && conn.path.trim().length > 0) {
-          hasLocalIpc = true;
+      if (type === "directPipe") {
+        if (typeof conn.path === "string") {
+          const pipeClass = classifyDirectPipePath(conn.path);
+          if (pipeClass.kind === "local") {
+            hasLocalIpc = true;
+          } else if (pipeClass.kind === "remote") {
+            hasRemoteDirect = true;
+            pushAddress(pipeClass.host);
+          }
+        }
+      } else if (type === "directSocket") {
+        if (typeof conn.path === "string") {
+          const sockPath = conn.path.trim();
+          if (sockPath.length > 0 && !sockPath.startsWith("\\\\") && !sockPath.startsWith("//")) {
+            hasLocalIpc = true;
+          }
         }
       } else if (type === "directTcp") {
         if (typeof conn.endpoint === "string") {
@@ -3080,7 +3161,7 @@ function getPendingReplacementsForRow(
     mapping.id,
   ];
   for (const key of keys) {
-    for (const rid of pendingReplacements[key] ?? []) {
+    for (const rid of ownGet(pendingReplacements, key) ?? []) {
       if (rid && rid !== mapping.id) merged.add(rid);
     }
   }
@@ -3100,7 +3181,7 @@ function getPendingOpGenForRow(
     mapping.id,
   ];
   for (const key of keys) {
-    const g = pendingOpGens[key];
+    const g = ownGet(pendingOpGens, key);
     if (typeof g === "number" && Number.isSafeInteger(g) && g > maxGen) {
       maxGen = g;
     }
@@ -3143,9 +3224,8 @@ export function acknowledgeSyncedClientMappings(
   const scope = desktopHostId?.trim() || null;
   const ackById = new Map(synced.map((entry) => [entry.id, entry]));
   const prevUnsynced = store.unsyncedIds ?? [];
-  const prevPendingReplacements = store.pendingReplacements ?? {};
-  const nextPendingReplacements: Record<string, string[]> = { ...prevPendingReplacements };
-  const prevPendingOpGens = store.pendingOpGens ?? {};
+  const nextPendingReplacements = cloneNullProtoRecord(store.pendingReplacements);
+  const prevPendingOpGens = store.pendingOpGens;
   let replacementsChanged = false;
 
   const findMappingForKey = (keyDesktop: string | null, mappingId: string): MountMapping | undefined => {
@@ -3176,13 +3256,13 @@ export function acknowledgeSyncedClientMappings(
       );
       if (otherDesktopHasId) return true;
     }
-    const currentOpGen = prevPendingOpGens[rawKey] ?? 1;
+    const currentOpGen = ownGet(prevPendingOpGens, rawKey) ?? 1;
     if (typeof ack.opGen === "number" && currentOpGen > ack.opGen) {
       // A newer offline operation superseded the acknowledged generation — leave it untouched!
       return true;
     }
     const current = findMappingForKey(parsed.desktopHostId, parsed.mappingId);
-    const currentReplacements = nextPendingReplacements[rawKey] ?? [];
+    const currentReplacements = ownGet(nextPendingReplacements, rawKey) ?? [];
     const ackedReplaceSet = new Set(ack.replaceMappingIds ?? []);
     const remainingReplacements = currentReplacements.filter((rid) => !ackedReplaceSet.has(rid));
     if (remainingReplacements.length !== currentReplacements.length) {
@@ -3196,7 +3276,7 @@ export function acknowledgeSyncedClientMappings(
     // Keep unsynced if the mapping was edited again OR new replacement IDs arrived while RPC was in flight!
     const stillDirty =
       Boolean(current && mountMappingFingerprint(current) !== ack.fingerprint) || remainingReplacements.length > 0;
-    if (!stillDirty && nextPendingReplacements[rawKey]) {
+    if (!stillDirty && ownGet(nextPendingReplacements, rawKey)) {
       delete nextPendingReplacements[rawKey];
       replacementsChanged = true;
     }
@@ -3208,10 +3288,10 @@ export function acknowledgeSyncedClientMappings(
     mappings: store.mappings,
     unsyncedIds: nextUnsynced,
     pendingReplacements: nextPendingReplacements,
-    pendingOpGens: prevPendingOpGens,
+    pendingOpGens: cloneNullProtoRecord(prevPendingOpGens),
     nextOpGen: store.nextOpGen ?? 0,
-    pendingDeletes: store.pendingDeletes ?? {},
-    pendingDeleteGens: store.pendingDeleteGens ?? {},
+    pendingDeletes: cloneNullProtoRecord(store.pendingDeletes),
+    pendingDeleteGens: clonePendingDeleteGens(store.pendingDeleteGens),
     nextDeleteGen: store.nextDeleteGen ?? 0,
     suppressedAutoKeys: store.suppressedAutoKeys ?? [],
     unsuppressedLegacyKeys: store.unsuppressedLegacyKeys ?? [],
@@ -3221,12 +3301,12 @@ export function acknowledgeSyncedClientMappings(
 export function getPendingClientDeleteGeneration(mappingId: string, desktopHostId: string): number | null {
   const store = readRawClientMappingsBlob();
   const scope = desktopHostId.trim() || "local";
-  const pd = store.pendingDeletes ?? {};
-  const gens = store.pendingDeleteGens ?? {};
+  const pd = store.pendingDeletes;
+  const gens = store.pendingDeleteGens;
   let maxGen: number | null = null;
   for (const k of scope !== "local" ? [scope, "local"] : ["local"]) {
-    if (!(pd[k] ?? []).includes(mappingId)) continue;
-    const g = gens[k]?.[mappingId] ?? 1;
+    if (!(ownGet(pd, k) ?? []).includes(mappingId)) continue;
+    const g = ownGet(ownGet(gens, k), mappingId) ?? 1;
     if (maxGen === null || g > maxGen) maxGen = g;
   }
   return maxGen;
@@ -3235,10 +3315,10 @@ export function getPendingClientDeleteGeneration(mappingId: string, desktopHostI
 export function listPendingClientDeletesForDesktop(desktopHostId: string): string[] {
   const store = readRawClientMappingsBlob();
   const scope = desktopHostId.trim();
-  const pd = store.pendingDeletes ?? {};
+  const pd = store.pendingDeletes;
   const merged = new Set<string>();
   for (const k of scope && scope !== "local" ? [scope, "local"] : ["local"]) {
-    for (const id of pd[k] ?? []) {
+    for (const id of ownGet(pd, k) ?? []) {
       if (id) merged.add(id);
     }
   }
@@ -3261,21 +3341,22 @@ export function acknowledgeSyncedClientDeletes(
   const store = readRawClientMappingsBlob();
   const scope = desktopHostId.trim() || "local";
   const ackSet = new Set(mappingIds);
-  const nextPendingDeletes: Record<string, string[]> = { ...(store.pendingDeletes ?? {}) };
+  const nextPendingDeletes = cloneNullProtoRecord(store.pendingDeletes);
   const nextPendingDeleteGens = clonePendingDeleteGens(store.pendingDeleteGens);
   let changed = false;
   for (const k of scope !== "local" ? [scope, "local"] : ["local"]) {
-    const existing = nextPendingDeletes[k];
+    const existing = ownGet(nextPendingDeletes, k);
     if (!existing) continue;
     const filtered = existing.filter((id) => {
       if (!ackSet.has(id)) return true;
       if (expectedMaxGenerationById) {
         const expectedGen = expectedMaxGenerationById.get(id);
         if (typeof expectedGen !== "number") return true;
-        const curGen = nextPendingDeleteGens[k]?.[id] ?? 1;
+        const curGen = ownGet(ownGet(nextPendingDeleteGens, k), id) ?? 1;
         if (curGen > expectedGen) return true;
       }
-      if (nextPendingDeleteGens[k]) delete nextPendingDeleteGens[k][id];
+      const scopeGenMap = ownGet(nextPendingDeleteGens, k);
+      if (scopeGenMap) delete scopeGenMap[id];
       return false;
     });
     if (filtered.length !== existing.length) {
@@ -3292,8 +3373,8 @@ export function acknowledgeSyncedClientDeletes(
     version: store.version,
     mappings: store.mappings,
     unsyncedIds: store.unsyncedIds ?? [],
-    pendingReplacements: store.pendingReplacements ?? {},
-    pendingOpGens: store.pendingOpGens ?? {},
+    pendingReplacements: cloneNullProtoRecord(store.pendingReplacements),
+    pendingOpGens: cloneNullProtoRecord(store.pendingOpGens),
     nextOpGen: store.nextOpGen ?? 0,
     pendingDeletes: nextPendingDeletes,
     pendingDeleteGens: nextPendingDeleteGens,
@@ -3311,8 +3392,8 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
   const store = readRawClientMappingsBlob();
   const daemonById = new Map(daemonMappings.map((m) => [m.id, m]));
   const unsyncedSet = new Set(store.unsyncedIds ?? []);
-  const prevPendingReplacements = store.pendingReplacements ?? {};
-  const prevPendingDeletes = store.pendingDeletes ?? {};
+  const prevPendingReplacements = store.pendingReplacements;
+  const prevPendingDeletes = store.pendingDeletes;
   const otherDesktopMappings = store.mappings.filter(
     (m) => m.desktopHostId !== desktopHostId && m.desktopHostId !== "local",
   );
@@ -3345,7 +3426,7 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
   }
   const scopeDeleteKeys = desktopHostId !== "local" ? [desktopHostId, "local"] : ["local"];
   for (const dk of scopeDeleteKeys) {
-    for (const delId of prevPendingDeletes[dk] ?? []) {
+    for (const delId of ownGet(prevPendingDeletes, dk) ?? []) {
       if (delId && !preservedIds.has(delId)) {
         pendingReplacedIds.add(delId);
       }
@@ -3356,14 +3437,16 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
     .map((m) => (m.desktopHostId === "local" ? { ...m, desktopHostId } : m));
   const nextMappings = [...otherDesktopMappings, ...filteredDaemon, ...preservedUnsynced];
 
-  const prevPendingDeleteGens = store.pendingDeleteGens ?? {};
-  const nextPendingDeletes: Record<string, string[]> = {};
-  const nextPendingDeleteGens: Record<string, Record<string, number>> = {};
-  for (const [k, ids] of Object.entries(prevPendingDeletes)) {
+  const prevPendingDeleteGens = store.pendingDeleteGens;
+  const nextPendingDeletes = nullProtoRecord<string[]>();
+  const nextPendingDeleteGens = nullProtoRecord<Record<string, number>>();
+  for (const k of Object.keys(prevPendingDeletes ?? {})) {
+    const ids = ownGet(prevPendingDeletes, k) ?? [];
     if (k !== desktopHostId && (desktopHostId === "local" || k !== "local")) {
       if (ids.length > 0) {
         nextPendingDeletes[k] = ids;
-        if (prevPendingDeleteGens[k]) nextPendingDeleteGens[k] = { ...prevPendingDeleteGens[k] };
+        const prevScopeGens = ownGet(prevPendingDeleteGens, k);
+        if (prevScopeGens) nextPendingDeleteGens[k] = cloneNullProtoRecord(prevScopeGens);
       }
       continue;
     }
@@ -3371,25 +3454,27 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
     const stillOnDaemon = ids.filter((id) => id && !preservedIds.has(id) && daemonById.has(id));
     if (stillOnDaemon.length > 0) {
       nextPendingDeletes[desktopHostId] = [
-        ...new Set([...(nextPendingDeletes[desktopHostId] ?? []), ...stillOnDaemon]),
+        ...new Set([...(ownGet(nextPendingDeletes, desktopHostId) ?? []), ...stillOnDaemon]),
       ];
-      const dstMap = (nextPendingDeleteGens[desktopHostId] = { ...(nextPendingDeleteGens[desktopHostId] ?? {}) });
+      const dstMap = (nextPendingDeleteGens[desktopHostId] = cloneNullProtoRecord(
+        ownGet(nextPendingDeleteGens, desktopHostId),
+      ));
       for (const id of stillOnDaemon) {
-        const g = prevPendingDeleteGens[k]?.[id] ?? 1;
-        if (!(id in dstMap) || g > dstMap[id]) dstMap[id] = g;
+        const g = ownGet(ownGet(prevPendingDeleteGens, k), id) ?? 1;
+        if (!hasOwnProp(dstMap, id) || g > dstMap[id]) dstMap[id] = g;
       }
     }
   }
 
   const nextUnsyncedSet = new Set<string>();
-  const nextPendingReplacements: Record<string, string[]> = {};
-  const prevPendingOpGens = store.pendingOpGens ?? {};
-  const nextPendingOpGens: Record<string, number> = {};
+  const nextPendingReplacements = nullProtoRecord<string[]>();
+  const prevPendingOpGens = store.pendingOpGens;
+  const nextPendingOpGens = nullProtoRecord<number>();
   const keepOpGen = (nextKey: string, rawKey: string, fallbackRow?: MountMapping) => {
     const g =
-      prevPendingOpGens[rawKey] ??
+      ownGet(prevPendingOpGens, rawKey) ??
       (fallbackRow ? getPendingOpGenForRow(prevPendingOpGens, desktopHostId, fallbackRow) : 1);
-    if (!(nextKey in nextPendingOpGens) || g > nextPendingOpGens[nextKey]) {
+    if (!hasOwnProp(nextPendingOpGens, nextKey) || g > nextPendingOpGens[nextKey]) {
       nextPendingOpGens[nextKey] = g;
     }
   };
@@ -3399,16 +3484,18 @@ export function mirrorDaemonMappingsToClient(desktopHostId: string, daemonMappin
       // Always preserve other desktops' pending keys & replacements verbatim!
       nextUnsyncedSet.add(rawKey);
       keepOpGen(rawKey, rawKey);
-      if (prevPendingReplacements[rawKey]?.length) {
-        nextPendingReplacements[rawKey] = prevPendingReplacements[rawKey];
+      const prevRepls = ownGet(prevPendingReplacements, rawKey);
+      if (prevRepls?.length) {
+        nextPendingReplacements[rawKey] = prevRepls;
       }
       continue;
     }
     if (parsed.desktopHostId === null && otherDesktopIdsByMapping.has(parsed.mappingId)) {
       nextUnsyncedSet.add(rawKey);
       keepOpGen(rawKey, rawKey);
-      if (prevPendingReplacements[rawKey]?.length) {
-        nextPendingReplacements[rawKey] = prevPendingReplacements[rawKey];
+      const prevRepls = ownGet(prevPendingReplacements, rawKey);
+      if (prevRepls?.length) {
+        nextPendingReplacements[rawKey] = prevRepls;
       }
       continue;
     }
@@ -3478,8 +3565,8 @@ export function mergeDaemonMappingsWithClientVisibility(
   const store = readRawClientMappingsBlob();
   const daemonById = new Map(daemonMappings.map((m) => [m.id, m]));
   const unsyncedSet = new Set(store.unsyncedIds ?? []);
-  const prevPendingReplacements = store.pendingReplacements ?? {};
-  const prevPendingDeletes = store.pendingDeletes ?? {};
+  const prevPendingReplacements = store.pendingReplacements;
+  const prevPendingDeletes = store.pendingDeletes;
 
   const isUnsyncedForThisDesktop = (m: MountMapping): boolean =>
     unsyncedSet.has(makePendingMappingKey(m.desktopHostId, m.id)) ||
@@ -3507,7 +3594,7 @@ export function mergeDaemonMappingsWithClientVisibility(
   }
   const scopeDeleteKeys = scope !== "local" ? [scope, "local"] : ["local"];
   for (const dk of scopeDeleteKeys) {
-    for (const delId of prevPendingDeletes[dk] ?? []) {
+    for (const delId of ownGet(prevPendingDeletes, dk) ?? []) {
       if (delId && !preservedIds.has(delId)) {
         hiddenDaemonIds.add(delId);
       }
@@ -3572,8 +3659,8 @@ export function clearRemovedClientMappingIfMatches(
     if (parsed.desktopHostId === matching.desktopHostId || parsed.desktopHostId === targetDesktop) return false;
     return true;
   });
-  const nextPendingReplacements: Record<string, string[]> = { ...(store.pendingReplacements ?? {}) };
-  const nextPendingDeletes: Record<string, string[]> = { ...(store.pendingDeletes ?? {}) };
+  const nextPendingReplacements = cloneNullProtoRecord(store.pendingReplacements);
+  const nextPendingDeletes = cloneNullProtoRecord(store.pendingDeletes);
   const nextPendingDeleteGens = clonePendingDeleteGens(store.pendingDeleteGens);
   let nextDeleteGen = store.nextDeleteGen ?? 0;
   const carriedSuperseded = new Set<string>();
@@ -3582,21 +3669,25 @@ export function clearRemovedClientMappingIfMatches(
     if (parsed.mappingId !== mappingId) continue;
     if (parsed.desktopHostId === null) {
       if (!otherDesktopStillHasId) {
-        for (const rid of nextPendingReplacements[rawKey] ?? []) {
+        for (const rid of ownGet(nextPendingReplacements, rawKey) ?? []) {
           if (rid) carriedSuperseded.add(rid);
         }
         delete nextPendingReplacements[rawKey];
       }
     } else if (parsed.desktopHostId === matching.desktopHostId || parsed.desktopHostId === targetDesktop) {
-      for (const rid of nextPendingReplacements[rawKey] ?? []) {
+      for (const rid of ownGet(nextPendingReplacements, rawKey) ?? []) {
         if (rid) carriedSuperseded.add(rid);
       }
       delete nextPendingReplacements[rawKey];
     }
   }
   const scopeKey = targetDesktop || matching.desktopHostId || "local";
-  const mergedScopeDeletes = new Set<string>((nextPendingDeletes[scopeKey] ?? []).filter((id) => id !== mappingId));
-  const scopeGens = (nextPendingDeleteGens[scopeKey] = { ...(nextPendingDeleteGens[scopeKey] ?? {}) });
+  const mergedScopeDeletes = new Set<string>(
+    (ownGet(nextPendingDeletes, scopeKey) ?? []).filter((id) => id !== mappingId),
+  );
+  const scopeGens = (nextPendingDeleteGens[scopeKey] = cloneNullProtoRecord(
+    ownGet(nextPendingDeleteGens, scopeKey),
+  ));
   delete scopeGens[mappingId];
   for (const rid of carriedSuperseded) {
     if (rid !== mappingId) {
@@ -3615,7 +3706,7 @@ export function clearRemovedClientMappingIfMatches(
     mappings: nextMappings,
     unsyncedIds: nextUnsynced,
     pendingReplacements: nextPendingReplacements,
-    pendingOpGens: store.pendingOpGens ?? {},
+    pendingOpGens: cloneNullProtoRecord(store.pendingOpGens),
     nextOpGen: store.nextOpGen ?? 0,
     pendingDeletes: nextPendingDeletes,
     pendingDeleteGens: nextPendingDeleteGens,

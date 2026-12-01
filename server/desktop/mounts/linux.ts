@@ -54,8 +54,10 @@ export async function discoverLinuxMounts(): Promise<DiscoveredMount[]> {
         if (mount.remotePort) attrs.push(`port=${mount.remotePort}`);
         if (mount.remoteUser) attrs.push(`user=${mount.remoteUser}`);
         const folderName = `sftp:${attrs.join(",")}`;
+        const cleanPrefix =
+          mount.remotePrefix && mount.remotePrefix !== "/" ? mount.remotePrefix.replace(/^\/+|\/+$/g, "") : "";
         for (const fuseRoot of gvfsFuseRoots) {
-          const candidate = join(fuseRoot, folderName);
+          const candidate = cleanPrefix ? join(fuseRoot, folderName, cleanPrefix) : join(fuseRoot, folderName);
           const ok = await access(candidate, constants.R_OK)
             .then(() => true)
             .catch(() => false);

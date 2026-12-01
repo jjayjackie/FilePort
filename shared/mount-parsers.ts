@@ -559,11 +559,14 @@ export function parseGioMountList(
   const blocks = output.split(/\r?\n(?=\s*Mount\(\d+\):)/);
   for (const block of blocks) {
     try {
+      // Prefer the mount-root URI (`-> sftp://...`, `Mount root:`, `activation_root=`) over
+      // `default_location=` (which GVFS SFTP typically sets to the remote user's home directory,
+      // NOT the mounted FUSE root!) so path translation and FUSE verification use the exact same root.
       const uriMatch =
-        /default_location=(sftp:\/\/[^\s]+)/i.exec(block) ??
-        /activation_root=(sftp:\/\/[^\s]+)/i.exec(block) ??
+        /Mount\(\d+\):[^\r\n]*->\s*(sftp:\/\/[^\s]+)/i.exec(block) ??
         /Mount\s+root:\s*(sftp:\/\/[^\s]+)/i.exec(block) ??
-        /Mount\(\d+\):[^\r\n]*->\s*(sftp:\/\/[^\s]+)/i.exec(block);
+        /activation_root=(sftp:\/\/[^\s]+)/i.exec(block) ??
+        /default_location=(sftp:\/\/[^\s]+)/i.exec(block);
       if (!uriMatch) continue;
 
       const parsed = new URL(uriMatch[1]);
@@ -1292,4 +1295,86 @@ export function inferBestRemotePrefixForMount(
   const candidates = inferMountRemotePrefixes(mount, ctx);
   const exact = candidates.find((c) => c.confidence === "exact");
   return exact ? exact.remotePrefix : null;
+}
+
+export function isSshMountProtocol(protocol: DiscoveredMount["protocol"]): boolean {
+  return protocol === "sshfs" || protocol === "sftp" || protocol === "fuse-t";
+}
+
+/**
+ * Resolves the effective SSH destination port for a host/alias when an explicit port may be omitted.
+ * Falls back to exact `~/.ssh/config` `Host` alias `Port` before defaulting to `22`.
+ */
+export function resolveEffectiveSshPortForHost(
+  host: string | null | undefined,
+  explicitPort: number | null | undefined,
+  sshAliases: readonly SshConfigAliasEntry[] = [],
+): number {
+  if (typeof explicitPort === "number" && Number.isInteger(explicitPort) && explicitPort >= 1 && explicitPort <= 65535) {
+    return explicitPort;
+  }
+  const lower = host?.trim().toLowerCase() ?? "";
+  if (lower) {
+    const exactAlias = sshAliases.find((a) => a.alias.toLowerCase() === lower);
+    if (
+      exactAlias &&
+      typeof exactAlias.port === "number" &&
+      Number.isInteger(exactAlias.port) &&
+      exactAlias.port >= 1 &&
+      exactAlias.port <= 65535
+    ) {
+      return exactAlias.port;
+    }
+  }
+  return 22;
+}
+
+/**
+ * Enforces SSH endpoint port compatibility for SSH-backed mounts (`sshfs`, `sftp`, `fuse-t`):
+ * rejects BOTH explicit port mismatches (`2222` vs `2223`) AND default-22 vs explicit non-22
+ * mismatches (`22`/omitted vs `2223`, or `2222` vs `22`/omitted). Non-SSH mounts (SMB/NFS)
+ * do not run over SSH ports and are unaffected.
+ */
+export function isSshMountPortCompatible(
+  mount: Pick<DiscoveredMount, "protocol" | "remoteHost" | "remotePort">,
+  parsedHint: ParsedSshTargetHint | null | undefined,
+  sshAliases: readonly SshConfigAliasEntry[] = [],
+): boolean {
+  if (!isSshMountProtocol(mount.protocol)) return true;
+  if (!parsedHint) return true;
+  const expectedPort = resolveEffectiveSshPortForHost(parsedHint.host, parsedHint.port, sshAliases);
+  const mountPort = resolveEffectiveSshPortForHost(mount.remoteHost, mount.remotePort, sshAliases);
+  return expectedPort === mountPort;
+}
+
+function normalizeRemotePrefixForCompare(raw: string, flavor: PlatformFlavor): string {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
+  const stripped = cleaned.replace(/\/+$/, "");
+  const normalized = stripped.length > 0 ? stripped : "/";
+  return flavor === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Validates that a saved automatic mapping's `mappedRemotePrefix` obeys the same export rules
+ * as direct automatic resolution (`cand.confidence === "exact" || !liveMount.remotePrefix`).
+ */
+export function isAutoMappingExportCompatible(
+  liveMount: DiscoveredMount,
+  mappedRemotePrefix: string,
+  ctx: MountPrefixInferenceContext,
+): boolean {
+  const flavor: PlatformFlavor = ctx.remoteFlavor ?? "posix";
+  const targetNorm = normalizeRemotePrefixForCompare(mappedRemotePrefix, flavor);
+  const inferred = inferMountRemotePrefixes(liveMount, {
+    ...ctx,
+    workspaceRootPath: ctx.workspaceRootPath ?? mappedRemotePrefix,
+  });
+  const exactCandidates = inferred.filter((c) => c.confidence === "exact");
+  if (!liveMount.remotePrefix) {
+    if (exactCandidates.length > 0) {
+      return exactCandidates.some((c) => normalizeRemotePrefixForCompare(c.remotePrefix, flavor) === targetNorm);
+    }
+    return isAbsolutePathForFlavor(mappedRemotePrefix, flavor);
+  }
+  return exactCandidates.some((c) => normalizeRemotePrefixForCompare(c.remotePrefix, flavor) === targetNorm);
 }
