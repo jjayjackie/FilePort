@@ -7210,8 +7210,8 @@ test("Round 3 desktop hardening: Tier 5 locality, unverified zero-install gating
   let expiredActionSpawns = 0;
   const lateCreateGate = makeDeferred();
   const origDateNow2 = Date.now;
-  let fakeNow2 = origDateNow2();
-  Date.now = () => fakeNow2;
+  let fakeOffset2 = 0;
+  Date.now = () => origDateNow2() + fakeOffset2;
   try {
     const expEnv = await loadClientModules({
       paseoClients: new Map<string, unknown>([
@@ -7296,8 +7296,8 @@ test("Round 3 desktop hardening: Tier 5 locality, unverified zero-install gating
     assert.equal(expTarget.kind, "remote_bridge");
     if (expTarget.kind !== "remote_bridge") throw new Error("Expected remote_bridge");
 
-    // Expire probe TTL (>30s) and make refresh terminals.create() hang past timeout -> BOTH executeDesktop AND readLocalClipboardItems must fail closed!
-    fakeNow2 += 35_000;
+    // Expire probe TTL (>45s) and make refresh terminals.create() hang past timeout -> BOTH executeDesktop AND readLocalClipboardItems must fail closed!
+    fakeOffset2 += 50_000;
     refreshMode = "hang_create";
     const execExpired = await expTarget.bridge.executeDesktop({
       mode: "remote_mount",
@@ -10348,7 +10348,7 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     const reactR6 = {
       useState: (init: unknown) => {
         const i = cursorR6++;
-        if (statesR6.length <= i) statesR6.push(typeof init === "function" ? (init as () => unknown)() : init);
+        if (!(i in statesR6)) statesR6[i] = typeof init === "function" ? (init as () => unknown)() : init;
         const set = (next: unknown) => {
           const prev = statesR6[i];
           const val = typeof next === "function" ? (next as (p: unknown) => unknown)(prev) : next;
@@ -10361,7 +10361,7 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
       },
       useRef: (init: unknown) => {
         const i = cursorR6++;
-        if (refsR6.length <= i) refsR6.push({ current: init });
+        if (!(i in refsR6)) refsR6[i] = { current: init };
         return refsR6[i];
       },
       useMemo: (fn: () => unknown, deps?: unknown[]) => {
