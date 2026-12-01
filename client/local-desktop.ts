@@ -5892,6 +5892,7 @@ async function refreshRegisteredBridgeFresh(
   const info = await bridge.refreshInfo().catch(() => null);
   if (epochAtStart === cacheEpoch && registeredBridgeRefreshSeq.get(bridge) === mySeq) {
     if (info) {
+      bridge.cachedInfo = info;
       registeredBridgeInvalidated.delete(bridge);
       const refreshedAt =
         bridge.cachedInfoRefreshedAt && bridge.cachedInfoRefreshedAt > 0
@@ -5991,8 +5992,10 @@ async function resolveDesktopInternal(input: {
     eligibleToRefresh.map((b) => refreshRegisteredBridgeFresh(b, Boolean(input.forceRefresh))),
   );
   const bridgeFreshMap = new Map<RegisteredDesktopHostBridge, boolean>();
+  const bridgeInfoMap = new Map<RegisteredDesktopHostBridge, DesktopInfoSnapshot | null>();
   for (let i = 0; i < eligibleToRefresh.length; i += 1) {
     bridgeFreshMap.set(eligibleToRefresh[i], Boolean(refreshResults[i]?.fresh));
+    bridgeInfoMap.set(eligibleToRefresh[i], refreshResults[i]?.info ?? eligibleToRefresh[i].cachedInfo);
   }
 
   // Re-read authoritative locality AFTER awaiting bridge refreshes so mid-refresh registry changes take effect immediately!
@@ -6075,8 +6078,9 @@ async function resolveDesktopInternal(input: {
     const endpointHint = pickValidSshTargetHint(liveEndpoint?.sshTargetHint);
     if (endpointHint) return endpointHint;
     if (!isPeerDataFreshFor(bridge)) return undefined;
+    const bridgeInfo = bridgeInfoMap.get(bridge) ?? bridge.cachedInfo;
     return pickValidSshTargetHint(
-      bridge.cachedInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId)?.targetDescription,
+      bridgeInfo?.connectedHosts.find((h) => h.serverId === input.currentHostId)?.targetDescription,
     );
   };
 

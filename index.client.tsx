@@ -42,7 +42,6 @@ import {
   downloadRead64,
   entryReadText,
   jobStatus,
-  MAX_REPLACE_MAPPING_IDS,
   mappingList,
   mappingRemove,
   mappingSave,
@@ -51,6 +50,7 @@ import {
   sessionOpen,
   trashPut,
 } from "./shared/contracts";
+import { MAX_REPLACE_MAPPING_IDS } from "./shared/frames";
 
 const PANEL_ID = "browser";
 export const COMPARE_PANEL_ID = "compare";

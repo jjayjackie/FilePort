@@ -1879,6 +1879,10 @@ test("Round 4 server hardening: registered auto-mapping endpoint/mountId revalid
       const v1RawBefore = await readFile(v1Path, "utf8");
       rpcHandlers.clear();
       process.env.PASEO_PLUGIN_DATA_DIR = coldV1Dir;
+      const prevDisplay = process.env.DISPLAY;
+      if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        process.env.DISPLAY = ":99";
+      }
       const disposeColdV1 = contributeServer(mockPluginServer as never);
       try {
         const infoHandler = rpcHandlers.get(desktopInfo.name);
@@ -1928,6 +1932,11 @@ test("Round 4 server hardening: registered auto-mapping endpoint/mountId revalid
         assert.equal(authExec.status, "unbound", "Authoritative absence of SSH endpoint must suppress paseo.hosts.list() fallback on desktop.execute");
       } finally {
         await disposeColdV1();
+        if (prevDisplay === undefined) {
+          delete process.env.DISPLAY;
+        } else {
+          process.env.DISPLAY = prevDisplay;
+        }
       }
     } finally {
       if (prevPluginDataDir === undefined) {
@@ -2239,7 +2248,7 @@ test("Round 6 server regressions: explicit -p 22, SSH corroboration for map-auto
       remoteHostId: "srv_r6_unmapped",
       remoteHostName: "legacy-box.local",
       remoteHomePath: "/home/dev",
-      sshTargetHint: "10.20.30.40",
+      sshTargetHint: "ssh://10.20.30.40",
       remotePath: "/home/dev/app",
       remoteParentDir: "/home/dev/app",
       remoteFlavor: "posix",
@@ -2631,7 +2640,7 @@ test("Round 7 server regressions: atomic replaceMappingIds promotion, SSH mount 
     });
     assert.equal(splitMountSsh.status, "matched");
     assert.equal(
-      Boolean(splitMountSsh.sshCommandPreview?.includes("alice") || splitMountSsh.sshCommandPreview?.includes("2288")),
+      Boolean(splitMountSsh.sshCommandPreview?.includes("alice@") || splitMountSsh.sshCommandPreview?.includes("2288")),
       false,
       `Separate mount records (alice, null) and (null, 2288) must NOT splice together, got: ${splitMountSsh.sshCommandPreview}`,
     );

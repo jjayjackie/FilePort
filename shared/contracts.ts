@@ -638,8 +638,6 @@ export const mappingList = defineRpc({
   }),
 });
 
-export { MAX_REPLACE_MAPPING_IDS };
-
 export const mappingSave = defineRpc({
   name: "mapping.save",
   input: z.strictObject({

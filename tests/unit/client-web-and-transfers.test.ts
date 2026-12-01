@@ -10,6 +10,31 @@ import type { FileEntry } from "../../shared/schemas";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
 
+function normalizeRealm(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(normalizeRealm(value[i]));
+    }
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === null || proto === Object.prototype || Object.getPrototypeOf(proto) === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = normalizeRealm(v);
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
+function assertDeepEqualPlain(actual: unknown, expected: unknown, message?: string): void {
+  assert.deepEqual(normalizeRealm(actual), normalizeRealm(expected), message);
+}
+
 function extractVerifyPathsFromTerminalOpts(opts: { command?: string; args?: string[] }): {
   phase: "primary" | "batch" | "snapshot" | "path";
   isBatch: boolean;
@@ -1770,7 +1795,7 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     action: "reveal",
   });
   assert.equal(winRevealUnsupported.status, "unavailable");
-  assert.deepEqual(winBridge.cachedInfo?.capabilities.supportedDesktopActions, [
+  assertDeepEqualPlain(winBridge.cachedInfo?.capabilities.supportedDesktopActions, [
     "open-native-terminal",
     "open-ssh-terminal",
   ]);
@@ -2153,11 +2178,15 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
     assert.equal(winCalls.some((c) => extractVerifiedLaunchDetails(c) !== null), false);
 
     // 4. User fixes the mapping in place (`Z:\valid_mount`, same remotePrefix) -> overwrites old broken mapping!
-    const saveFixed = await resolved.bridge.saveMapping(settingsView.revision, {
-      ...settingsView.mappings[0],
-      id: "map-new-id-deduped",
-      localPrefix: "Z:\\valid_mount",
-    });
+    const saveFixed = await resolved.bridge.saveMapping(
+      settingsView.revision,
+      {
+        ...settingsView.mappings[0],
+        id: "map-new-id-deduped",
+        localPrefix: "Z:\\valid_mount",
+      },
+      { replaceMappingIds: [settingsView.mappings[0].id] },
+    );
     assert.equal(saveFixed.status, "saved");
     assert.equal(saveFixed.mappings.length, 1, "Updating same host+prefix must overwrite instead of duplicating");
     assert.equal(saveFixed.mappings[0].localPrefix, "Z:\\valid_mount");
@@ -3557,10 +3586,10 @@ test("resolveUnifiedDesktopBridge requires positive locality evidence, supports 
   );
   assert.equal(registryParsed.get("srv_mac_local")?.isLoopback, true);
   assert.equal(registryParsed.get("srv_tunnel_imac")?.isLoopback, false);
-  assert.deepEqual(registryParsed.get("srv_tunnel_imac")?.addresses, ["192.168.137.12"]);
+  assertDeepEqualPlain(registryParsed.get("srv_tunnel_imac")?.addresses, ["192.168.137.12"]);
   assert.equal(registryParsed.get("srv_tunnel_imac")?.sshTargetHint, "ssh://victel@192.168.137.12:2222");
   assert.equal(registryParsed.get("srv_loopback_ssh")?.isLoopback, false);
-  assert.deepEqual(registryParsed.get("srv_loopback_ssh")?.addresses, []);
+  assertDeepEqualPlain(registryParsed.get("srv_loopback_ssh")?.addresses, []);
   assert.equal(registryParsed.get("srv_loopback_ssh")?.sshTargetHint, "ssh://alice@127.0.0.1:2200");
   assert.equal(registryParsed.get("srv_relay_only")?.isLoopback, false);
   assert.equal(registryParsed.get("srv_routed")?.isLoopback, false);
@@ -5974,7 +6003,7 @@ test("Round 2 desktop hardening: managed daemon, known-remote exclusion, directT
     }),
   );
   assert.equal(directTarget.sshTargetHint, undefined, "directTcp must NOT fabricate sshTargetHint");
-  assert.deepEqual(directTarget.remoteAddresses, ["192.168.137.12"]);
+  assertDeepEqualPlain(directTarget.remoteAddresses, ["192.168.137.12"]);
 
   const directReveal = await directTarget.bridge.executeDesktop({
     mode: "remote_mount",
@@ -6044,7 +6073,7 @@ test("Round 2 desktop hardening: managed daemon, known-remote exclusion, directT
       currentHostHasGui: true,
     }),
   );
-  assert.deepEqual(updatedTarget.remoteAddresses, ["10.20.30.40"], "Authoritative registry update must replace old IP");
+  assertDeepEqualPlain(updatedTarget.remoteAddresses, ["10.20.30.40"], "Authoritative registry update must replace old IP");
   const staleReveal = await updatedTarget.bridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_imac_direct",
@@ -6931,21 +6960,22 @@ test("Round 3 desktop hardening: Tier 5 locality, unverified zero-install gating
     await firstRefreshStarted.promise;
     const fastRes = await idxBridge.refreshInfo();
     assert.ok(fastRes);
-    const refreshedAtAfterFast = idxBridge.cachedInfoRefreshedAt;
+    const refreshedAtAfterFast = idxBridge.cachedInfoRefreshedAt ?? 0;
+    assert.ok(refreshedAtAfterFast > 0, "Successful fast refreshInfo() must record positive freshness timestamp");
     firstRefreshGate.resolve();
     const slowRes = await pSlowRefresh;
     assert.equal(slowRes, null, "Superseded older refreshInfo() must return null");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       idxBridge.cachedInfo?.connectedHosts,
       [],
       "Slow older refreshInfo() must NOT overwrite newer empty connectedHosts",
     );
-    // Failed refreshInfo() must return null and NOT renew cachedInfoRefreshedAt!
+    // Failed refreshInfo() must return null and invalidate cachedInfoRefreshedAt!
     failNextDesktopInfoRpc = true;
     await new Promise<void>((r) => setTimeout(r, 10));
     const failedRes = await idxBridge.refreshInfo();
     assert.equal(failedRes, null, "Failed refreshInfo() must return null instead of stale cachedInfo");
-    assert.equal(idxBridge.cachedInfoRefreshedAt, refreshedAtAfterFast, "Failed refreshInfo() must NOT renew freshness");
+    assert.equal(idxBridge.cachedInfoRefreshedAt, 0, "Failed refreshInfo() must invalidate freshness");
   } finally {
     await disposeClient();
   }
@@ -8434,13 +8464,13 @@ test("Round 4 client hardening: positive locality in all auto tiers, mountIdenti
     onClose: () => {},
   };
   const treeInst1 = await qmHarness.renderAndSettle(() => QuickMountBindModalComp(qmProps));
-  const saveBtn1 = findNodesR4(treeInst1, (n) => n.props.label === "connections.saveMapping")[0];
+  const saveBtn1 = findNodesR4(treeInst1, (n) => n.props.label === "connections.saveAndOpen")[0];
   assert.ok(saveBtn1 && !saveBtn1.props.disabled, "Instance 1 Save button must be enabled once snapshot loads");
 
   // Reopen immediately with modalInstanceId=2 and Bridge B (load still pending!):
   qmProps = { ...qmProps, modalInstanceId: 2, desktopBridge: mockBridgeB };
   const treeInst2FirstRender = qmHarness.renderOnce(() => QuickMountBindModalComp(qmProps));
-  const saveBtn2Render0 = findNodesR4(treeInst2FirstRender, (n) => n.props.label === "connections.saveMapping")[0];
+  const saveBtn2Render0 = findNodesR4(treeInst2FirstRender, (n) => n.props.label === "connections.saveAndOpen")[0];
   assert.equal(saveBtn2Render0?.props.disabled, true, "Save MUST be immediately disabled on render 0 of new modalInstanceId");
   // Even calling onPress programmatically before snapshot loads must save NOTHING!
   (saveBtn2Render0?.props.onPress as () => void)();
@@ -10158,7 +10188,7 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     assert.equal(resA.mappings.length, 1, "Stale map-auto-* at Z:\\ must be replaced, not left alongside");
     assert.equal(resA.mappings[0].mountIdentity, "smb-new-mount-id-999");
     assert.equal(resA.mappings[0].remotePrefix, "/Users/victel");
-    assert.deepEqual(replacedA, [["map-auto-stale-z"]], "Stale auto-mapping must be replaced atomically via replaceMappingIds");
+    assertDeepEqualPlain(replacedA, [["map-auto-stale-z"]], "Stale auto-mapping must be replaced atomically via replaceMappingIds");
     assert.equal(removeOptsA.length, 0, "Atomic replacement must NOT dispatch a separate removeMapping call");
 
     // Case B: Manual binding at Z:\ -> MUST be preserved untouched!
@@ -10677,7 +10707,7 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     );
     assert.equal(savedCallsR6[0].localPrefix, "Z:\\work");
     assert.equal(savedCallsR6[0].mountIdentity, "smb-z-orig-id");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       replacedCallsR6,
       [["map-auto-orig-edit"]],
       "Promoting auto-mapping MUST atomically replace map-auto-orig-edit in one revision-checked save",

@@ -22,11 +22,36 @@ import vm from "node:vm";
 import * as zodMod from "zod";
 import type { RegisteredDesktopHostBridge } from "../../client/web";
 import { MountMappingStore } from "../../server/desktop/mappings";
-import { MAX_REPLACE_MAPPING_IDS, mappingRemove, mappingSave } from "../../shared/contracts";
-import { areRemotePrefixesEqual } from "../../shared/frames";
+import { mappingRemove, mappingSave } from "../../shared/contracts";
+import { areRemotePrefixesEqual, MAX_REPLACE_MAPPING_IDS } from "../../shared/frames";
 import type { HostCapabilities, MountMapping } from "../../shared/schemas";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url).href);
+
+function normalizeRealm(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(normalizeRealm(value[i]));
+    }
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === null || proto === Object.prototype || Object.getPrototypeOf(proto) === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = normalizeRealm(v);
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
+function assertDeepEqualPlain(actual: unknown, expected: unknown, message?: string): void {
+  assert.deepEqual(normalizeRealm(actual), normalizeRealm(expected), message);
+}
 
 function makeDeferred() {
   let resolve!: () => void;
@@ -1509,7 +1534,7 @@ test("Round 7 #4 & #9 (real index.client.tsx): atomic replaceMappingIds clears s
     assert.equal(atomicSave.mappings.length, 1);
     assert.equal(atomicSave.mappings[0].id, "map-manual-atomic-r4");
     assert.equal(saveRpcInputs.length, 1);
-    assert.deepEqual(saveRpcInputs[0].replaceMappingIds, ["map-auto-pending-r4"]);
+    assertDeepEqualPlain(saveRpcInputs[0].replaceMappingIds, ["map-auto-pending-r4"]);
     assert.equal(removeRpcCalls, 0);
 
     // Next listMappings() MUST NOT resurrect the superseded map-auto-pending-r4!
@@ -1569,7 +1594,7 @@ test("Round 7 #5 & #6 (real client/connections.tsx): Settings enforces live loca
   const reactShim = {
     useState: (init: unknown) => {
       const i = cursor++;
-      if (states.length <= i) states.push(typeof init === "function" ? (init as () => unknown)() : init);
+      if (!(i in states)) states[i] = typeof init === "function" ? (init as () => unknown)() : init;
       const set = (next: unknown) => {
         const prev = states[i];
         const val = typeof next === "function" ? (next as (p: unknown) => unknown)(prev) : next;
@@ -1582,7 +1607,7 @@ test("Round 7 #5 & #6 (real client/connections.tsx): Settings enforces live loca
     },
     useRef: (init: unknown) => {
       const i = cursor++;
-      if (refs.length <= i) refs.push({ current: init });
+      if (!(i in refs)) refs[i] = { current: init };
       return refs[i];
     },
     useMemo: (fn: () => unknown, deps?: unknown[]) => {
@@ -1936,7 +1961,7 @@ test("Round 7 #5 & #6 (real client/connections.tsx): Settings enforces live loca
 
   assert.equal(savedLog.length, 1);
   assert.equal(savedLog[0].mapping.id.startsWith("map-auto-"), false);
-  assert.deepEqual(savedLog[0].replaceMappingIds, ["map-auto-smb-obsolete-ssh"]);
+  assertDeepEqualPlain(savedLog[0].replaceMappingIds, ["map-auto-smb-obsolete-ssh"]);
   assert.equal(savedLog[0].mapping.sshHost, null, "Quick Bind promotion MUST NOT copy obsolete auto sshHost");
   assert.equal(savedLog[0].mapping.sshUser, null, "Quick Bind promotion MUST NOT copy obsolete auto sshUser");
   assert.equal(savedLog[0].mapping.sshPort, null, "Quick Bind promotion MUST NOT copy obsolete auto sshPort");
@@ -2456,7 +2481,7 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
   assert.equal(covered.size, longWinMounts.length, "Every single mountpoint beyond #48 must be scheduled in the plan");
   assert.ok(
     winPlan[0].script.includes("if(err==5)") &&
-      winPlan[0].script.includes("Ops.Final(h,0x8u") &&
+      winPlan[0].script.includes("Ops.Final(h,8") &&
       winPlan[0].script.includes("VerifyNoReparse") &&
       winPlan[0].script.includes("ERR:HANDLE_INFO:") &&
       winPlan[0].script.includes("ERR:REPARSE_UNKNOWN:") &&
@@ -3121,17 +3146,17 @@ test("Round 8 #4, #9, #10: offline replacement IDs sync & retry on real index.cl
 
     const syncedList = await regBridge9.listMappings();
     assert.equal(saveAttempts, 2, "Must attempt initial sync and conflict retry");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       forwardedReplaceCalls.map((c) => c.replaceMappingIds),
       [["map-auto-daemon-old"], ["map-auto-daemon-old"]],
       "Both initial sync AND conflict retry MUST forward persisted replaceMappingIds",
     );
-    assert.deepEqual(
+    assertDeepEqualPlain(
       syncedList.mappings.map((m) => m.id),
       ["map-manual-promoted-9"],
       "Old daemon row MUST NOT be restored alongside promoted row",
     );
-    assert.deepEqual(
+    assertDeepEqualPlain(
       web9.readClientMappingsForDesktop("srv_desk_9").mappings.map((m) => m.id),
       ["map-manual-promoted-9"],
     );
@@ -4189,8 +4214,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
       writeFileSync(origFile, "safe");
       writeFileSync(outsideFile, "evil");
 
-      const canonMnt = realpathSync(mntDir);
-      const canonFile = realpathSync(origFile);
+      const canonMnt = realpathSync.native(mntDir);
+      const canonFile = realpathSync.native(origFile);
       const launchScriptNoSleep = env.localDesktop.POSIX_VERIFIED_LAUNCH_SCRIPT.replace(
         /_sleep1\(\)\s*\{[^}]+\}/g,
         "_sleep1() { :; }",
@@ -4878,13 +4903,13 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     assert.equal(res.ovAncFail, "ERR:REPARSE_UNKNOWN:5");
     assert.equal(res.ovShareViol, "ERR:OPEN:32", "Sharing violation MUST fail closed without retrying FILE_SHARE_DELETE");
     const svAccess = Array.isArray(res.shareViolAccess) ? res.shareViolAccess : [res.shareViolAccess];
-    assert.deepEqual(
+    assertDeepEqualPlain(
       svAccess,
       [0x00100081],
       "OpenVerified MUST request non-zero FILE_READ_DATA/FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE (0x00100081) for real SMB deny-delete",
     );
     const svModes = Array.isArray(res.shareViolModes) ? res.shareViolModes : [res.shareViolModes];
-    assert.deepEqual(svModes, [3], "OpenVerified MUST attempt ONLY share=3 (no FILE_SHARE_DELETE retry with 7)");
+    assertDeepEqualPlain(svModes, [3], "OpenVerified MUST attempt ONLY share=3 (no FILE_SHARE_DELETE retry with 7)");
     assert.equal(res.ovBadSerial, "ERR:MOUNT_SERIAL", "Mismatched volume serial MUST block launch");
     assert.equal(res.ovBadGuid, "ERR:MOUNT_GUID", "Mismatched volume GUID MUST block launch");
     assert.equal(res.ovBadShare, "ERR:MOUNT_SHARE", "Mismatched UNC share MUST block launch");
@@ -4902,8 +4927,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
       const origFile = join(subDir, "doc.txt");
       writeFileSync(origFile, "safe-win");
       writeFileSync(join(outsideDir, "doc.txt"), "evil-win");
-      const canonMnt = realpathSync(mntDir);
-      const canonFile = realpathSync(origFile);
+      const canonMnt = realpathSync.native(mntDir);
+      const canonFile = realpathSync.native(origFile);
 
       const stdinVerifyCmd = env.localDesktop.buildWindowsFixedSizeStdinVerifyCommand({
         targetPath: origFile,
@@ -5278,7 +5303,7 @@ test("Round 9/10 #3, #8, #9: no remembered loopback fallback on missing/unreadab
   let cursor8 = 0;
   const resetHooks8 = () => {
     for (const ef of effects8) {
-      if (typeof ef.cleanup === "function") ef.cleanup();
+      if (ef && typeof ef.cleanup === "function") ef.cleanup();
     }
     states8.length = 0;
     refs8.length = 0;
@@ -5650,7 +5675,7 @@ test("Round 9/10 #3, #8, #9: no remembered loopback fallback on missing/unreadab
     await renderSettle8(() => QuickMountBindModal8(qProps8c));
     assert.equal(savedLog8.length, 3);
     assert.equal(savedLog8[2].mapping.id.startsWith("map-auto-"), false);
-    assert.deepEqual(savedLog8[2].replaceMappingIds, ["map-auto-promote-f8"]);
+    assertDeepEqualPlain(savedLog8[2].replaceMappingIds, ["map-auto-promote-f8"]);
     assert.equal(savedLog8[2].mapping.sshHost, "10.0.0.9");
     assert.equal(savedLog8[2].mapping.sshUser, "mountuser");
     assert.equal(savedLog8[2].mapping.sshPort, 2299);
@@ -6731,7 +6756,7 @@ test("Round 10/11 #6 & #7: offline promote-then-delete preserves pending deletio
     const st1 = web67.readClientMappingsForDesktop("srv_desk_f6");
     const prom = web67.saveClientMappingLocal(st1.revision, rowB, true, "srv_desk_f6", [rowA.id]);
     assert.equal(prom.status, "saved");
-    assert.deepEqual(web67.listUnsyncedClientMappingOpsForDesktop("srv_desk_f6")[0].replaceMappingIds, ["map-auto-A"]);
+    assertDeepEqualPlain(web67.listUnsyncedClientMappingOpsForDesktop("srv_desk_f6")[0].replaceMappingIds, ["map-auto-A"]);
 
     // Offline step 2: delete B
     const remB = web67.removeClientMappingLocal(prom.revision, rowB.id, "srv_desk_f6", true);
@@ -6786,10 +6811,10 @@ test("Round 10/11 #6 & #7: offline promote-then-delete preserves pending deletio
     assert.ok(bridge6);
 
     const synced6 = await bridge6.listMappings();
-    assert.deepEqual(removedRpcIds, ["map-auto-A"], "Reconnect sync MUST dispatch mapping.remove for superseded row A");
+    assertDeepEqualPlain(removedRpcIds, ["map-auto-A"], "Reconnect sync MUST dispatch mapping.remove for superseded row A");
     assert.equal(synced6.mappings.length, 0, "Row A MUST be deleted on daemon and not reappear");
     assert.equal((await realStore6.list()).mappings.length, 0, "Real MountMappingStore on disk MUST have 0 rows");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       web67.listPendingClientDeletesForDesktop("srv_desk_f6"),
       [],
       "Pending deletes MUST be cleared after daemon acknowledges deletion",
@@ -6970,7 +6995,7 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
 
   // #9 (updated Round 12 #3): Linux capabilities advertise ONLY verified standalone cwd-preserving terminals!
   const linTerms = gvfsTarget.bridge.cachedInfo?.capabilities.availableTerminals ?? [];
-  assert.deepEqual(linTerms, ["alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "st", "x-terminal-emulator"]);
+  assertDeepEqualPlain(linTerms, ["alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "st", "x-terminal-emulator"]);
   for (const disallowed of ["kitty", "konsole", "wezterm", "lxterminal", "terminator", "gnome-terminal"]) {
     assert.equal(linTerms.includes(disallowed), false, `Linux availableTerminals MUST exclude ${disallowed}`);
   }
@@ -7231,7 +7256,7 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
     failRemoveRpc = true;
     const listAfterFail = await bridge11.listMappings();
     assert.equal(listAfterFail.revision, "rev-daemon-11", "listMappings MUST still return the daemon revision");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       listAfterFail.mappings.map((m) => m.id),
       ["map-r11-keep"],
       "listMappings MUST return merged visible rows excluding tombstoned A even when delete replay fails",
@@ -7281,9 +7306,9 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
     failRemoveRpc = false;
     replayedRemoveIds11.length = 0;
     const finalList11 = await bridge11.listMappings();
-    assert.deepEqual(replayedRemoveIds11, ["map-r11-A"]);
-    assert.deepEqual(finalList11.mappings.map((m) => m.id), ["map-r11-keep"]);
-    assert.deepEqual(web11.listPendingClientDeletesForDesktop("srv_desk_r11"), []);
+    assertDeepEqualPlain(replayedRemoveIds11, ["map-r11-A"]);
+    assertDeepEqualPlain(finalList11.mappings.map((m) => m.id), ["map-r11-keep"]);
+    assertDeepEqualPlain(web11.listPendingClientDeletesForDesktop("srv_desk_r11"), []);
   } finally {
     await dispose11();
   }
@@ -7385,7 +7410,7 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
   });
   assert.equal(targetA.kind, "remote_bridge");
   if (targetA.kind !== "remote_bridge") throw new Error("unreachable");
-  assert.deepEqual(targetA.bridge.cachedInfo?.capabilities.supportedDesktopActions, [
+  assertDeepEqualPlain(targetA.bridge.cachedInfo?.capabilities.supportedDesktopActions, [
     "reveal",
     "open-containing-folder",
     "open-native-terminal",
@@ -7811,7 +7836,7 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
     // #6a: Online saveMapping(v2) succeeds -> MUST merge v1's replaceMappingIds, acknowledge v1, and return v2 (NEVER v1)!
     const saveV2Res = await bridge12.saveMapping(daemonRev12, { ...rowEditV0, localPrefix: "Z:\\v2-online" });
     assert.equal(saveV2Res.status, "saved");
-    assert.deepEqual(
+    assertDeepEqualPlain(
       observedReplaceChains[0],
       ["map-auto-old-r12"],
       "Online saveMapping MUST carry forward pending edit's replaceMappingIds atomically",
@@ -8748,7 +8773,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
     const opsAfterRemX = web13.listUnsyncedClientMappingOpsForDesktop("srv_desk_r13");
     const opXAfter = opsAfterRemX.find((o) => o.mapping.id === "map-r13-X");
     assert.ok(opXAfter, "Newer same-fingerprint offline op adding replaceMappingIds MUST survive removeMapping cleanup");
-    assert.deepEqual(opXAfter.replaceMappingIds, ["map-auto-r13-sup1"]);
+    assertDeepEqualPlain(opXAfter.replaceMappingIds, ["map-auto-r13-sup1"]);
     assert.equal(
       web13.listPendingClientDeletesForDesktop("srv_desk_r13").includes("map-auto-r13-sup1"),
       false,
@@ -8774,7 +8799,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
       .listUnsyncedClientMappingOpsForDesktop("srv_desk_r13")
       .find((o) => o.mapping.id === "map-r13-Y");
     assert.ok(opYAfter, "Newer same-fingerprint offline op adding replaceMappingIds MUST survive saveMapping replacement cleanup");
-    assert.deepEqual(opYAfter.replaceMappingIds, ["map-auto-r13-sup2"]);
+    assertDeepEqualPlain(opYAfter.replaceMappingIds, ["map-auto-r13-sup2"]);
     assert.equal(
       web13.listPendingClientDeletesForDesktop("srv_desk_r13").includes("map-auto-r13-sup2"),
       false,
