@@ -6633,8 +6633,7 @@ test("Round 10/11 #6 & #7: offline promote-then-delete preserves pending deletio
       },
     },
   };
-  let web67!: typeof import("../../client/web");
-  const eval67 = (code: string, filename: string) => {
+  const eval67 = (code: string, filename: string, webMod?: unknown) => {
     const mod = { exports: {} as Record<string, unknown> };
     const ctx = {
       console,
@@ -6677,7 +6676,7 @@ test("Round 10/11 #6 & #7: offline promote-then-delete preserves pending deletio
           };
         }
         if (id === "@getpaseo/plugin/client") return {};
-        if (id === "./client/web") return web67;
+        if (id === "./client/web") return webMod;
         if (id === "./client/connections") return { SettingsScreen: () => null };
         if (id === "./client/editor") return { FolderComparePanel: () => null };
         if (id === "./client/panel") return { FilePortPanel: () => null };
@@ -6689,8 +6688,10 @@ test("Round 10/11 #6 & #7: offline promote-then-delete preserves pending deletio
     vm.runInNewContext(code, ctx, { filename });
     return mod.exports;
   };
-  web67 = eval67(webBuild.outputFiles[0].text, "web67.cjs") as typeof import("../../client/web");
-  const idx67 = eval67(idxBuild.outputFiles[0].text, "idx67.cjs") as { default: (ctx: unknown) => () => Promise<void> };
+  const web67 = eval67(webBuild.outputFiles[0].text, "web67.cjs") as typeof import("../../client/web");
+  const idx67 = eval67(idxBuild.outputFiles[0].text, "idx67.cjs", web67) as {
+    default: (ctx: unknown) => () => Promise<void>;
+  };
 
   // #6: Promote A -> B offline, then delete B offline -> A MUST stay tracked in pendingDeletes, NEVER resurrect
   //     when daemon rows are mirrored, and MUST be deleted on daemon upon reconnect!
@@ -7093,8 +7094,7 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
       },
     },
   };
-  let web11!: typeof import("../../client/web");
-  const eval11 = (code: string, filename: string) => {
+  const eval11 = (code: string, filename: string, webMod?: unknown) => {
     const mod = { exports: {} as Record<string, unknown> };
     const ctx = {
       console,
@@ -7137,7 +7137,7 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
           };
         }
         if (id === "@getpaseo/plugin/client") return {};
-        if (id === "./client/web") return web11;
+        if (id === "./client/web") return webMod;
         if (id === "./client/connections") return { SettingsScreen: () => null };
         if (id === "./client/editor") return { FolderComparePanel: () => null };
         if (id === "./client/panel") return { FilePortPanel: () => null };
@@ -7149,8 +7149,10 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
     vm.runInNewContext(code, ctx, { filename });
     return mod.exports;
   };
-  web11 = eval11(webBuild11.outputFiles[0].text, "web11.cjs") as typeof import("../../client/web");
-  const idx11 = eval11(idxBuild11.outputFiles[0].text, "idx11.cjs") as { default: (ctx: unknown) => () => Promise<void> };
+  const web11 = eval11(webBuild11.outputFiles[0].text, "web11.cjs") as typeof import("../../client/web");
+  const idx11 = eval11(idxBuild11.outputFiles[0].text, "idx11.cjs", web11) as {
+    default: (ctx: unknown) => () => Promise<void>;
+  };
 
   const row11A: MountMapping = {
     id: "map-r11-A",
