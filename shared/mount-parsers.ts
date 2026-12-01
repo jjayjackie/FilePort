@@ -1329,6 +1329,12 @@ export function resolveEffectiveSshPortForHost(
   return 22;
 }
 
+export interface ParsedSshTargetHint {
+  host: string;
+  user?: string | null;
+  port?: number | null;
+}
+
 /**
  * Enforces SSH endpoint port compatibility for SSH-backed mounts (`sshfs`, `sftp`, `fuse-t`):
  * rejects BOTH explicit port mismatches (`2222` vs `2223`) AND default-22 vs explicit non-22
