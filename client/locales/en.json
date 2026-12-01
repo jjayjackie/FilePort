@@ -207,6 +207,9 @@
     "addMapping": "Add custom mount mapping",
     "remotePrefix": "Remote prefix (e.g. /srv/projects)",
     "localPrefix": "Local mount path (e.g. /Volumes/build)",
+    "sshHost": "SSH host (optional)",
+    "sshUser": "SSH user (optional)",
+    "sshPort": "SSH port (optional)",
     "saveMapping": "Save mapping",
     "updateMapping": "Update mapping",
     "editMapping": "Edit",
@@ -234,6 +237,7 @@
     "autoDetectDesktop": "Auto-detect local desktop",
     "saveHostId": "Save",
     "loadError": "Unable to load settings: {{error}}",
+    "saveError": "Could not save settings.",
     "saved": "Settings saved"
   },
   "dialogs": {

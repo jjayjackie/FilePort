@@ -1183,6 +1183,16 @@ export async function migrateLegacyPluginDataIfNeeded(
 }
 
 /** Loads or generates the host installation's unique 64-hex `hostInstanceId`. Fails closed on read/parse error. */
+export async function readHostInstanceIdReadOnly(dataDir: string): Promise<string | null> {
+  const idPath = join(dataDir, "host-instance-id.json");
+  const existing = await readPrivateJson<{ version: number; hostInstanceId: string }>(idPath);
+  if (existing === null) return null;
+  if (existing.version === 1 && typeof existing.hostInstanceId === "string" && /^[0-9a-f]{64}$/.test(existing.hostInstanceId)) {
+    return existing.hostInstanceId;
+  }
+  throw new Error("Persisted host-instance-id.json is corrupted; refusing to overwrite host identity");
+}
+
 export async function loadOrCreateHostInstanceId(dataDir: string): Promise<string> {
   await ensurePrivateDir(dataDir);
   const idPath = join(dataDir, "host-instance-id.json");

@@ -16,13 +16,23 @@ export interface OsMountTopologyEntry {
 
 export type OsTopologyFn = () => Promise<OsMountTopologyEntry[]>;
 
+export type OsTopologyScanResult =
+  | { status: "ok"; entries: OsMountTopologyEntry[] }
+  | { status: "unsupported" }
+  | { status: "failed"; error: string };
+
+export interface FreshMountTopologySnapshot {
+  mounts: DiscoveredMount[];
+  topology: OsTopologyScanResult;
+}
+
 const CACHE_TTL_MS = 30_000;
 const STALE_REFRESH_MS = 15_000;
 
 interface CachedMountSnapshot {
   unboundedMounts: DiscoveredMount[];
   boundedMounts: DiscoveredMount[];
-  fullTopology: OsMountTopologyEntry[] | null | undefined;
+  topology: OsTopologyScanResult | undefined;
   scannedAtMs: number;
 }
 
@@ -60,36 +70,43 @@ export class MountDiscoveryService {
     return [];
   }
 
-  private async discoverFullTopology(): Promise<OsMountTopologyEntry[] | null> {
-    if (this.customTopology) {
-      return this.customTopology();
+  private async scanFullTopology(): Promise<OsTopologyScanResult> {
+    try {
+      if (this.customTopology) {
+        return { status: "ok", entries: await this.customTopology() };
+      }
+      if (this.customDiscover) {
+        // Custom mock discovery (e.g. unit/integration tests) does not mix real host mounts unless customTopology is provided.
+        return { status: "unsupported" };
+      }
+      if (process.platform === "linux") {
+        return { status: "ok", entries: await discoverAllLinuxMountpoints() };
+      }
+      if (process.platform === "darwin") {
+        return { status: "ok", entries: await discoverAllDarwinMountpoints() };
+      }
+      return { status: "unsupported" };
+    } catch (error) {
+      return {
+        status: "failed",
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
-    if (this.customDiscover) {
-      // Custom mock discovery (e.g. unit/integration tests) does not mix real host mounts unless customTopology is provided.
-      return null;
-    }
-    if (process.platform === "linux") {
-      return discoverAllLinuxMountpoints();
-    }
-    if (process.platform === "darwin") {
-      return discoverAllDarwinMountpoints();
-    }
-    return null;
   }
 
   private triggerBackgroundRefresh(): void {
     if (this.hasCustomDiscover() || this.bgRefreshInFlight) return;
     this.bgRefreshInFlight = (async () => {
       try {
-        const [unboundedMounts, fullTopology] = await Promise.all([
+        const [unboundedMounts, topology] = await Promise.all([
           this.discoverUnbounded(),
-          this.discoverFullTopology().catch(() => null),
+          this.scanFullTopology(),
         ]);
         const now = Date.now();
         this.cached = {
           unboundedMounts,
           boundedMounts: unboundedMounts.slice(0, 128),
-          fullTopology,
+          topology,
           scannedAtMs: now,
         };
       } finally {
@@ -112,16 +129,16 @@ export class MountDiscoveryService {
       };
     }
 
-    const [mounts, fullTopology] = this.hasCustomDiscover()
+    const [mounts, topology] = this.hasCustomDiscover()
       ? [await this.discoverUnbounded(), undefined]
-      : await Promise.all([this.discoverUnbounded(), this.discoverFullTopology().catch(() => null)]);
+      : await Promise.all([this.discoverUnbounded(), this.scanFullTopology()]);
     // Cap ONLY the UI-facing RPC list to 128; authorization (`verifyLiveMount`) inspects ALL mounts + full OS topology!
     const bounded = mounts.slice(0, 128);
     if (!this.hasCustomDiscover()) {
       this.cached = {
         unboundedMounts: mounts,
         boundedMounts: bounded,
-        fullTopology,
+        topology,
         scannedAtMs: Date.now(),
       };
     }
@@ -131,37 +148,56 @@ export class MountDiscoveryService {
     };
   }
 
+  /** Captures a single fresh, unbounded mount + OS topology snapshot reusable across one resolution pass. */
+  async captureFreshSnapshot(): Promise<FreshMountTopologySnapshot> {
+    const [mounts, topology] = await Promise.all([
+      this.discoverUnbounded(),
+      this.scanFullTopology(),
+    ]);
+    if (!this.hasCustomDiscover()) {
+      this.cached = {
+        unboundedMounts: mounts,
+        boundedMounts: mounts.slice(0, 128),
+        topology,
+        scannedAtMs: Date.now(),
+      };
+    }
+    return { mounts, topology };
+  }
+
   /**
    * Resolves the most specific (longest-mountpoint) live OS mount covering `localTargetPath`
    * directly from an UNBOUNDED OS scan + full OS mount topology (including local/bind/tmpfs mounts!),
    * then strictly verifies persistent `expectedMountIdentity` and ephemeral `expectedLiveInstanceId`.
-   *
-   * When `options.allowCached` is true on a real OS host (used by 1-step direct `executeAction`),
-   * reuses the warm in-memory mount snapshot (with stale-while-revalidate refresh) so right-click
-   * reveal completes in `<10ms` without blocking on OS subprocess scans.
    */
   async verifyLiveMount(
     localTargetPath: string,
     expectedMountIdentity?: string | null,
     expectedLiveInstanceId?: string | null,
-    options?: { allowCached?: boolean },
+    options?: { allowCached?: boolean; snapshot?: FreshMountTopologySnapshot },
   ): Promise<{
     live: boolean;
     mount: DiscoveredMount | null;
     reason: string | null;
   }> {
     const now = Date.now();
+    const useSnapshot = Boolean(options?.snapshot);
     const useCache =
+      !useSnapshot &&
       Boolean(options?.allowCached) &&
       !this.hasCustomDiscover() &&
       this.cached !== null &&
+      this.cached.topology?.status !== "failed" &&
       now - this.cached.scannedAtMs < CACHE_TTL_MS;
 
     let mounts: DiscoveredMount[];
-    let cachedTopology: OsMountTopologyEntry[] | null | undefined;
-    if (useCache && this.cached) {
+    let cachedTopology: OsTopologyScanResult | undefined;
+    if (options?.snapshot) {
+      mounts = options.snapshot.mounts;
+      cachedTopology = options.snapshot.topology;
+    } else if (useCache && this.cached) {
       mounts = this.cached.unboundedMounts;
-      cachedTopology = this.cached.fullTopology;
+      cachedTopology = this.cached.topology;
       if (now - this.cached.scannedAtMs >= STALE_REFRESH_MS) {
         this.triggerBackgroundRefresh();
       }
@@ -242,22 +278,30 @@ export class MountDiscoveryService {
 
     // Check the FULL unfiltered OS mount topology (including local/bind/tmpfs/mount #129+) to detect
     // any nested local mount OR same-mountpoint overmount (even on Darwin where liveInstanceId is absent)!
-    const fullTopology =
-      cachedTopology !== undefined ? cachedTopology : await this.discoverFullTopology();
-    if (!useCache && !this.hasCustomDiscover()) {
+    // Fail CLOSED if a supported OS topology scan failed (never confuse a failed scan with unsupported!).
+    const topology = cachedTopology !== undefined ? cachedTopology : await this.scanFullTopology();
+    if (!useSnapshot && !useCache && !this.hasCustomDiscover()) {
       this.cached = {
         unboundedMounts: mounts,
         boundedMounts: mounts.slice(0, 128),
-        fullTopology,
+        topology,
         scannedAtMs: Date.now(),
       };
-    } else if (useCache && this.cached && cachedTopology === undefined) {
-      this.cached.fullTopology = fullTopology;
+    } else if (!useSnapshot && useCache && this.cached && cachedTopology === undefined) {
+      this.cached.topology = topology;
     }
 
-    if (fullTopology) {
+    if (topology.status === "failed") {
+      return {
+        live: false,
+        mount: best,
+        reason: `OS mount topology verification failed (${topology.error}); refusing mount-backed launch`,
+      };
+    }
+
+    if (topology.status === "ok") {
       let samePathTopologyCount = 0;
-      for (const entry of fullTopology) {
+      for (const entry of topology.entries) {
         const topoCanonical = await resolveValidMountpoint(entry.mountpoint);
         if (!topoCanonical) continue;
         const coversTarget =

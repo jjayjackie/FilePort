@@ -21,6 +21,7 @@ export const DEFAULT_TRANSFER_LEASE_MS = 15 * 60 * 1000;
 export const DEFAULT_MAX_CONCURRENT_TRANSFERS = 2;
 export const DEFAULT_MAX_STAGED_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_PREVIEW_MAX_BYTES = 128 * 1024;
+export const MAX_REPLACE_MAPPING_IDS = 4096;
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -393,6 +394,22 @@ export function matchRemotePrefix(
   }
   const depth = normPrefix.split(sep).filter(Boolean).length;
   return { matched: true, relativeSegments: segments, prefixDepth: depth };
+}
+
+/**
+ * Compares two remote prefixes using the exact same normalization and case-sensitivity rules as
+ * `matchRemotePrefix` (case-insensitive for `win32`, case-sensitive for `posix`).
+ */
+export function areRemotePrefixesEqual(
+  prefixA: string,
+  prefixB: string,
+  flavor: "posix" | "win32" = "posix",
+): boolean {
+  const normA = normalizePrefixPath(prefixA, flavor);
+  const normB = normalizePrefixPath(prefixB, flavor);
+  if (!normA || !normB) return false;
+  if (!isAbsolutePathForFlavor(normA, flavor) || !isAbsolutePathForFlavor(normB, flavor)) return false;
+  return flavor === "win32" ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
 }
 
 /** Encodes a string as one literal POSIX shell word, safely escaping embedded apostrophes. */

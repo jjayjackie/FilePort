@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,7 +15,8 @@ import {
   type DesktopLaunchEnvironment,
   type ExecCommand,
 } from "../../server/desktop/launch";
-import { desktopExecute, desktopOpen } from "../../shared/contracts";
+import { desktopExecute, desktopInfo, desktopOpen, desktopResolve, mappingList, mountsDiscover } from "../../shared/contracts";
+import contributeServer from "../../index.server";
 import { FilePortService } from "../../server/service";
 import {
   parseWindowsIcaclsPrincipals,
@@ -1391,6 +1392,1281 @@ test("DesktopClipboardService pastes OS files/folders (with keepBoth), images, t
     for (const it of fileItems) {
       if (it.transfer) await svc.transfers.closeDownload(it.transfer);
     }
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 2 server hardening: listReadOnly avoids disk writes/locks, Windows unset SESSIONNAME supports interactive session parity, and remoteAddresses never fabricates SSH target", async () => {
+  // 1. Finding #12: Windows interactive session detection parity when SESSIONNAME is unset while preserving Services fail-closed!
+  assert.equal(detectInteractiveGuiSession("win32", { USERNAME: "alice" }), false);
+  assert.equal(detectInteractiveGuiSession("win32", { USERNAME: "alice" }, undefined, true), true);
+  assert.equal(detectInteractiveGuiSession("win32", { USERNAME: "alice" }, undefined, false), false);
+  assert.equal(detectInteractiveGuiSession("win32", { SESSIONNAME: "Services", USERNAME: "alice" }, undefined, true), false);
+  assert.equal(detectInteractiveGuiSession("win32", { SESSIONNAME: "Console", USERNAME: "alice" }, undefined, false), true);
+
+  // 2. Finding #9: listReadOnly() reads legacy v1 file without acquiring lock or rewriting to v2, then list() migrates cleanly!
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r2-hardening-")));
+  const dataDir = join(root, "data");
+  const missingDataDir = join(root, "never-created-data");
+  const mountRoot = join(root, "smb-victel");
+  const repoDir = join(mountRoot, "Downloads", "File");
+  await mkdir(repoDir, { recursive: true });
+  await writeFile(join(repoDir, "README.md"), "# direct tcp mount test\n", "utf8");
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+
+  const v1FilePath = join(dataDir, "mount-mappings.json");
+  await writePrivateJsonAtomic(v1FilePath, {
+    version: 1,
+    counter: 2,
+    revision: "rev-2-v1",
+    mappings: [
+      {
+        id: "map-v1-ro",
+        desktopHostId: "srv_local",
+        remoteHostId: "srv_remote",
+        remoteHostLabel: "Remote Host",
+        remotePrefix: "/Users/victel",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+        localPrefix: mountRoot,
+        protocol: "sshfs",
+        mountIdentity: "mnt-1",
+        sshHost: "192.168.137.12",
+        sshUser: "victel",
+        sshPort: 22,
+        enabled: true,
+      },
+    ],
+  });
+  const rawBefore = await readFile(v1FilePath, "utf8");
+
+  const executed: ExecCommand[] = [];
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async (cmd) => {
+        executed.push(cmd);
+      },
+    },
+    mountDiscover: async () => [
+      {
+        mountId: "smb-direct-1",
+        liveInstanceId: "smb-direct-live-1",
+        protocol: "smb",
+        localMountpoint: mountRoot,
+        remoteUri: null,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/victel",
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ],
+  });
+  const emptySvc = new FilePortService({
+    dataDir: missingDataDir,
+    resolveWorkspaceDirectory: async () => root,
+  });
+
+  try {
+    // Reading non-existent dataDir via listReadOnly() must NOT create dataDir or any lock file!
+    const emptyRo = await emptySvc.mappings.listReadOnly();
+    assert.deepEqual(emptyRo, { revision: "rev-0-empty", mappings: [] });
+    const rootNames = await readdir(root);
+    assert.equal(rootNames.includes("never-created-data"), false, "listReadOnly() must not create dataDir");
+
+    // Finding #4: Actual `mappingList` RPC handler from `index.server.ts` with `readOnly: true` on a cold
+    // plugin instance MUST NOT invoke `service.init()`, create `dataDir`, create `.lock`, or migrate v1 -> v2!
+    const prevPluginDataDir = process.env.PASEO_PLUGIN_DATA_DIR;
+    try {
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const mockPluginServer = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: HostSettingsSchema.parse({}), revision: "r1" }),
+          subscribe: () => () => {},
+        }),
+        handle: (contract: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(contract.name, handler);
+        },
+      };
+
+      // 4a. Cold RPC handler on missing directory creates ZERO files/dirs:
+      const coldMissingDir = join(root, "rpc-cold-missing");
+      process.env.PASEO_PLUGIN_DATA_DIR = coldMissingDir;
+      const disposeColdMissing = contributeServer(mockPluginServer as never);
+      try {
+        const listHandler = rpcHandlers.get(mappingList.name);
+        assert.ok(listHandler, "Expected mapping.list RPC handler to be registered");
+        const coldEmptyRes = (await listHandler({ readOnly: true }, {})) as {
+          revision: string;
+          mappings: unknown[];
+        };
+        assert.deepEqual(coldEmptyRes, { revision: "rev-0-empty", mappings: [] });
+        assert.equal((await readdir(root)).includes("rpc-cold-missing"), false, "Cold readOnly RPC must not create dataDir");
+      } finally {
+        await disposeColdMissing();
+      }
+
+      // 4b. Cold RPC handler on legacy v1 `mount-mappings.json` downgrades in-memory WITHOUT migrating or writing locks/host-instance-id:
+      rpcHandlers.clear();
+      process.env.PASEO_PLUGIN_DATA_DIR = dataDir;
+      const disposeColdV1 = contributeServer(mockPluginServer as never);
+      try {
+        const listHandler = rpcHandlers.get(mappingList.name);
+        assert.ok(listHandler);
+        const coldV1Res = (await listHandler({ readOnly: true }, {})) as {
+          revision: string;
+          mappings: Array<{ remoteShellFlavor?: string }>;
+        };
+        assert.equal(coldV1Res.mappings.length, 1);
+        assert.equal(coldV1Res.mappings[0]?.remoteShellFlavor, "unknown");
+        assert.equal(await readFile(v1FilePath, "utf8"), rawBefore, "Cold readOnly RPC must NOT rewrite v1 file");
+        const entriesAfterRpc = await readdir(dataDir);
+        assert.equal(
+          entriesAfterRpc.some((name) => name.includes(".lock") || name.includes("host-instance-id")),
+          false,
+          `Cold readOnly RPC must NOT run service.init() side effects, found: ${entriesAfterRpc.join(", ")}`,
+        );
+      } finally {
+        await disposeColdV1();
+      }
+    } finally {
+      if (prevPluginDataDir === undefined) {
+        delete process.env.PASEO_PLUGIN_DATA_DIR;
+      } else {
+        process.env.PASEO_PLUGIN_DATA_DIR = prevPluginDataDir;
+      }
+    }
+
+    // Reading legacy v1 via listReadOnly() returns downgraded remoteShellFlavor='unknown' WITHOUT rewriting v1 or creating .lock!
+    const roRes = await svc.mappings.listReadOnly();
+    assert.equal(roRes.mappings.length, 1);
+    assert.equal(roRes.mappings[0]?.remoteShellFlavor, "unknown");
+    const rawAfterRo = await readFile(v1FilePath, "utf8");
+    assert.equal(rawAfterRo, rawBefore, "listReadOnly() must NOT rewrite legacy v1 mount-mappings.json on disk");
+    const dataDirEntriesAfterRo = await readdir(dataDir);
+    assert.equal(
+      dataDirEntriesAfterRo.some((name) => name.includes(".lock")),
+      false,
+      "listReadOnly() must NOT create .mount-mappings.lock",
+    );
+
+    // Mutating/standard list() still performs v1 -> v2 migration as before!
+    const migrated = await svc.mappings.list();
+    assert.equal(migrated.mappings[0]?.remoteShellFlavor, "unknown");
+    const rawAfterMigrate = JSON.parse(await readFile(v1FilePath, "utf8")) as { version: number };
+    assert.equal(rawAfterMigrate.version, 2);
+
+    // 3. Finding #5: Direct-TCP `remoteAddresses` resolves SMB mount on reveal WITHOUT feeding into `open-ssh-terminal`!
+    await svc.init();
+    const revealRes = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_direct",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/Downloads/File/README.md",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(revealRes.status, "launched", `Expected SMB reveal via remoteAddresses to launch: ${JSON.stringify(revealRes)}`);
+    assert.equal(executed.length, 1);
+
+    const sshRes = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_direct",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/Downloads/File",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(
+      sshRes.status,
+      "unbound",
+      `Direct-TCP remoteAddresses must NOT fabricate SSH destination, got: ${JSON.stringify(sshRes)}`,
+    );
+    assert.equal(executed.length, 1);
+  } finally {
+    await emptySvc.dispose().catch(() => {});
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 4 server hardening: registered auto-mapping endpoint/mountId revalidation, non-SSH mapping skip for SSH terminal, and cold read-only desktopInfo/mountsDiscover RPCs", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r4-server-")));
+  const dataDir = join(root, "data");
+  const mountRoot = join(root, "smb-victel");
+  const targetDir = join(mountRoot, "Downloads", "File");
+  const targetFile = join(targetDir, "README.md");
+  await mkdir(targetDir, { recursive: true });
+  await writeFile(targetFile, "# r4 test\n", "utf8");
+
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  let currentMountId = "smb-old-share-id";
+  let currentMountHost = "192.168.137.12";
+  let currentMountPrefix = "/victel";
+  const executed: ExecCommand[] = [];
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async (cmd) => {
+        executed.push(cmd);
+      },
+    },
+    mountDiscover: async () => [
+      {
+        mountId: currentMountId,
+        liveInstanceId: `live-${currentMountId}`,
+        protocol: "smb",
+        localMountpoint: mountRoot,
+        remoteUri: null,
+        remoteHost: currentMountHost,
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: currentMountPrefix,
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ],
+  });
+
+  try {
+    await svc.init();
+    // Save an auto-generated mapping (`map-auto-*`) for 192.168.137.12 -> mountRoot
+    const list0 = await svc.mappings.list();
+    const saveAuto = await svc.mappings.save(list0.revision, {
+      id: "map-auto-smb123456",
+      desktopHostId: "srv_local_desktop",
+      remoteHostId: "srv_imac_r4",
+      remoteHostLabel: "victel的iMac",
+      remotePrefix: "/Users/victel",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountRoot,
+      protocol: "smb",
+      mountIdentity: "smb-old-share-id",
+      sshHost: "192.168.137.12",
+      sshUser: "victel",
+      sshPort: 22,
+      enabled: true,
+    });
+    assert.equal(saveAuto.status, "saved");
+
+    // 1. Sanity check: matching current endpoint & mountId succeeds!
+    const okReveal = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_r4",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      sshTargetHint: "ssh://victel@192.168.137.12:22",
+      remotePath: "/Users/victel/Downloads/File/README.md",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(okReveal.status, "launched");
+    assert.equal(executed.length, 1);
+
+    // 2. Finding #2: Endpoint changes from 192.168.137.12 to 10.20.30.40:2222 while old SMB share stays mounted!
+    //    - Reveal MUST reject stale map-auto-* and return unbound (NOT open old share!)
+    const replacedReveal = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_r4",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["10.20.30.40"],
+      sshTargetHint: "ssh://victel@10.20.30.40:2222",
+      remotePath: "/Users/victel/Downloads/File/README.md",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(
+      replacedReveal.status,
+      "unbound",
+      `Replaced endpoint must NOT reveal stale map-auto-* share, got: ${JSON.stringify(replacedReveal)}`,
+    );
+    assert.equal(executed.length, 1);
+
+    //    - open-ssh-terminal MUST skip stale map-auto-* (192.168.137.12:22) and launch new sshTargetHint (10.20.30.40:2222)!
+    const replacedSsh = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_imac_r4",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["10.20.30.40"],
+      sshTargetHint: "ssh://victel@10.20.30.40:2222",
+      remotePath: "/Users/victel/Downloads/File",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(replacedSsh.status, "matched");
+    assert.ok(
+      replacedSsh.sshCommandPreview?.includes("10.20.30.40") && replacedSsh.sshCommandPreview?.includes("2222"),
+      `Expected SSH preview for new endpoint 10.20.30.40:2222, got: ${replacedSsh.sshCommandPreview}`,
+    );
+    assert.equal(
+      replacedSsh.sshCommandPreview?.includes("192.168.137.12"),
+      false,
+      `Must NOT keep stale auto-mapping SSH host, got: ${replacedSsh.sshCommandPreview}`,
+    );
+
+    // 3. Finding #3 (server): Same mountpoint remounted to a DIFFERENT share (`mountId` & `/other-share`) on the same server rejects map-auto-*!
+    currentMountId = "smb-remounted-other-share";
+    currentMountHost = "192.168.137.12";
+    currentMountPrefix = "/other-share";
+    const remountedReveal = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_imac_r4",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      sshTargetHint: "ssh://victel@192.168.137.12:22",
+      remotePath: "/Users/victel/Downloads/File/README.md",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(
+      remountedReveal.status,
+      "unbound",
+      `Remounted different share on same mountpoint must reject map-auto-*, got: ${JSON.stringify(remountedReveal)}`,
+    );
+
+    // 4. Finding #4 (server): Explicit SMB mapping WITHOUT sshHost is skipped for open-ssh-terminal so valid sshTargetHint succeeds!
+    const list1 = await svc.mappings.list();
+    const saveSmbNoSsh = await svc.mappings.save(list1.revision, {
+      id: "map-manual-smb-no-ssh",
+      desktopHostId: "srv_local_desktop",
+      remoteHostId: "srv_imac_nossh",
+      remoteHostLabel: "iMac SMB Only",
+      remotePrefix: "/Users/victel",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountRoot,
+      protocol: "smb",
+      mountIdentity: "smb-remounted-other-share",
+      sshHost: null,
+      sshUser: null,
+      sshPort: null,
+      enabled: true,
+    });
+    assert.equal(saveSmbNoSsh.status, "saved");
+    const sshPastSmb = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r4",
+      remoteHostId: "srv_imac_nossh",
+      remoteHostName: "victel的iMac",
+      remoteHomePath: "/Users/victel",
+      sshTargetHint: "ssh://victel@10.20.30.40:2222",
+      remotePath: "/Users/victel/Downloads/File",
+      remoteParentDir: "/Users/victel/Downloads/File",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(sshPastSmb.status, "matched", `Expected open-ssh-terminal to skip SMB mapping without sshHost and use sshTargetHint, got: ${JSON.stringify(sshPastSmb)}`);
+    assert.ok(sshPastSmb.sshCommandPreview?.includes("10.20.30.40"));
+
+    // 5. Finding #6: Cold `desktopInfo({ readOnly: true })` and `mountsDiscover({ forceRefresh: false, readOnly: true })`
+    //    must NOT run service.init(), create dataDir/host-instance-id.json/.lock, or migrate legacy v1 mappings!
+    const prevPluginDataDir = process.env.PASEO_PLUGIN_DATA_DIR;
+    try {
+      const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+      const mockPluginServer = {
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: HostSettingsSchema.parse({}), revision: "r1" }),
+          subscribe: () => () => {},
+        }),
+        handle: (contract: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(contract.name, handler);
+        },
+      };
+
+      const stubPaseoCtx = {
+        paseo: {
+          hosts: {
+            list: async () => ({
+              self: { serverId: "srv_local_desktop", label: "Local Desktop" },
+              hosts: [
+                {
+                  serverId: "srv_direct_no_ssh",
+                  label: "Direct TCP Host",
+                  targetDescription: "ssh://stale@192.168.137.12:22",
+                },
+              ],
+            }),
+          },
+        },
+      };
+
+      const coldMissingDir = join(root, "r4-cold-missing");
+      process.env.PASEO_PLUGIN_DATA_DIR = coldMissingDir;
+      const disposeMissing = contributeServer(mockPluginServer as never);
+      try {
+        const infoHandler = rpcHandlers.get(desktopInfo.name);
+        const mountsHandler = rpcHandlers.get(mountsDiscover.name);
+        assert.ok(infoHandler && mountsHandler);
+        const infoRes = (await infoHandler({ readOnly: true }, stubPaseoCtx)) as {
+          capabilities: { hostInstanceId: string };
+          selfServerId: string | null;
+        };
+        assert.ok(infoRes.capabilities.hostInstanceId.length >= 16);
+        assert.equal(infoRes.selfServerId, "srv_local_desktop");
+        const mountsRes = (await mountsHandler({ forceRefresh: false, readOnly: true }, stubPaseoCtx)) as {
+          mounts: unknown[];
+          capabilities: { hostInstanceId: string };
+        };
+        assert.ok(Array.isArray(mountsRes.mounts));
+        assert.equal(
+          (await readdir(root)).includes("r4-cold-missing"),
+          false,
+          "Cold readOnly desktopInfo/mountsDiscover must NOT create dataDir",
+        );
+      } finally {
+        await disposeMissing();
+      }
+
+      const coldV1Dir = join(root, "r4-cold-v1");
+      const v1Path = join(coldV1Dir, "mount-mappings.json");
+      await writePrivateJsonAtomic(v1Path, {
+        version: 1,
+        counter: 1,
+        revision: "rev-1-legacy",
+        mappings: [
+          {
+            id: "map-v1-cold",
+            desktopHostId: "srv_local_desktop",
+            remoteHostId: "srv_imac_r4",
+            remoteHostLabel: "iMac",
+            remotePrefix: "/Users/victel",
+            remoteFlavor: "posix",
+            remoteShellFlavor: "posix",
+            localPrefix: mountRoot,
+            protocol: "smb",
+            mountIdentity: null,
+            sshHost: null,
+            sshUser: null,
+            sshPort: null,
+            enabled: true,
+          },
+        ],
+      });
+      const v1RawBefore = await readFile(v1Path, "utf8");
+      rpcHandlers.clear();
+      process.env.PASEO_PLUGIN_DATA_DIR = coldV1Dir;
+      const disposeColdV1 = contributeServer(mockPluginServer as never);
+      try {
+        const infoHandler = rpcHandlers.get(desktopInfo.name);
+        const mountsHandler = rpcHandlers.get(mountsDiscover.name);
+        const resolveHandler = rpcHandlers.get(desktopResolve.name);
+        const executeHandler = rpcHandlers.get(desktopExecute.name);
+        assert.ok(infoHandler && mountsHandler && resolveHandler && executeHandler);
+        await infoHandler({ readOnly: true }, stubPaseoCtx);
+        await mountsHandler({ forceRefresh: false, readOnly: true }, stubPaseoCtx);
+        assert.equal(await readFile(v1Path, "utf8"), v1RawBefore, "Cold readOnly desktopInfo/mountsDiscover must NOT migrate legacy v1 mappings");
+        const coldEntries = await readdir(coldV1Dir);
+        assert.equal(
+          coldEntries.some((n) => n.includes("host-instance-id") || n.includes(".lock")),
+          false,
+          `Cold readOnly RPCs must NOT write host-instance-id or lock files, found: ${coldEntries.join(", ")}`,
+        );
+
+        // Round 5 #5: When client sends `sshTargetAuthoritative: true` with no `sshTargetHint` (e.g. directTcp profile),
+        // registered desktop.resolve & desktop.execute MUST NOT fall back to stale `paseo.hosts.list()` SSH target!
+        const authResolve = (await resolveHandler(
+          {
+            mode: "remote_handoff",
+            remoteHostId: "srv_direct_no_ssh",
+            remoteHostName: "Direct TCP Host",
+            remotePath: "/Users/victel/work",
+            remoteParentDir: "/Users/victel/work",
+            remoteFlavor: "posix",
+            sshTargetAuthoritative: true,
+            action: "open-ssh-terminal",
+          },
+          stubPaseoCtx,
+        )) as { status: string };
+        assert.equal(authResolve.status, "unbound", "Authoritative absence of SSH endpoint must suppress paseo.hosts.list() fallback on desktop.resolve");
+        const authExec = (await executeHandler(
+          {
+            mode: "remote_mount",
+            remoteHostId: "srv_direct_no_ssh",
+            remoteHostName: "Direct TCP Host",
+            remotePath: "/Users/victel/work",
+            remoteParentDir: "/Users/victel/work",
+            remoteFlavor: "posix",
+            sshTargetAuthoritative: true,
+            action: "open-ssh-terminal",
+          },
+          stubPaseoCtx,
+        )) as { status: string };
+        assert.equal(authExec.status, "unbound", "Authoritative absence of SSH endpoint must suppress paseo.hosts.list() fallback on desktop.execute");
+      } finally {
+        await disposeColdV1();
+      }
+    } finally {
+      if (prevPluginDataDir === undefined) {
+        delete process.env.PASEO_PLUGIN_DATA_DIR;
+      } else {
+        process.env.PASEO_PLUGIN_DATA_DIR = prevPluginDataDir;
+      }
+    }
+
+    // 6. Round 5 #6 (server): Auto-mapping with `sshUser: null` MUST NOT drop `alice@` when `sshTargetHint` specifies user `alice`!
+    const list2 = await svc.mappings.list();
+    const saveNullUserAuto = await svc.mappings.save(list2.revision, {
+      id: "map-auto-nulluser123",
+      desktopHostId: "srv_local_desktop",
+      remoteHostId: "srv_imac_nulluser",
+      remoteHostLabel: "iMac Null User",
+      remotePrefix: "/Users/alice",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountRoot,
+      protocol: "smb",
+      mountIdentity: "smb-remounted-other-share",
+      sshHost: "10.20.30.40",
+      sshUser: null,
+      sshPort: 2222,
+      enabled: true,
+    });
+    assert.equal(saveNullUserAuto.status, "saved");
+    const sshWithUserHint = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r5",
+      remoteHostId: "srv_imac_nulluser",
+      remoteHostName: "imac-nulluser",
+      remoteHomePath: "/Users/alice",
+      sshTargetHint: "ssh://alice@10.20.30.40:2222",
+      remotePath: "/Users/alice/work",
+      remoteParentDir: "/Users/alice/work",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(sshWithUserHint.status, "matched");
+    assert.ok(
+      sshWithUserHint.sshCommandPreview?.includes("alice@10.20.30.40"),
+      `Expected SSH preview to preserve alice@ user from sshTargetHint, got: ${sshWithUserHint.sshCommandPreview}`,
+    );
+
+    // 7. Round 5 #12 (server): Saved `map-auto-*` mount past the 128-entry UI discovery cap STILL resolves via unbounded verification!
+    const manyDataDir = join(root, "data-many-mounts");
+    const manyExec: ExecCommand[] = [];
+    const manySvc = new FilePortService({
+      dataDir: manyDataDir,
+      resolveWorkspaceDirectory: async () => root,
+      launchEnv: {
+        platform: simPlatform,
+        hasGuiSession: () => true,
+        isExecutableAvailable: async () => true,
+        exec: async (cmd) => {
+          manyExec.push(cmd);
+        },
+      },
+      mountDiscover: async () => {
+        const list: DiscoveredMount[] = [];
+        for (let i = 0; i < 135; i += 1) {
+          list.push({
+            mountId: `dummy-mnt-${i}`,
+            liveInstanceId: `live-dummy-${i}`,
+            protocol: "smb",
+            localMountpoint: join(root, `dummy-mnt-${i}`),
+            remoteUri: null,
+            remoteHost: "10.99.99.99",
+            remoteUser: null,
+            remotePort: null,
+            remotePrefix: `/dummy${i}`,
+            mountRoot: "/",
+            fsType: "smbfs",
+            requiresExplicitMapping: true,
+            supportsPosixCwd: true,
+            note: null,
+          });
+        }
+        list.push({
+          mountId: "smb-past-128-id",
+          liveInstanceId: "live-past-128",
+          protocol: "smb",
+          localMountpoint: mountRoot,
+          remoteUri: null,
+          remoteHost: "192.168.137.12",
+          remoteUser: null,
+          remotePort: null,
+          remotePrefix: "/victel",
+          mountRoot: "/",
+          fsType: "smbfs",
+          requiresExplicitMapping: true,
+          supportsPosixCwd: true,
+          note: null,
+        });
+        return list;
+      },
+    });
+    try {
+      await manySvc.init();
+      const ml0 = await manySvc.mappings.list();
+      const savedMany = await manySvc.mappings.save(ml0.revision, {
+        id: "map-auto-past128cap",
+        desktopHostId: "srv_local_desktop",
+        remoteHostId: "srv_imac_128",
+        remoteHostLabel: "iMac 128+",
+        remotePrefix: "/Users/victel",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+        localPrefix: mountRoot,
+        protocol: "smb",
+        mountIdentity: "smb-past-128-id",
+        sshHost: "192.168.137.12",
+        sshUser: "victel",
+        sshPort: 22,
+        enabled: true,
+      });
+      assert.equal(savedMany.status, "saved");
+      const past128Res = await manySvc.desktopResolver.executeAction({
+        mode: "remote_mount",
+        remoteHostId: "srv_imac_128",
+        remoteHostName: "victel的iMac",
+        remoteHomePath: "/Users/victel",
+        remoteAddresses: ["192.168.137.12"],
+        remotePath: "/Users/victel/Downloads/File/README.md",
+        remoteParentDir: "/Users/victel/Downloads/File",
+        remoteFlavor: "posix",
+        action: "reveal",
+      });
+      assert.equal(
+        past128Res.status,
+        "launched",
+        `Saved map-auto-* mount past 128 UI cap must still verify unbounded, got: ${JSON.stringify(past128Res)}`,
+      );
+      assert.equal(manyExec.length, 1);
+    } finally {
+      await manySvc.dispose().catch(() => {});
+    }
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 6 server regressions: explicit -p 22, SSH corroboration for map-auto SMB, no cross-host SSH mount parameter borrowing, and single-snapshot prefix-first auto-mapping scan", async () => {
+  // 1. Finding #10 (server): buildSshArgv MUST pass `-p 22` for explicit port 22 (preventing ~/.ssh/config port override)
+  const port22Argv = buildSshArgv({
+    host: "10.20.30.40",
+    user: "alice",
+    port: 22,
+    remoteDir: "/srv/app",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "unknown",
+  });
+  assert.deepEqual(port22Argv.argv, ["ssh", "-t", "-p", "22", "alice@10.20.30.40"]);
+  const omitPortArgv = buildSshArgv({
+    host: "10.20.30.40",
+    user: "alice",
+    port: null,
+    remoteDir: "/srv/app",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "unknown",
+  });
+  assert.deepEqual(omitPortArgv.argv, ["ssh", "-t", "alice@10.20.30.40"]);
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r6-server-")));
+  const dataDir = join(root, "data");
+  const mountA = join(root, "mnt-a");
+  const mountB = join(root, "mnt-b");
+  const subFileA = join(mountA, "repo", "main.ts");
+  const subFileB = join(mountB, "repo", "main.ts");
+  await mkdir(join(mountA, "repo"), { recursive: true });
+  await mkdir(join(mountB, "repo"), { recursive: true });
+  await writeFile(subFileA, "export const a = 1;\n");
+  await writeFile(subFileB, "export const b = 2;\n");
+  await writeFile(join(mountB, "main.ts"), "export const bRoot = 2;\n");
+
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  let discoverCalls = 0;
+  let currentMounts: DiscoveredMount[] = [];
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    },
+    mountDiscover: async () => {
+      discoverCalls += 1;
+      return currentMounts;
+    },
+  });
+
+  try {
+    await svc.init();
+
+    // 2. Finding #3 (server): map-auto-* SMB mapping with stale sshHost MUST NOT open SSH terminal when profile switched to directTcp (no SSH hint)
+    currentMounts = [
+      {
+        mountId: "smb-r6-corrob",
+        liveInstanceId: "live-smb-r6",
+        protocol: "smb",
+        localMountpoint: mountA,
+        remoteUri: null,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/victel",
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    let list = await svc.mappings.list();
+    let saved = await svc.mappings.save(list.revision, {
+      id: "map-auto-r6-smb-ssh",
+      desktopHostId: "srv_local_desktop",
+      remoteHostId: "srv_r6_direct",
+      remoteHostLabel: "iMac Direct",
+      remotePrefix: "/Users/victel",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountA,
+      protocol: "smb",
+      mountIdentity: "smb-r6-corrob",
+      sshHost: "imac-direct.local",
+      sshUser: "victel",
+      sshPort: 22,
+      enabled: true,
+    });
+    assert.equal(saved.status, "saved");
+
+    const smbOnlySsh = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r6",
+      remoteHostId: "srv_r6_direct",
+      remoteHostName: "imac-direct.local",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/repo/main.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(
+      smbOnlySsh.status,
+      "unbound",
+      `Live SMB mount MUST NOT corroborate stale map-auto SSH destination without SSH hint, got: ${JSON.stringify(smbOnlySsh)}`,
+    );
+
+    // Adding a matching live SSHFS mount DOES corroborate the SSH destination
+    currentMounts = [
+      ...currentMounts,
+      {
+        mountId: "sshfs-r6-corrob",
+        liveInstanceId: "live-sshfs-r6",
+        protocol: "sshfs",
+        localMountpoint: mountB,
+        remoteUri: null,
+        remoteHost: "imac-direct.local",
+        remoteUser: "victel",
+        remotePort: 22,
+        remotePrefix: "/Users/victel",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    const corroboratedSsh = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r6",
+      remoteHostId: "srv_r6_direct",
+      remoteHostName: "imac-direct.local",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/repo/main.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(corroboratedSsh.status, "matched");
+    assert.ok(corroboratedSsh.sshCommandPreview?.includes("-p 22 victel@imac-direct.local"));
+
+    // 3. Finding #4 (server): SSH fallback MUST NOT borrow user/port from a mount matched only via remoteHostName when hint chooses a different SSH host!
+    currentMounts = [
+      {
+        mountId: "sshfs-other-host",
+        liveInstanceId: "live-sshfs-other",
+        protocol: "sshfs",
+        localMountpoint: mountB,
+        remoteUri: null,
+        remoteHost: "legacy-box.local",
+        remoteUser: "wronguser",
+        remotePort: 2299,
+        remotePrefix: "/home/wronguser",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    const hintDifferentHost = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r6",
+      remoteHostId: "srv_r6_unmapped",
+      remoteHostName: "legacy-box.local",
+      remoteHomePath: "/home/dev",
+      sshTargetHint: "10.20.30.40",
+      remotePath: "/home/dev/app",
+      remoteParentDir: "/home/dev/app",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(hintDifferentHost.status, "matched");
+    assert.ok(
+      hintDifferentHost.sshCommandPreview?.includes("10.20.30.40"),
+      `Expected chosen hint host 10.20.30.40, got: ${hintDifferentHost.sshCommandPreview}`,
+    );
+    assert.equal(
+      hintDifferentHost.sshCommandPreview?.includes("wronguser"),
+      false,
+      `Must NOT borrow user from unrelated mount, got: ${hintDifferentHost.sshCommandPreview}`,
+    );
+    assert.equal(
+      hintDifferentHost.sshCommandPreview?.includes("2299"),
+      false,
+      `Must NOT borrow port from unrelated mount, got: ${hintDifferentHost.sshCommandPreview}`,
+    );
+
+    // 4. Finding #12 (server): Non-matching map-auto-* entries trigger 0 mount scans; multiple matching entries reuse ONE fresh unbounded scan!
+    currentMounts = [
+      {
+        mountId: "smb-r6-a",
+        liveInstanceId: "live-a",
+        protocol: "smb",
+        localMountpoint: mountA,
+        remoteUri: null,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/victel",
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+      {
+        mountId: "smb-r6-b",
+        liveInstanceId: "live-b",
+        protocol: "smb",
+        localMountpoint: mountB,
+        remoteUri: null,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/victel",
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    list = await svc.mappings.list();
+    for (const [id, remotePrefix, localPrefix, mountIdentity] of [
+      ["map-auto-nonmatch-1", "/srv/other-one", mountA, "smb-r6-a"],
+      ["map-auto-nonmatch-2", "/srv/other-two", mountB, "smb-r6-b"],
+      ["map-auto-match-a", "/Users/victel", mountA, "smb-r6-a"],
+      ["map-auto-match-b", "/Users/victel/repo", mountB, "smb-r6-b"],
+    ] as const) {
+      saved = await svc.mappings.save(list.revision, {
+        id,
+        desktopHostId: "srv_local_desktop",
+        remoteHostId: "srv_r6_scan_budget",
+        remoteHostLabel: "iMac Budget",
+        remotePrefix,
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+        localPrefix,
+        protocol: "smb",
+        mountIdentity,
+        sshHost: null,
+        sshUser: null,
+        sshPort: null,
+        enabled: true,
+      });
+      assert.equal(saved.status, "saved");
+      list = { revision: saved.revision, mappings: saved.mappings };
+    }
+
+    discoverCalls = 0;
+    const singleScanRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r6",
+      remoteHostId: "srv_r6_scan_budget",
+      remoteHostName: "imac-budget",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/repo/main.ts",
+      remoteParentDir: "/Users/victel/repo",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(singleScanRes.status, "matched");
+    assert.equal(
+      discoverCalls,
+      1,
+      `Expected ONE fresh unbounded mount scan reused across all matching map-auto-* + verify checks, got ${discoverCalls}`,
+    );
+  } finally {
+    await svc.dispose().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 7 server regressions: atomic replaceMappingIds promotion, SSH mount user/port compatibility, and failed topology scan fails closed", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "fileport-r7-server-")));
+  const dataDir = join(root, "data");
+  const mountDir = join(root, "mnt-r7");
+  const subDir = join(mountDir, "sub");
+  await mkdir(subDir, { recursive: true });
+  await writeFile(join(subDir, "app.ts"), "export const ok = true;\n");
+
+  const simPlatform: NodeJS.Platform = process.platform === "win32" ? "win32" : "darwin";
+  let currentMounts: DiscoveredMount[] = [];
+  let topologyShouldFail = false;
+
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => root,
+    launchEnv: {
+      platform: simPlatform,
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    },
+    mountDiscover: async () => currentMounts,
+    mountTopology: async () => {
+      if (topologyShouldFail) {
+        throw new Error("Simulated /sbin/mount execution failure");
+      }
+      return currentMounts
+        .filter((m) => Boolean(m.localMountpoint))
+        .map((m) => ({
+          mountpoint: m.localMountpoint!,
+          fsType: m.fsType ?? "smbfs",
+          liveInstanceId: m.liveInstanceId,
+        }));
+    },
+  });
+
+  try {
+    await svc.init();
+
+    // 1. Finding #4 (server): Atomic `replaceMappingIds` replaces map-auto-* with a manual ID in ONE revision-checked save; conflict leaves old row untouched!
+    const list0 = await svc.mappings.list();
+    const autoSaved = await svc.mappings.save(list0.revision, {
+      id: "map-auto-r7-orig",
+      desktopHostId: "srv_local_desktop",
+      remoteHostId: "srv_r7_promo",
+      remoteHostLabel: "iMac R7",
+      remotePrefix: "/Users/victel",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountDir,
+      protocol: "smb",
+      mountIdentity: "smb-r7-id",
+      sshHost: null,
+      sshUser: null,
+      sshPort: null,
+      enabled: true,
+    });
+    assert.equal(autoSaved.status, "saved");
+
+    // Stale revision conflict must leave ONLY map-auto-r7-orig intact (zero duplicate rows!)
+    const conflictRes = await svc.mappings.save(
+      "rev-stale-mismatch",
+      {
+        ...autoSaved.mappings[0],
+        id: "map-manual-r7-promoted",
+        localPrefix: subDir,
+      },
+      { replaceMappingIds: ["map-auto-r7-orig"] },
+    );
+    assert.equal(conflictRes.status, "conflict");
+    assert.equal(conflictRes.mappings.length, 1);
+    assert.equal(conflictRes.mappings[0].id, "map-auto-r7-orig");
+
+    // Matching revision atomically swaps map-auto-r7-orig -> map-manual-r7-promoted in ONE revision!
+    const promotedRes = await svc.mappings.save(
+      autoSaved.revision,
+      {
+        ...autoSaved.mappings[0],
+        id: "map-manual-r7-promoted",
+        localPrefix: subDir,
+      },
+      { replaceMappingIds: ["map-auto-r7-orig"] },
+    );
+    assert.equal(promotedRes.status, "saved");
+    assert.equal(promotedRes.mappings.length, 1);
+    assert.equal(promotedRes.mappings[0].id, "map-manual-r7-promoted");
+    assert.equal(promotedRes.mappings[0].localPrefix, subDir);
+
+    // 2. Finding #7 (server): SSH fallback MUST require mount user/port compatibility before borrowing parameters!
+    currentMounts = [
+      {
+        mountId: "sshfs-bob-2299",
+        liveInstanceId: "live-bob",
+        protocol: "sshfs",
+        localMountpoint: mountDir,
+        remoteUri: null,
+        remoteHost: "10.20.30.40",
+        remoteUser: "bob",
+        remotePort: 2299,
+        remotePrefix: "/home/bob",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    // Explicit hint user `alice` (no port) MUST NOT borrow port `2299` from `bob`'s mount on the same host!
+    const userOnlyRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r7_ssh_unmapped",
+      remoteHostName: "dev-r7",
+      remoteHomePath: "/home/alice",
+      sshTargetHint: "ssh://alice@10.20.30.40",
+      remotePath: "/home/alice/app",
+      remoteParentDir: "/home/alice/app",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(userOnlyRes.status, "matched");
+    assert.ok(userOnlyRes.sshCommandPreview?.includes("alice@10.20.30.40"));
+    assert.equal(
+      userOnlyRes.sshCommandPreview?.includes("2299"),
+      false,
+      `Hint with explicit user alice must NOT borrow port 2299 from bob's mount, got: ${userOnlyRes.sshCommandPreview}`,
+    );
+
+    // Explicit hint port `2222` (no user) MUST NOT borrow user `bob` from port `2299` mount!
+    const portOnlyRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r7_ssh_unmapped",
+      remoteHostName: "dev-r7",
+      remoteHomePath: "/home/alice",
+      sshTargetHint: "ssh://10.20.30.40:2222",
+      remotePath: "/home/alice/app",
+      remoteParentDir: "/home/alice/app",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(portOnlyRes.status, "matched");
+    assert.ok(portOnlyRes.sshCommandPreview?.includes("-p 2222 10.20.30.40"));
+    assert.equal(
+      portOnlyRes.sshCommandPreview?.includes("bob"),
+      false,
+      `Hint with explicit port 2222 must NOT borrow user bob from port 2299 mount, got: ${portOnlyRes.sshCommandPreview}`,
+    );
+
+    // Matching user (`alice@10.20.30.40:2222`) DOES allow borrowing port `2222` for hint `ssh://alice@10.20.30.40`!
+    currentMounts = [
+      ...currentMounts,
+      {
+        mountId: "sshfs-alice-2222",
+        liveInstanceId: "live-alice",
+        protocol: "sshfs",
+        localMountpoint: subDir,
+        remoteUri: null,
+        remoteHost: "10.20.30.40",
+        remoteUser: "alice",
+        remotePort: 2222,
+        remotePrefix: "/home/alice",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    const matchedUserRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r7_ssh_unmapped",
+      remoteHostName: "dev-r7",
+      remoteHomePath: "/home/alice",
+      sshTargetHint: "ssh://alice@10.20.30.40",
+      remotePath: "/home/alice/app",
+      remoteParentDir: "/home/alice/app",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(matchedUserRes.status, "matched");
+    assert.ok(
+      matchedUserRes.sshCommandPreview?.includes("-p 2222 alice@10.20.30.40"),
+      `Compatible alice mount should supply port 2222, got: ${matchedUserRes.sshCommandPreview}`,
+    );
+
+    // 3. Finding #8 (server): Failed OS topology scan MUST fail closed (NOT silently skip nested/overmount verification)!
+    currentMounts = [
+      {
+        mountId: "smb-r7-id",
+        liveInstanceId: "live-smb-r7",
+        protocol: "smb",
+        localMountpoint: mountDir,
+        remoteUri: null,
+        remoteHost: "192.168.137.12",
+        remoteUser: null,
+        remotePort: null,
+        remotePrefix: "/victel",
+        mountRoot: "/",
+        fsType: "smbfs",
+        requiresExplicitMapping: true,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    topologyShouldFail = true;
+    const failedTopoRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r7_promo",
+      remoteHostName: "imac-r7",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/app.ts",
+      remoteParentDir: "/Users/victel",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(
+      failedTopoRes.status,
+      "mount_offline",
+      `Failed OS topology scan MUST reject mount-backed authorization, got: ${JSON.stringify(failedTopoRes)}`,
+    );
+
+    // Once topology scan succeeds again, the promoted manual subdirectory mapping launches cleanly!
+    topologyShouldFail = false;
+    const okTopoRes = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r7_promo",
+      remoteHostName: "imac-r7",
+      remoteHomePath: "/Users/victel",
+      remoteAddresses: ["192.168.137.12"],
+      remotePath: "/Users/victel/app.ts",
+      remoteParentDir: "/Users/victel",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(okTopoRes.status, "matched");
+
+    // 4. Round 8 #11 (server): SSH fallback selects ONE compatible endpoint record — NEVER splices user from one mount with port from another!
+    currentMounts = [
+      {
+        mountId: "sshfs-user-only",
+        liveInstanceId: "live-u",
+        protocol: "sshfs",
+        localMountpoint: mountDir,
+        remoteUri: null,
+        remoteHost: "10.44.55.66",
+        remoteUser: "alice",
+        remotePort: null,
+        remotePrefix: "/home/alice",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+      {
+        mountId: "sshfs-port-only",
+        liveInstanceId: "live-p",
+        protocol: "sshfs",
+        localMountpoint: subDir,
+        remoteUri: null,
+        remoteHost: "10.44.55.66",
+        remoteUser: null,
+        remotePort: 2288,
+        remotePrefix: "/srv/shared",
+        mountRoot: "/",
+        fsType: "macfuse",
+        requiresExplicitMapping: false,
+        supportsPosixCwd: true,
+        note: null,
+      },
+    ];
+    const splitMountSsh = await svc.desktopResolver.resolveAction({
+      deviceId: "dev-r7",
+      remoteHostId: "srv_r8_split_ssh",
+      remoteHostName: "split-r8",
+      remoteHomePath: "/home/alice",
+      sshTargetHint: "ssh://10.44.55.66",
+      remotePath: "/home/alice/app",
+      remoteParentDir: "/home/alice/app",
+      remoteFlavor: "posix",
+      action: "open-ssh-terminal",
+    });
+    assert.equal(splitMountSsh.status, "matched");
+    assert.equal(
+      Boolean(splitMountSsh.sshCommandPreview?.includes("alice") || splitMountSsh.sshCommandPreview?.includes("2288")),
+      false,
+      `Separate mount records (alice, null) and (null, 2288) must NOT splice together, got: ${splitMountSsh.sshCommandPreview}`,
+    );
+
+    // 5. Round 8 #12 (server): MountMappingStore.save accepts replacement IDs up to 128 chars!
+    const longAutoId = `map-auto-${"z".repeat(100)}`;
+    const listBeforeLong = await svc.mappings.list();
+    const saveLong = await svc.mappings.save(listBeforeLong.revision, {
+      id: longAutoId,
+      desktopHostId: "local",
+      remoteHostId: "srv_r8_long",
+      remoteHostLabel: "Long R8",
+      remotePrefix: "/srv/long",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: mountDir,
+      protocol: "smb",
+      mountIdentity: "smb-r7-id",
+      sshHost: null,
+      sshUser: null,
+      sshPort: null,
+      enabled: true,
+    });
+    assert.equal(saveLong.status, "saved");
+    const replaceLong = await svc.mappings.save(
+      saveLong.revision,
+      {
+        ...saveLong.mappings.find((m) => m.id === longAutoId)!,
+        id: "map-manual-replaced-long",
+      },
+      { replaceMappingIds: [longAutoId] },
+    );
+    assert.equal(replaceLong.status, "saved");
+    assert.equal(replaceLong.mappings.some((m) => m.id === longAutoId), false);
+    assert.equal(replaceLong.mappings.some((m) => m.id === "map-manual-replaced-long"), true);
   } finally {
     await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });

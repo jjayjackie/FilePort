@@ -36,13 +36,25 @@ import {
   inferMountRemotePrefixes,
   parseSshConfigAliases,
   parseSshTargetHint,
+  resolveFallbackSshEndpoint,
   sanitizeSftpUri,
   type SshConfigAliasEntry,
 } from "../../shared/mount-parsers";
 import type { MountMappingStore } from "./mappings";
-import type { MountDiscoveryService } from "./mounts/index";
+import type { FreshMountTopologySnapshot, MountDiscoveryService } from "./mounts/index";
 
 export { parseSshConfigAliases, parseSshTargetHint, type SshConfigAliasEntry };
+
+function normalizeLocalPrefixForCompare(raw: string): string {
+  const cleaned = raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (/^[a-zA-Z]:$/.test(cleaned)) return `${cleaned.toLowerCase()}/`;
+  if (/^[a-zA-Z]:\//.test(cleaned)) return cleaned.toLowerCase();
+  return cleaned.length > 0 ? cleaned : "/";
+}
+
+function stripMdnsSuffixServer(host: string): string {
+  return host.replace(/\.(local|lan)$/i, "");
+}
 
 const SSH_CONFIG_CACHE_TTL_MS = 30_000;
 let cachedSshAliases: { entries: SshConfigAliasEntry[]; atMs: number } | null = null;
@@ -173,6 +185,7 @@ export class DesktopActionResolver {
       remoteHostId?: string;
       remoteHostName?: string;
       remoteHomePath?: string | null;
+      remoteAddresses?: string[];
       sshTargetHint?: string;
       remotePath?: string;
       remoteParentDir?: string;
@@ -310,14 +323,120 @@ export class DesktopActionResolver {
     const remotePath = input.remotePath;
 
     // Case 2: Remote host -> match explicit enabled mappings first (longest whole-segment prefix).
+    // Match remote prefixes FIRST before scanning mounts, and reuse ONE fresh, unbounded mount+topology
+    // snapshot across all auto-mapping revalidations and subsequent verification checks!
     const { revision: mappingRevision, mappings } = await this.mappingStore.list();
     const enabledForHost = mappings.filter((m) => m.enabled && m.remoteHostId === remoteHostId);
+    const parsedHint = parseSshTargetHint(input.sshTargetHint);
+    const buildHostMatchSets = (aliases: SshConfigAliasEntry[]) => {
+      const sshSeeds: Array<string | null | undefined> = [
+        input.remoteHostName,
+        input.remoteHostName ? stripMdnsSuffixServer(input.remoteHostName) : null,
+        parsedHint?.host,
+      ];
+      const sshSet = expandCandidateSshHosts(sshSeeds, aliases);
+      const mountSeeds: Array<string | null | undefined> = [...sshSeeds];
+      for (const addr of input.remoteAddresses ?? []) {
+        mountSeeds.push(addr, stripMdnsSuffixServer(addr));
+      }
+      const mountSet = expandCandidateSshHosts(mountSeeds, aliases);
+      const hasHost = (set: Set<string>, host: string | null | undefined): boolean => {
+        if (!host) return false;
+        const lower = host.trim().toLowerCase();
+        return set.has(lower) || set.has(stripMdnsSuffixServer(lower));
+      };
+      return { sshSet, mountSet, hasHost };
+    };
+
+    let freshSnapshot: FreshMountTopologySnapshot | null = null;
+    const ensureFreshSnapshot = async (): Promise<FreshMountTopologySnapshot> => {
+      if (!freshSnapshot) {
+        freshSnapshot = await this.discovery.captureFreshSnapshot();
+      }
+      return freshSnapshot;
+    };
+    let preSshAliases: SshConfigAliasEntry[] | null = null;
+    let preMatchSets: ReturnType<typeof buildHostMatchSets> | null = null;
+    let hintHostSet: Set<string> | null = null;
+    const ensureSshMatchContext = async () => {
+      if (!preSshAliases) {
+        preSshAliases = await readLocalSshConfigAliases();
+        preMatchSets = buildHostMatchSets(preSshAliases);
+        hintHostSet = parsedHint ? expandCandidateSshHosts([parsedHint.host], preSshAliases) : null;
+      }
+      return { aliases: preSshAliases, matchSets: preMatchSets!, hintHosts: hintHostSet };
+    };
 
     const matchedMappings: Array<{ mapping: MountMapping; localPath: string; depth: number }> = [];
     for (const mapping of enabledForHost) {
       if (input.preferredMappingId && mapping.id !== input.preferredMappingId) continue;
+      // Check remote prefix FIRST (0ms pure check) before doing any mount or SSH config scans!
       const match = matchRemotePrefix(mapping.remotePrefix, remotePath, input.remoteFlavor, this.localFlavor());
       if (!match.matched) continue;
+
+      if (input.action === "open-ssh-terminal") {
+        // Skip mappings without an SSH destination so verified SSH hints or live SSH mounts can still resolve!
+        if (!mapping.sshHost || !isSafeSshHost(mapping.sshHost)) continue;
+        if (mapping.id.startsWith("map-auto-")) {
+          const { aliases, matchSets, hintHosts } = await ensureSshMatchContext();
+          const hintHostMismatch =
+            hintHosts !== null && !matchSets.hasHost(hintHosts, mapping.sshHost);
+          const hintUserMismatch = Boolean(
+            parsedHint?.user && (mapping.sshUser?.trim() || "") !== parsedHint.user,
+          );
+          const hintPortMismatch =
+            parsedHint?.port !== undefined && (mapping.sshPort ?? 22) !== parsedHint.port;
+          const hostNotCurrent = !matchSets.hasHost(matchSets.sshSet, mapping.sshHost);
+          if (hintHostMismatch || hintUserMismatch || hintPortMismatch || hostNotCurrent) {
+            continue;
+          }
+          // With NO current SSH hint, accept auto-generated SSH destinations ONLY when corroborated by a matching live SSH mount!
+          if (!parsedHint) {
+            const snap = await ensureFreshSnapshot();
+            const mappingHostSet = expandCandidateSshHosts([mapping.sshHost], aliases);
+            const hasCorroboratingSshMount = snap.mounts.some((mnt) => {
+              if (mnt.protocol !== "sshfs" && mnt.protocol !== "sftp" && mnt.protocol !== "fuse-t") {
+                return false;
+              }
+              if (!matchSets.hasHost(mappingHostSet, mnt.remoteHost)) {
+                return false;
+              }
+              if (mnt.remoteUser && mapping.sshUser && mnt.remoteUser.trim() !== mapping.sshUser.trim()) {
+                return false;
+              }
+              if (
+                mnt.remotePort !== null &&
+                mnt.remotePort !== undefined &&
+                (mapping.sshPort ?? 22) !== mnt.remotePort
+              ) {
+                return false;
+              }
+              return true;
+            });
+            if (!hasCorroboratingSshMount) {
+              continue;
+            }
+          }
+        }
+      } else if (mapping.id.startsWith("map-auto-")) {
+        const { matchSets } = await ensureSshMatchContext();
+        const snap = await ensureFreshSnapshot();
+        const liveVerify = await this.discovery.verifyLiveMount(
+          mapping.localPrefix,
+          mapping.mountIdentity,
+          null,
+          { snapshot: snap },
+        );
+        const liveMount = liveVerify.live ? liveVerify.mount : null;
+        if (
+          !liveMount?.localMountpoint ||
+          normalizeLocalPrefixForCompare(liveMount.localMountpoint) !==
+            normalizeLocalPrefixForCompare(mapping.localPrefix) ||
+          !matchSets.hasHost(matchSets.mountSet, liveMount.remoteHost)
+        ) {
+          continue;
+        }
+      }
       const localPath = join(mapping.localPrefix, ...match.relativeSegments);
       matchedMappings.push({ mapping, localPath, depth: match.prefixDepth });
     }
@@ -445,9 +564,10 @@ export class DesktopActionResolver {
         };
       }
 
-      // Verify the effective live OS mount covering the **final chosen.localPath** (catches nested mounts inside localPrefix!).
+      // Verify the effective live OS mount covering the **final chosen.localPath** against a FRESH OS topology scan!
+      const case2Snap = await ensureFreshSnapshot();
       const liveCheck = await this.discovery.verifyLiveMount(chosen.localPath, chosen.mapping.mountIdentity, null, {
-        allowCached: fastDirect,
+        snapshot: case2Snap,
       });
       if (!liveCheck.live || !liveCheck.mount?.localMountpoint) {
         return {
@@ -540,7 +660,7 @@ export class DesktopActionResolver {
         check.canonicalPath,
         chosen.mapping.mountIdentity ?? liveCheck.mount.mountId,
         liveCheck.mount.liveInstanceId ?? null,
-        { allowCached: fastDirect },
+        { snapshot: case2Snap },
       );
       if (!canonicalMountCheck.live || !canonicalMountCheck.mount?.localMountpoint) {
         return {
@@ -586,29 +706,45 @@ export class DesktopActionResolver {
     }
 
     // Case 3: Zero-config automatic mount discovery + ~/.ssh/config alias & home-prefix matching!
-    const { mounts } = await this.discovery.discover(!fastDirect);
-    const parsedHint = parseSshTargetHint(input.sshTargetHint);
-    const sshAliases = await readLocalSshConfigAliases();
-    const candidateHosts = expandCandidateSshHosts([input.remoteHostName, parsedHint?.host], sshAliases);
+    const case3Snap = await ensureFreshSnapshot();
+    const mounts = case3Snap.mounts;
+    const { aliases: sshAliases, matchSets } = await ensureSshMatchContext();
+    const { sshSet: sshCandidateHosts, mountSet: mountCandidateHosts, hasHost } = matchSets;
 
-    // Zero-config SSH terminal fallback when no explicit mapping exists yet: use sshTargetHint or live SSHFS/SFTP mount!
+    // Zero-config SSH terminal fallback when no explicit mapping exists yet: require an actual SSH hint or live SSH mount!
+    // Require compatibility with any explicit hint user/port before borrowing parameters, and prefer exact SSH alias!
     if (input.action === "open-ssh-terminal") {
-      const matchingSshMount = mounts.find(
-        (m) =>
-          (m.protocol === "sshfs" || m.protocol === "sftp" || m.protocol === "fuse-t") &&
-          m.remoteHost &&
-          candidateHosts.has(m.remoteHost.toLowerCase()),
+      const sshMounts = mounts.filter(
+        (m) => m.protocol === "sshfs" || m.protocol === "sftp" || m.protocol === "fuse-t",
       );
-      const sshHost =
-        parsedHint?.host ??
-        matchingSshMount?.remoteHost ??
-        (input.remoteHostName && isSafeSshHost(input.remoteHostName) ? input.remoteHostName : null);
+      const matchingSshMount = parsedHint?.host
+        ? null
+        : (sshMounts.find((m) => hasHost(sshCandidateHosts, m.remoteHost)) ?? null);
+      const sshHost = parsedHint?.host ?? matchingSshMount?.remoteHost ?? null;
       if (sshHost && isSafeSshHost(sshHost)) {
-        const aliasMeta = sshAliases.find(
-          (e) => e.alias.toLowerCase() === sshHost.toLowerCase() || e.hostName?.toLowerCase() === sshHost.toLowerCase(),
-        );
-        const sshUser = parsedHint?.user ?? matchingSshMount?.remoteUser ?? aliasMeta?.user ?? null;
-        const sshPort = parsedHint?.port ?? matchingSshMount?.remotePort ?? aliasMeta?.port ?? null;
+        const chosenHostSet = expandCandidateSshHosts([sshHost], sshAliases);
+        const compatibleMounts = sshMounts.filter((m) => {
+          if (!hasHost(chosenHostSet, m.remoteHost)) return false;
+          if (parsedHint?.user && (!m.remoteUser || m.remoteUser.trim() !== parsedHint.user.trim())) {
+            return false;
+          }
+          if (
+            parsedHint?.port !== undefined &&
+            (m.remotePort === null || m.remotePort === undefined || m.remotePort !== parsedHint.port)
+          ) {
+            return false;
+          }
+          return true;
+        });
+        const fallbackEndpoint = resolveFallbackSshEndpoint({
+          sshHost,
+          hintUser: parsedHint?.user ?? null,
+          hintPort: parsedHint?.port ?? null,
+          sshAliases,
+          compatibleMounts,
+        });
+        const sshUser = fallbackEndpoint.user;
+        const sshPort = fallbackEndpoint.port;
         const remoteDir =
           input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
             ? input.remoteParentDir
@@ -673,9 +809,9 @@ export class DesktopActionResolver {
       depth: number;
     }> = [];
 
-    if (candidateHosts.size > 0 && input.action !== "open-ssh-terminal") {
+    if (mountCandidateHosts.size > 0 && input.action !== "open-ssh-terminal") {
       const hostMounts = mounts.filter(
-        (m) => m.remoteHost && candidateHosts.has(m.remoteHost.toLowerCase()),
+        (m) => m.remoteHost && mountCandidateHosts.has(m.remoteHost.toLowerCase()),
       );
       for (const mount of hostMounts) {
         const inferredCandidates = inferMountRemotePrefixes(mount, {
@@ -684,8 +820,12 @@ export class DesktopActionResolver {
           sshUser: parsedHint?.user ?? mount.remoteUser,
           remoteFlavor: input.remoteFlavor,
         });
+        // Require an exact export match (or home-relative mount with no remotePrefix); never guess a fallback prefix for a mismatched share!
+        const prefixesToTry = inferredCandidates.filter(
+          (cand) => cand.confidence === "exact" || !mount.remotePrefix,
+        );
 
-        for (const cand of inferredCandidates) {
+        for (const cand of prefixesToTry) {
           const match = matchRemotePrefix(cand.remotePrefix, remotePath, input.remoteFlavor, this.localFlavor());
           if (!match.matched) continue;
 
@@ -811,7 +951,7 @@ export class DesktopActionResolver {
           check.canonicalPath,
           chosen.mountId,
           chosen.liveInstanceId,
-          { allowCached: fastDirect },
+          { snapshot: case3Snap },
         );
         if (!liveTargetCheck.live || !liveTargetCheck.mount?.localMountpoint) {
           return {
@@ -905,6 +1045,7 @@ export class DesktopActionResolver {
     remoteHostId?: string;
     remoteHostName?: string;
     remoteHomePath?: string | null;
+    remoteAddresses?: string[];
     sshTargetHint?: string;
     remotePath?: string;
     remoteParentDir?: string;
@@ -925,6 +1066,7 @@ export class DesktopActionResolver {
       remoteHostId: input.remoteHostId,
       remoteHostName: input.remoteHostName,
       remoteHomePath: input.remoteHomePath,
+      remoteAddresses: input.remoteAddresses,
       sshTargetHint: input.sshTargetHint,
       remotePath: input.remotePath,
       remoteParentDir: input.remoteParentDir,

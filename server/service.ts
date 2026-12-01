@@ -27,6 +27,8 @@ import {
   ensurePrivateDir,
   loadOrCreateHostInstanceId,
   migrateLegacyPluginDataIfNeeded,
+  randomCap,
+  readHostInstanceIdReadOnly,
   resolvePluginDataDir,
 } from "./storage";
 import { TransferManager } from "./transfers";
@@ -65,6 +67,7 @@ export class FilePortService {
   private readonly inFlightRpcOps = new Map<string, { promise: Promise<unknown>; ownerWorkspaceRoot?: string }>();
   private initPromise: Promise<void> | null = null;
   private hostInstanceIdPromise: Promise<string> | null = null;
+  private ephemeralHostInstanceId: string | null = null;
 
   constructor(options: FilePortServiceOptions) {
     this.dataDir = resolvePluginDataDir(options.dataDir);
@@ -143,8 +146,7 @@ export class FilePortService {
     };
   }
 
-  async getHostCapabilities(): Promise<HostCapabilities> {
-    const hostInstanceId = await this.getHostInstanceId();
+  private async buildHostCapabilities(hostInstanceId: string): Promise<HostCapabilities> {
     const platform = this.launchEnv.platform;
     const os: HostOs = platform === "darwin" || platform === "linux" || platform === "win32" ? platform : "other";
     const hasGui = this.launchEnv.hasGuiSession();
@@ -164,7 +166,30 @@ export class FilePortService {
         : "No interactive desktop GUI session is available on this host",
       availableTerminals,
       fileManagerLabel,
+      supportedDesktopActions: hasGui
+        ? ["reveal", "open-default", "open-containing-folder", "open-native-terminal", "open-ssh-terminal"]
+        : [],
     };
+  }
+
+  async getHostCapabilities(): Promise<HostCapabilities> {
+    const hostInstanceId = await this.getHostInstanceId();
+    return this.buildHostCapabilities(hostInstanceId);
+  }
+
+  /**
+   * Pure read-only capability query for desktop candidate selection: never creates `dataDir`,
+   * never writes `host-instance-id.json`, and never triggers `service.init()` migrations.
+   */
+  async getHostCapabilitiesReadOnly(): Promise<HostCapabilities> {
+    const existing = await readHostInstanceIdReadOnly(this.dataDir);
+    if (existing) {
+      return this.buildHostCapabilities(existing);
+    }
+    if (!this.ephemeralHostInstanceId) {
+      this.ephemeralHostInstanceId = randomCap();
+    }
+    return this.buildHostCapabilities(this.ephemeralHostInstanceId);
   }
 
   async openSession(workspaceId: string) {

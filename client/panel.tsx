@@ -65,7 +65,12 @@ import {
 import { QuickMountBindModal } from "./connections";
 import { randomUuidClient } from "./crypto";
 import { setSharedCompareSource, setWorkspaceCompareRequest, useSharedCompareSource } from "./editor";
-import { autoMaterializeMountMappings, resolveUnifiedDesktopBridge } from "./local-desktop";
+import {
+  autoMaterializeMountMappings,
+  hasPositiveDesktopLocalitySync,
+  isDesktopTargetLocallyAuthorizedLive,
+  resolveDesktopExecutionTarget,
+} from "./local-desktop";
 import { messages } from "./messages";
 import { executeCrossHostEntryTransfer, StagedClipboardBrowserFile, useTransferQueue } from "./transfers";
 import {
@@ -93,6 +98,7 @@ import {
   findDesktopHostBridgeById,
   getSharedFileClipboard,
   isWebPlatform,
+  listDesktopHostBridges,
   makeTextClipboardUploadItem,
   notifyWorkspaceFsMutated,
   pickLocalFiles,
@@ -668,6 +674,16 @@ export function FilePortPanel({
   const { queue, items: transferItems } = useTransferQueue(host.id);
   const openPaseoTerminal = useOpenPaseoTerminalAtDir(host.id, workspaceId);
   const isMac = useMemo(() => detectClientMacLike(), []);
+  const hostsKey = useMemo(
+    () => hosts.map((h) => `${h.serverId}:${h.status}:${h.label}`).join("|"),
+    [hosts],
+  );
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+  const stableHosts = useMemo(() => {
+    void hostsKey;
+    return hostsRef.current;
+  }, [hostsKey]);
 
   // RPC bindings (100% zero pairing!)
   const callSessionOpen = useRpc(sessionOpen);
@@ -693,6 +709,7 @@ export function FilePortPanel({
   const callClipboardPaste = useRpc(clipboardPaste);
 
   // Primitive device preferences (never depend on fresh useSettings object)
+  const devicePrefsLoading = devicePrefs.status === "loading";
   const prefsReady = devicePrefs.status === "ready";
   const prefShowHidden = prefsReady ? devicePrefs.values.showHiddenFiles : false;
   const prefSortField: SortField = prefsReady ? devicePrefs.values.sortField : "name";
@@ -713,6 +730,8 @@ export function FilePortPanel({
   const [workspaceRoot, setWorkspaceRoot] = useState<RootGrant | null>(null);
   const [roots, setRoots] = useState<RootGrant[]>([]);
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null);
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
   const [currentDir, setCurrentDir] = useState<DirectoryContext | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -896,17 +915,77 @@ export function FilePortPanel({
   const [recentPaths, setRecentPaths] = useState<string[]>([]);
 
   // Inline quick-bind / disambiguation for unmounted, offline, or editable SSH mounts (never switches screens!)
-  const [remoteDesktopBridge, setRemoteDesktopBridge] = useState<RegisteredDesktopHostBridge | null>(null);
-  const [remoteSshHint, setRemoteSshHint] = useState<string | undefined>(undefined);
-  const [quickBindState, setQuickBindState] = useState<{
+  const desktopSelectionKey = `${host.id}::${preferredDesktopHostId}`;
+  const desktopSelectionKeyRef = useRef(desktopSelectionKey);
+  desktopSelectionKeyRef.current = desktopSelectionKey;
+  const preferredDesktopHostIdRef = useRef(preferredDesktopHostId);
+  preferredDesktopHostIdRef.current = preferredDesktopHostId;
+  const [remoteDesktopState, setRemoteDesktopState] = useState<{
     bridge: RegisteredDesktopHostBridge;
+    forHostId: string;
+    forPreferredHostId: string;
+    sshTargetHint?: string;
+    sshTargetAuthoritative?: boolean;
+    remoteAddresses?: string[];
+  } | null>(null);
+  const activeRemoteDesktop = useMemo(() => {
+    if (!remoteDesktopState || devicePrefsLoading) return null;
+    if (
+      remoteDesktopState.forHostId !== host.id ||
+      remoteDesktopState.forPreferredHostId !== preferredDesktopHostId
+    ) {
+      return null;
+    }
+    const cachedId = remoteDesktopState.bridge.hostId ?? remoteDesktopState.bridge.cachedInfo?.selfServerId;
+    if (!cachedId) return null;
+    const summary = stableHosts.find((h) => h.serverId === cachedId);
+    if (!summary || summary.status !== "online") return null;
+    return remoteDesktopState;
+  }, [devicePrefsLoading, host.id, preferredDesktopHostId, remoteDesktopState, stableHosts]);
+  const activeRemoteDesktopRef = useRef(activeRemoteDesktop);
+  activeRemoteDesktopRef.current = activeRemoteDesktop;
+  const remoteDesktopBridge = activeRemoteDesktop?.bridge ?? null;
+  const quickBindInstanceSeqRef = useRef(0);
+  const [quickBindState, setQuickBindState] = useState<{
+    instanceId: number;
+    bridge: RegisteredDesktopHostBridge;
+    forHostId: string;
+    forPreferredHostId: string;
     remotePrefix: string;
+    sshTargetHint?: string;
     pending: PendingDesktopRequest | null;
   } | null>(null);
+  const activeQuickBindState = useMemo(() => {
+    if (!quickBindState || devicePrefsLoading) return null;
+    if (
+      quickBindState.forHostId !== host.id ||
+      quickBindState.forPreferredHostId !== preferredDesktopHostId
+    ) {
+      return null;
+    }
+    const cachedId = quickBindState.bridge.hostId ?? quickBindState.bridge.cachedInfo?.selfServerId;
+    if (!cachedId) return null;
+    const summary = stableHosts.find((h) => h.serverId === cachedId);
+    if (!summary || summary.status !== "online") return null;
+    if (activeRemoteDesktop && activeRemoteDesktop.bridge !== quickBindState.bridge) {
+      return null;
+    }
+    return quickBindState;
+  }, [activeRemoteDesktop, devicePrefsLoading, host.id, preferredDesktopHostId, quickBindState, stableHosts]);
+  const activeQuickBindRef = useRef(activeQuickBindState);
+  activeQuickBindRef.current = activeQuickBindState;
+  useEffect(() => {
+    if (quickBindState && !activeQuickBindState) {
+      setQuickBindState(null);
+    }
+  }, [activeQuickBindState, quickBindState]);
   const [ambiguousDesktop, setAmbiguousDesktop] = useState<{
     candidates: DesktopCandidate[];
     pending: PendingDesktopRequest;
   } | null>(null);
+  useEffect(() => {
+    setAmbiguousDesktop(null);
+  }, [desktopSelectionKey]);
 
   // Recursive search state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2050,61 +2129,153 @@ export function FilePortPanel({
   // Background pre-warm: keep local desktop mount table hot AND auto-materialize mount mappings
   // BEFORE the user ever right-clicks (works both with local plugin AND zero-install over SSH!).
   useEffect(() => {
-    if (!capabilities) return;
+    if (!capabilities || devicePrefsLoading) return;
     let active = true;
+    const expectedSelectionKey = desktopSelectionKey;
     void (async () => {
-      const best = await resolveUnifiedDesktopBridge({
+      const target = await resolveDesktopExecutionTarget({
         currentHostId: host.id,
-        hosts,
+        hosts: stableHosts,
         preferredDesktopHostId,
+        currentHostOs: capabilities.os,
+        currentHostHasGui: capabilities.supportsNativeDesktopOpen,
       });
-      if (!active) return;
-      if (best && !best.isLocalSelf) {
-        setRemoteDesktopBridge(best.bridge);
-        setRemoteSshHint(best.sshTargetHint);
+      if (!active || desktopSelectionKeyRef.current !== expectedSelectionKey) return;
+      if (target.kind === "remote_bridge") {
+        setRemoteDesktopState({
+          bridge: target.bridge,
+          forHostId: host.id,
+          forPreferredHostId: preferredDesktopHostId,
+          sshTargetHint: target.sshTargetHint,
+          sshTargetAuthoritative: target.sshTargetAuthoritative,
+          remoteAddresses: target.remoteAddresses,
+        });
+        const checkAutoMaterializeSync = (): boolean => {
+          if (!active || !mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+            return false;
+          }
+          const bid = target.bridge.hostId ?? target.bridge.cachedInfo?.selfServerId ?? null;
+          if (!bid) return false;
+          const summary = hostsRef.current.find((h) => h.serverId === bid);
+          if (summary && summary.status !== "online") return false;
+          if (target.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen === false) return false;
+          if (
+            !target.bridge.key.startsWith("zero-install:") &&
+            !listDesktopHostBridges().includes(target.bridge)
+          ) {
+            return false;
+          }
+          if (preferredDesktopHostId && preferredDesktopHostId === bid) {
+            return true;
+          }
+          return hasPositiveDesktopLocalitySync(bid, hostsRef.current);
+        };
+        const authorizeAutoMaterializeLive = async (): Promise<boolean> => {
+          if (!active || !mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+            return false;
+          }
+          const bid = target.bridge.hostId ?? target.bridge.cachedInfo?.selfServerId ?? null;
+          if (!bid) return false;
+          const summary = hostsRef.current.find((h) => h.serverId === bid);
+          if (summary && summary.status !== "online") return false;
+          if (target.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen === false) return false;
+          if (
+            !target.bridge.key.startsWith("zero-install:") &&
+            !listDesktopHostBridges().includes(target.bridge)
+          ) {
+            return false;
+          }
+          if (preferredDesktopHostId && preferredDesktopHostId === bid) {
+            return true;
+          }
+          return isDesktopTargetLocallyAuthorizedLive(bid, hostsRef.current);
+        };
         void autoMaterializeMountMappings({
-          bridge: best.bridge,
+          bridge: target.bridge,
           remoteHostId: host.id,
           remoteHostLabel: host.label,
           remoteHomePath: capabilities.homePath,
           workspaceRootPath: workspaceRoot?.displayPath ?? currentDirPathRef.current ?? null,
           sampleRemotePath: currentDirPathRef.current ?? workspaceRoot?.displayPath ?? null,
           remoteHostName: capabilities.hostname,
-          sshTargetHint: best.sshTargetHint,
+          sshTargetHint: target.sshTargetHint,
           remoteFlavor: capabilities.pathFlavor,
+          isStillValid: checkAutoMaterializeSync,
+          authorize: authorizeAutoMaterializeLive,
         }).catch(() => {});
       } else {
-        setRemoteDesktopBridge(null);
-        setRemoteSshHint(undefined);
+        setRemoteDesktopState(null);
+        setQuickBindState(null);
       }
     })();
     return () => {
       active = false;
     };
-  }, [capabilities, host.id, host.label, hosts, preferredDesktopHostId, workspaceRoot?.displayPath]);
+  }, [
+    capabilities,
+    desktopSelectionKey,
+    devicePrefsLoading,
+    host.id,
+    host.label,
+    preferredDesktopHostId,
+    stableHosts,
+    workspaceRoot?.displayPath,
+  ]);
 
   const openConfigureMountModal = useCallback(
     async (targetDirPath?: string) => {
-      const best =
-        remoteDesktopBridge
-          ? { bridge: remoteDesktopBridge, isLocalSelf: false }
-          : await resolveUnifiedDesktopBridge({
-              currentHostId: host.id,
-              hosts,
-              preferredDesktopHostId,
-            });
-      if (best && !best.isLocalSelf) {
-        setRemoteDesktopBridge(best.bridge);
+      if (devicePrefsLoading) {
+        toast.show(t("common.loading"), { variant: "info" });
+        return;
+      }
+      const expectedSelectionKey = desktopSelectionKeyRef.current;
+      // Always re-resolve live execution target on open so transport/locality changes take effect immediately!
+      const target = await resolveDesktopExecutionTarget({
+        currentHostId: host.id,
+        hosts: stableHosts,
+        preferredDesktopHostId,
+        currentHostOs: capabilities?.os ?? null,
+        currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
+      });
+      if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+        return;
+      }
+      if (target.kind === "remote_bridge") {
+        setRemoteDesktopState({
+          bridge: target.bridge,
+          forHostId: host.id,
+          forPreferredHostId: preferredDesktopHostId,
+          sshTargetHint: target.sshTargetHint,
+          sshTargetAuthoritative: target.sshTargetAuthoritative,
+          remoteAddresses: target.remoteAddresses,
+        });
         setQuickBindState({
-          bridge: best.bridge,
+          instanceId: ++quickBindInstanceSeqRef.current,
+          bridge: target.bridge,
+          forHostId: host.id,
+          forPreferredHostId: preferredDesktopHostId,
           remotePrefix: workspaceRoot?.displayPath ?? targetDirPath ?? currentDir?.displayPath ?? "/",
+          sshTargetHint: target.sshTargetHint,
           pending: null,
         });
       } else {
+        setRemoteDesktopState(null);
+        setQuickBindState(null);
         toast.error(t("common.noGuiSession"));
       }
     },
-    [currentDir?.displayPath, host.id, hosts, preferredDesktopHostId, remoteDesktopBridge, t, toast, workspaceRoot?.displayPath],
+    [
+      capabilities?.os,
+      capabilities?.supportsNativeDesktopOpen,
+      currentDir?.displayPath,
+      devicePrefsLoading,
+      host.id,
+      preferredDesktopHostId,
+      stableHosts,
+      t,
+      toast,
+      workspaceRoot?.displayPath,
+    ],
   );
 
   // Zero-pairing, zero-local-plugin 1-click Desktop Action ("Show in File Explorer/Finder", "Open With...", "Open External Terminal")
@@ -2114,6 +2285,11 @@ export function FilePortPanel({
       override?: { preferredMappingId?: string; preferredLocalPath?: string; fallbackSshTried?: boolean },
     ) => {
       if (!sessionId || !currentDir) return;
+      if (devicePrefsLoading) {
+        toast.show(t("common.loading"), { variant: "info" });
+        return;
+      }
+      const expectedSelectionKey = desktopSelectionKeyRef.current;
       const targetCap = req.target ? req.target.id : req.parentCap;
       const targetPath = req.target ? req.target.displayPath : req.parentPath;
       const targetKind: EntryKind = req.target ? (isFolderLikeEntry(req.target) ? "directory" : "file") : "directory";
@@ -2121,32 +2297,35 @@ export function FilePortPanel({
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
 
       try {
-        const best = await resolveUnifiedDesktopBridge({
+        const target = await resolveDesktopExecutionTarget({
           currentHostId: host.id,
-          hosts,
+          hosts: stableHosts,
           preferredDesktopHostId,
+          currentHostOs: capabilities?.os ?? null,
+          currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
         });
-        if (best && !best.isLocalSelf) {
-          setRemoteDesktopBridge(best.bridge);
+        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+          return;
+        }
+        if (target.kind === "remote_bridge") {
+          setRemoteDesktopState({
+            bridge: target.bridge,
+            forHostId: host.id,
+            forPreferredHostId: preferredDesktopHostId,
+            sshTargetHint: target.sshTargetHint,
+            sshTargetAuthoritative: target.sshTargetAuthoritative,
+            remoteAddresses: target.remoteAddresses,
+          });
+        } else {
+          setRemoteDesktopState(null);
+          setQuickBindState(null);
         }
 
         let result;
-        if (!best) {
-          if (capabilities?.supportsNativeDesktopOpen) {
-            result = await callDesktopExecute({
-              mode: "local_workspace",
-              localSession: sessionId,
-              localTargetCap: targetCap,
-              remoteFlavor,
-              action: req.action,
-              preferredMappingId: override?.preferredMappingId,
-              preferredLocalPath: override?.preferredLocalPath,
-            });
-          } else {
-            toast.error(t("common.noGuiSession"));
-            return;
-          }
-        } else if (best.isLocalSelf) {
+        if (target.kind === "none") {
+          toast.error(t("common.noGuiSession"));
+          return;
+        } else if (target.kind === "local_self") {
           result = await callDesktopExecute({
             mode: "local_workspace",
             localSession: sessionId,
@@ -2157,12 +2336,14 @@ export function FilePortPanel({
             preferredLocalPath: override?.preferredLocalPath,
           });
         } else {
-          result = await best.bridge.executeDesktop({
+          result = await target.bridge.executeDesktop({
             mode: "remote_mount",
             remoteHostId: host.id,
             remoteHostName: capabilities?.hostname ?? host.label,
             remoteHomePath: capabilities?.homePath ?? null,
-            sshTargetHint: best.sshTargetHint,
+            sshTargetHint: target.sshTargetHint,
+            sshTargetAuthoritative: target.sshTargetAuthoritative,
+            remoteAddresses: target.remoteAddresses,
             remotePath: targetPath,
             remoteParentDir: dirPath,
             remoteFlavor,
@@ -2171,6 +2352,9 @@ export function FilePortPanel({
             preferredMappingId: override?.preferredMappingId,
             preferredLocalPath: override?.preferredLocalPath,
           });
+        }
+        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+          return;
         }
 
         if (result.status === "launched") {
@@ -2183,8 +2367,7 @@ export function FilePortPanel({
           result.status === "unbound" &&
           req.action === "open-native-terminal" &&
           !override?.fallbackSshTried &&
-          best &&
-          !best.isLocalSelf
+          target.kind === "remote_bridge"
         ) {
           await triggerDesktopAction(
             { ...req, action: "open-ssh-terminal" },
@@ -2198,10 +2381,14 @@ export function FilePortPanel({
           return;
         }
 
+        if (result.status === "unavailable") {
+          toast.error(result.reason ?? t("common.noGuiSession"));
+          return;
+        }
+
         if (
-          (result.status === "unbound" || result.status === "mount_offline" || result.status === "unavailable") &&
-          best &&
-          !best.isLocalSelf
+          (result.status === "unbound" || result.status === "mount_offline") &&
+          target.kind === "remote_bridge"
         ) {
           if (result.status === "mount_offline") {
             toast.error(
@@ -2209,12 +2396,14 @@ export function FilePortPanel({
                 ? t("connections.pathMissingOffline", { path: result.resolvedLocalPath })
                 : t("connections.handoffOffline"),
             );
-          } else if (result.status === "unavailable" && result.reason) {
-            toast.error(result.reason);
           }
           setQuickBindState({
-            bridge: best.bridge,
+            instanceId: ++quickBindInstanceSeqRef.current,
+            bridge: target.bridge,
+            forHostId: host.id,
+            forPreferredHostId: preferredDesktopHostId,
             remotePrefix: workspaceRoot?.displayPath ?? dirPath,
+            sshTargetHint: target.sshTargetHint,
             pending: req,
           });
           return;
@@ -2222,21 +2411,25 @@ export function FilePortPanel({
 
         toast.error(result.reason ?? t("common.noGuiSession"));
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
+        if (mountedRef.current && desktopSelectionKeyRef.current === expectedSelectionKey) {
+          toast.error(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [
       callDesktopExecute,
       capabilities?.homePath,
       capabilities?.hostname,
+      capabilities?.os,
       capabilities?.pathFlavor,
       capabilities?.supportsNativeDesktopOpen,
       currentDir,
+      devicePrefsLoading,
       host.id,
       host.label,
-      hosts,
       preferredDesktopHostId,
       sessionId,
+      stableHosts,
       t,
       toast,
       workspaceRoot?.displayPath,
@@ -2789,14 +2982,89 @@ export function FilePortPanel({
 
       const expectedSession = sessionId;
       const expectedNavGen = navGenRef.current;
-      if (shouldQueryNativeOs) {
+      const expectedDirPath = currentDirPathRef.current;
+      const expectedSelectionKey = desktopSelectionKeyRef.current;
+      const isPasteTargetStillValid = (): boolean =>
+        mountedRef.current &&
+        activeSessionRef.current === expectedSession &&
+        navGenRef.current === expectedNavGen &&
+        currentDirPathRef.current === expectedDirPath &&
+        desktopSelectionKeyRef.current === expectedSelectionKey;
+      const releaseDroppedItems = (items: readonly DroppedUploadItem[]) => {
+        for (const item of items) {
+          if (item.kind === "file" && item.file) {
+            void Promise.resolve(item.file.close?.()).catch(() => {});
+          }
+        }
+      };
+      const isSourceBridgeStillValidSync = (
+        expectedBridge: RegisteredDesktopHostBridge,
+        expectedBridgeId: string | null,
+        initialPanelBridge: RegisteredDesktopHostBridge | null,
+      ): boolean => {
+        if (!isPasteTargetStillValid()) return false;
+        const currentBridgeId = expectedBridge.hostId ?? expectedBridge.cachedInfo?.selfServerId ?? expectedBridgeId;
+        if (expectedBridgeId && currentBridgeId && currentBridgeId !== expectedBridgeId) return false;
+        if (currentBridgeId && currentBridgeId !== host.id) {
+          const summary = hostsRef.current.find((h) => h.serverId === currentBridgeId);
+          if (hostsRef.current.length > 0 && (!summary || summary.status !== "online")) {
+            return false;
+          }
+        }
+        if (expectedBridge.cachedInfo && !expectedBridge.cachedInfo.capabilities.supportsNativeDesktopOpen) {
+          return false;
+        }
+        // Only treat the panel ref as a signal if it CHANGED away from expectedBridge during this paste
+        // (live resolution is authoritative when Auto just switched from a stale cached bridge A to new bridge B!).
+        const currentPanelBridge = activeRemoteDesktopRef.current?.bridge ?? null;
+        if (
+          currentPanelBridge !== null &&
+          currentPanelBridge !== expectedBridge &&
+          currentPanelBridge !== initialPanelBridge
+        ) {
+          return false;
+        }
+        if (!expectedBridge.key.startsWith("zero-install:") && !listDesktopHostBridges().includes(expectedBridge)) {
+          return false;
+        }
+        return true;
+      };
+      const revalidateSourceBridge = async (
+        expectedBridge: RegisteredDesktopHostBridge,
+        expectedBridgeId: string | null,
+        initialPanelBridge: RegisteredDesktopHostBridge | null,
+      ): Promise<boolean> => {
+        if (!isSourceBridgeStillValidSync(expectedBridge, expectedBridgeId, initialPanelBridge)) return false;
+        const latestTarget = await resolveDesktopExecutionTarget({
+          currentHostId: host.id,
+          hosts: hostsRef.current,
+          preferredDesktopHostId: preferredDesktopHostIdRef.current,
+          forceRefresh: false,
+          currentHostOs: capabilities?.os ?? null,
+          currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
+        }).catch(() => null);
+        if (!isSourceBridgeStillValidSync(expectedBridge, expectedBridgeId, initialPanelBridge)) return false;
+        if (!latestTarget || latestTarget.kind !== "remote_bridge") return false;
+        if (latestTarget.bridge !== expectedBridge) return false;
+        const latestId = latestTarget.bridge.hostId ?? latestTarget.bridge.cachedInfo?.selfServerId ?? null;
+        if (expectedBridgeId && latestId && latestId !== expectedBridgeId) return false;
+        return true;
+      };
+
+      if (shouldQueryNativeOs && !devicePrefsLoading) {
         try {
-          const best = await resolveUnifiedDesktopBridge({
+          const initialPanelBridge = activeRemoteDesktopRef.current?.bridge ?? null;
+          const target = await resolveDesktopExecutionTarget({
             currentHostId: host.id,
-            hosts,
+            hosts: stableHosts,
             preferredDesktopHostId,
+            currentHostOs: capabilities?.os ?? null,
+            currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
           });
-          if (!best || best.isLocalSelf) {
+          if (!isPasteTargetStillValid()) {
+            return;
+          }
+          if (target.kind === "local_self") {
             if (capabilities?.supportsNativeDesktopOpen) {
               const res = await callClipboardPaste({
                 session: sessionId,
@@ -2806,6 +3074,9 @@ export function FilePortPanel({
                 allowText: true,
                 op: randomUuidClient(),
               });
+              if (!isPasteTargetStillValid()) {
+                return;
+              }
               if (res.status === "unchanged_internal" && internalClip) {
                 await handlePasteClipboard(targetCap, targetPath);
                 return;
@@ -2823,13 +3094,27 @@ export function FilePortPanel({
                 return;
               }
             }
-          } else if (best.bridge.stageClipboard && best.bridge.workspaceRpc) {
+          } else if (target.kind === "remote_bridge" && target.bridge.stageClipboard && target.bridge.workspaceRpc) {
             // Remote SSH workspace: pull OS clipboard files/folders via verified local desktop bridge
             // and route publication strictly through the remote host's TransferQueue + targetCap!
-            const staged = await best.bridge.stageClipboard({
+            const expectedBridge = target.bridge;
+            const expectedBridgeId = expectedBridge.hostId ?? expectedBridge.cachedInfo?.selfServerId ?? null;
+            const rpc = expectedBridge.workspaceRpc;
+            const staged = await expectedBridge.stageClipboard({
               ignoreIfTextEquals: internalClip?.systemClipboardEcho,
               allowText: !browserPayload,
             });
+            const releaseStagedLeases = () => {
+              for (const item of staged.items) {
+                if (item.transfer) {
+                  void rpc.downloadClose(item.transfer).catch(() => {});
+                }
+              }
+            };
+            if (!(await revalidateSourceBridge(expectedBridge, expectedBridgeId, initialPanelBridge))) {
+              releaseStagedLeases();
+              return;
+            }
             if (staged.status === "unchanged_internal" && internalClip) {
               await handlePasteClipboard(targetCap, targetPath);
               return;
@@ -2838,7 +3123,6 @@ export function FilePortPanel({
               if (staged.skippedCount > 0) {
                 toast.show(t("transfer.droppedSkipped", { count: staged.skippedCount }), { variant: "warning" });
               }
-              const rpc = best.bridge.workspaceRpc;
               const uploadItems: DroppedUploadItem[] = [];
               for (const item of staged.items) {
                 if (item.kind === "directory") {
@@ -2853,6 +3137,10 @@ export function FilePortPanel({
                 }
               }
               if (uploadItems.length > 0) {
+                if (!isSourceBridgeStillValidSync(expectedBridge, expectedBridgeId, initialPanelBridge)) {
+                  releaseDroppedItems(uploadItems);
+                  return;
+                }
                 handleUploadItems(uploadItems, targetCap, targetPath);
                 return;
               }
@@ -2860,11 +3148,17 @@ export function FilePortPanel({
               toast.show(t("transfer.droppedSkipped", { count: staged.skippedCount }), { variant: "warning" });
               return;
             }
-          } else if (best.bridge.readLocalClipboardItems) {
+          } else if (target.kind === "remote_bridge" && target.bridge.readLocalClipboardItems) {
             // Zero-local-plugin SSH desktop bridge: read-only local clipboard staging published strictly via remote TransferQueue + targetCap!
-            const localRead = await best.bridge.readLocalClipboardItems({
+            const expectedBridge = target.bridge;
+            const expectedBridgeId = expectedBridge.hostId ?? expectedBridge.cachedInfo?.selfServerId ?? null;
+            const localRead = await expectedBridge.readLocalClipboardItems({
               ignoreIfTextEquals: internalClip?.systemClipboardEcho,
             });
+            if (!(await revalidateSourceBridge(expectedBridge, expectedBridgeId, initialPanelBridge))) {
+              releaseDroppedItems(localRead.items);
+              return;
+            }
             if (localRead.status === "unchanged_internal" && internalClip) {
               await handlePasteClipboard(targetCap, targetPath);
               return;
@@ -2886,8 +3180,16 @@ export function FilePortPanel({
         }
       }
 
+      if (!isPasteTargetStillValid()) {
+        return;
+      }
+
       // 4. Browser PasteEvent payload or Async Clipboard API (handles Win+V images/screenshots/text/HTML & Web!)
       const effective = browserPayload ?? (await readAsyncSystemClipboard());
+      if (!isPasteTargetStillValid()) {
+        releaseDroppedItems(effective.items);
+        return;
+      }
       if (
         internalClip &&
         effective.items.length === 0 &&
@@ -2915,17 +3217,19 @@ export function FilePortPanel({
     },
     [
       callClipboardPaste,
+      capabilities?.os,
       capabilities?.supportsNativeDesktopOpen,
       clipboard,
       currentDir,
+      devicePrefsLoading,
       entries,
       handlePasteClipboard,
       handleUploadItems,
       host.id,
-      hosts,
       preferredDesktopHostId,
       refreshBranchOrRoot,
       sessionId,
+      stableHosts,
       t,
       toast,
     ],
@@ -3299,6 +3603,21 @@ export function FilePortPanel({
     [visibleNodes],
   );
 
+  const revealLabel = isMac ? t("menu.showInFinder") : t("menu.showInExplorer");
+  const activeDesktopSupportedActions = remoteDesktopBridge
+    ? remoteDesktopBridge.cachedInfo?.capabilities.supportedDesktopActions
+    : capabilities?.supportsNativeDesktopOpen
+      ? capabilities.supportedDesktopActions
+      : undefined;
+  const supportsRevealAction =
+    !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("reveal");
+  const supportsOpenDefaultAction =
+    !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-default");
+  const supportsExternalTerminalAction =
+    !activeDesktopSupportedActions ||
+    activeDesktopSupportedActions.includes("open-native-terminal") ||
+    activeDesktopSupportedActions.includes("open-ssh-terminal");
+
   // Scoped VS Code keyboard shortcuts inside the Explorer tree
   useEffect(() => {
     return attachTreeKeyboardHandler(containerRef.current, {
@@ -3328,15 +3647,17 @@ export function FilePortPanel({
         if (!selectedEntry || !sessionId || isFolderLikeEntry(selectedEntry)) return;
         openFileDirectly(selectedEntry);
       },
-      onRevealInExplorer: () => {
-        if (!currentDir) return;
-        void triggerDesktopAction({
-          target: selectedEntry,
-          action: "reveal",
-          parentPath: selectedParentPath ?? currentDir.displayPath,
-          parentCap: selectedParentCap ?? currentDir.dir,
-        });
-      },
+      onRevealInExplorer: supportsRevealAction
+        ? () => {
+            if (!currentDir || !supportsRevealAction) return;
+            void triggerDesktopAction({
+              target: selectedEntry,
+              action: "reveal",
+              parentPath: selectedParentPath ?? currentDir.displayPath,
+              parentCap: selectedParentCap ?? currentDir.dir,
+            });
+          }
+        : undefined,
       onParent: () => void handleGoUp(),
       onRename: () => {
         if (selectedEntry && currentDir) {
@@ -3424,13 +3745,12 @@ export function FilePortPanel({
     selectedParentCap,
     selectedParentPath,
     sessionId,
+    supportsRevealAction,
     t,
     toast,
     triggerDesktopAction,
     writeClipboard,
   ]);
-
-  const revealLabel = isMac ? t("menu.showInFinder") : t("menu.showInExplorer");
 
   // Build VS Code-style floating context menu items matching the user's screenshot!
   const floatingMenuItems = useMemo<ActionMenuItem[]>(() => {
@@ -3453,18 +3773,20 @@ export function FilePortPanel({
         shortcut: isMac ? "⌘Enter" : "Ctrl+Enter",
         onPress: () => openFileDirectly(target),
       });
-      items.push({
-        id: "open-with",
-        group: "open",
-        label: t("menu.openWith"),
-        onPress: () =>
-          void triggerDesktopAction({
-            target,
-            action: "open-default",
-            parentPath,
-            parentCap,
-          }),
-      });
+      if (supportsOpenDefaultAction) {
+        items.push({
+          id: "open-with",
+          group: "open",
+          label: t("menu.openWith"),
+          onPress: () =>
+            void triggerDesktopAction({
+              target,
+              action: "open-default",
+              parentPath,
+              parentCap,
+            }),
+        });
+      }
     } else if (target && isDir) {
       items.push({
         id: "enter-folder",
@@ -3475,37 +3797,41 @@ export function FilePortPanel({
       });
     }
 
-    items.push({
-      id: "reveal-in-explorer",
-      group: "open",
-      label: revealLabel,
-      shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
-      onPress: () =>
-        void triggerDesktopAction({
-          target,
-          action: "reveal",
-          parentPath,
-          parentCap,
-        }),
-    });
+    if (supportsRevealAction) {
+      items.push({
+        id: "reveal-in-explorer",
+        group: "open",
+        label: revealLabel,
+        shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "reveal",
+            parentPath,
+            parentCap,
+          }),
+      });
+    }
     items.push({
       id: "open-integrated-terminal",
       group: "open",
       label: t("menu.openIntegratedTerminal"),
       onPress: () => void openPaseoTerminal(dirPathForTarget),
     });
-    items.push({
-      id: "open-external-terminal",
-      group: "open",
-      label: t("menu.openExternalTerminal"),
-      onPress: () =>
-        void triggerDesktopAction({
-          target,
-          action: "open-native-terminal",
-          parentPath,
-          parentCap,
-        }),
-    });
+    if (supportsExternalTerminalAction) {
+      items.push({
+        id: "open-external-terminal",
+        group: "open",
+        label: t("menu.openExternalTerminal"),
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "open-native-terminal",
+            parentPath,
+            parentCap,
+          }),
+      });
+    }
     if (remoteDesktopBridge) {
       items.push({
         id: "configure-local-mount",
@@ -3741,6 +4067,9 @@ export function FilePortPanel({
     remoteDesktopBridge,
     revealLabel,
     sessionId,
+    supportsExternalTerminalAction,
+    supportsOpenDefaultAction,
+    supportsRevealAction,
     t,
     toast,
     toggleExpandDir,
@@ -3806,19 +4135,23 @@ export function FilePortPanel({
         disabled: currentDir.mode !== "write",
         onPress: () => void handlePickUpload(true),
       },
-      {
-        id: "tb-reveal",
-        group: "desktop",
-        label: revealLabel,
-        shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
-        onPress: () =>
-          void triggerDesktopAction({
-            target: null,
-            action: "reveal",
-            parentPath: currentDir.displayPath,
-            parentCap: currentDir.dir,
-          }),
-      },
+      ...(supportsRevealAction
+        ? [
+            {
+              id: "tb-reveal",
+              group: "desktop",
+              label: revealLabel,
+              shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
+              onPress: () =>
+                void triggerDesktopAction({
+                  target: null,
+                  action: "reveal",
+                  parentPath: currentDir.displayPath,
+                  parentCap: currentDir.dir,
+                }),
+            },
+          ]
+        : []),
       {
         id: "tb-terminal",
         group: "desktop",
@@ -3860,6 +4193,7 @@ export function FilePortPanel({
     showHidden,
     sortDirection,
     sortField,
+    supportsRevealAction,
     t,
     toggleAutoReveal,
     triggerDesktopAction,
@@ -4722,20 +5056,22 @@ export function FilePortPanel({
                         onPress={() => openFileDirectly(selectedEntry)}
                       />
                     ) : null}
-                    <Button
-                      theme={theme}
-                      label={revealLabel}
-                      icon="FolderSearch"
-                      compact
-                      onPress={() =>
-                        void triggerDesktopAction({
-                          target: selectedEntry,
-                          action: "reveal",
-                          parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
-                          parentCap: selectedParentCap ?? currentDir?.dir ?? "",
-                        })
-                      }
-                    />
+                    {supportsRevealAction ? (
+                      <Button
+                        theme={theme}
+                        label={revealLabel}
+                        icon="FolderSearch"
+                        compact
+                        onPress={() =>
+                          void triggerDesktopAction({
+                            target: selectedEntry,
+                            action: "reveal",
+                            parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                            parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                          })
+                        }
+                      />
+                    ) : null}
                   </View>
                   <Divider theme={theme} />
                   {previewLoading ? (
@@ -5031,19 +5367,133 @@ export function FilePortPanel({
       {/* Inline quick-bind / edit modal for SSH host local mount mappings */}
       <QuickMountBindModal
         theme={theme}
-        open={Boolean(quickBindState)}
-        desktopBridge={quickBindState?.bridge ?? null}
+        open={Boolean(activeQuickBindState)}
+        desktopBridge={activeQuickBindState?.bridge ?? null}
+        modalInstanceId={activeQuickBindState?.instanceId ?? 0}
+        isBridgeValid={
+          activeQuickBindState
+            ? () => {
+                const cur = activeQuickBindRef.current;
+                if (
+                  !cur ||
+                  cur.instanceId !== activeQuickBindState.instanceId ||
+                  cur.bridge !== activeQuickBindState.bridge
+                ) {
+                  return false;
+                }
+                const expectedKey = `${cur.forHostId}::${cur.forPreferredHostId}`;
+                if (desktopSelectionKeyRef.current !== expectedKey) return false;
+                const bid = cur.bridge.hostId ?? cur.bridge.cachedInfo?.selfServerId ?? null;
+                if (!bid) return false;
+                const summary = hostsRef.current.find((h) => h.serverId === bid);
+                if (!summary || summary.status !== "online") return false;
+                if (cur.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen === false) return false;
+                if (
+                  !cur.bridge.key.startsWith("zero-install:") &&
+                  !listDesktopHostBridges().includes(cur.bridge)
+                ) {
+                  return false;
+                }
+                if (cur.forPreferredHostId && cur.forPreferredHostId === bid) {
+                  return true;
+                }
+                return hasPositiveDesktopLocalitySync(bid, hostsRef.current);
+              }
+            : undefined
+        }
+        authorizeBridge={
+          activeQuickBindState
+            ? async () => {
+                const cur = activeQuickBindRef.current;
+                if (
+                  !cur ||
+                  cur.instanceId !== activeQuickBindState.instanceId ||
+                  cur.bridge !== activeQuickBindState.bridge
+                ) {
+                  return false;
+                }
+                const expectedKey = `${cur.forHostId}::${cur.forPreferredHostId}`;
+                if (desktopSelectionKeyRef.current !== expectedKey) return false;
+                const bid = cur.bridge.hostId ?? cur.bridge.cachedInfo?.selfServerId ?? null;
+                if (!bid) return false;
+                const summary = hostsRef.current.find((h) => h.serverId === bid);
+                if (!summary || summary.status !== "online") return false;
+                if (cur.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen === false) return false;
+                if (
+                  !cur.bridge.key.startsWith("zero-install:") &&
+                  !listDesktopHostBridges().includes(cur.bridge)
+                ) {
+                  return false;
+                }
+                if (cur.forPreferredHostId && cur.forPreferredHostId === bid) {
+                  return true;
+                }
+                return isDesktopTargetLocallyAuthorizedLive(bid, hostsRef.current);
+              }
+            : undefined
+        }
+        revalidateBridge={
+          activeQuickBindState
+            ? async () => {
+                const cur = activeQuickBindRef.current;
+                if (
+                  !cur ||
+                  cur.instanceId !== activeQuickBindState.instanceId ||
+                  cur.bridge !== activeQuickBindState.bridge
+                ) {
+                  return false;
+                }
+                const expectedKey = `${cur.forHostId}::${cur.forPreferredHostId}`;
+                if (desktopSelectionKeyRef.current !== expectedKey) return false;
+                const latest = await resolveDesktopExecutionTarget({
+                  currentHostId: cur.forHostId,
+                  hosts: hostsRef.current,
+                  preferredDesktopHostId: cur.forPreferredHostId,
+                  currentHostOs: capabilitiesRef.current?.os ?? null,
+                  currentHostHasGui: capabilitiesRef.current?.supportsNativeDesktopOpen ?? null,
+                }).catch(() => ({ kind: "none" as const }));
+                const stillCur = activeQuickBindRef.current;
+                if (
+                  !mountedRef.current ||
+                  !stillCur ||
+                  stillCur.instanceId !== cur.instanceId ||
+                  stillCur.bridge !== cur.bridge ||
+                  desktopSelectionKeyRef.current !== expectedKey
+                ) {
+                  return false;
+                }
+                if (latest.kind !== "remote_bridge" || latest.bridge !== cur.bridge) {
+                  setQuickBindState(null);
+                  if (latest.kind !== "remote_bridge") {
+                    setRemoteDesktopState(null);
+                  }
+                  toast.error(t("common.noGuiSession"));
+                  return false;
+                }
+                return true;
+              }
+            : undefined
+        }
         remoteHostId={host.id}
         remoteHostLabel={host.label}
-        remotePrefix={quickBindState?.remotePrefix ?? "/"}
+        remotePrefix={activeQuickBindState?.remotePrefix ?? "/"}
         remoteFlavor={capabilities?.pathFlavor ?? "posix"}
         remoteHomePath={capabilities?.homePath ?? null}
         workspaceRootPath={workspaceRoot?.displayPath ?? currentDir?.displayPath ?? null}
         remoteHostName={capabilities?.hostname ?? null}
-        sshTargetHint={remoteSshHint}
-        hasPendingAction={Boolean(quickBindState?.pending)}
-        onBound={() => {
-          const pending = quickBindState?.pending;
+        sshTargetHint={activeQuickBindState?.sshTargetHint ?? activeRemoteDesktop?.sshTargetHint}
+        hasPendingAction={Boolean(activeQuickBindState?.pending)}
+        onBound={(boundInstanceId) => {
+          const cur = activeQuickBindRef.current;
+          if (
+            !cur ||
+            cur.instanceId !== boundInstanceId ||
+            cur.bridge !== activeQuickBindState?.bridge
+          ) {
+            setQuickBindState(null);
+            return;
+          }
+          const pending = cur.pending;
           setQuickBindState(null);
           if (pending) {
             void triggerDesktopAction(pending);

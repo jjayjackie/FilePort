@@ -226,7 +226,7 @@ function parseMacSmbSource(source: string): {
  */
 export function parseDarwinMountOutput(output: string): DiscoveredMount[] {
   const mounts: DiscoveredMount[] = [];
-  const lineRe = /^(.+?)\s+on\s+(\/.+?)\s+\(([^,)]+)/;
+  const lineRe = /^(.+?)\s+on\s+(\/.*?)\s+\(([^,)]+)/;
 
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -316,7 +316,7 @@ export interface DarwinTopologyEntry {
 /** Parses ALL macOS `/sbin/mount` entries (including local APFS/devfs/nullfs/nested mounts). */
 export function parseAllDarwinMountpoints(output: string): DarwinTopologyEntry[] {
   const out: DarwinTopologyEntry[] = [];
-  const lineRe = /^(.+?)\s+on\s+(\/.+?)\s+\(([^,)]+)/;
+  const lineRe = /^(.+?)\s+on\s+(\/.*?)\s+\(([^,)]+)/;
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -613,6 +613,7 @@ export interface LinuxTopologyEntry {
   mountpoint: string;
   fsType: string;
   liveInstanceId?: string;
+  sourceSpec?: string;
 }
 
 /** Parses ALL Linux `/proc/self/mountinfo` entries (including local/bind/tmpfs mounts). */
@@ -627,11 +628,13 @@ export function parseAllLinuxMountpoints(content: string): LinuxTopologyEntry[] 
     const kernelMountId = tokens[0] ?? "";
     const mountpoint = unescapeMountInfoField(tokens[4] ?? "");
     const fsType = unescapeMountInfoField(tokens[sepIdx + 1] ?? "");
+    const sourceSpec = sepIdx + 2 < tokens.length ? unescapeMountInfoField(tokens[sepIdx + 2] ?? "") : "";
     if (!mountpoint || !mountpoint.startsWith("/")) continue;
     out.push({
       mountpoint,
       fsType,
       ...(kernelMountId ? { liveInstanceId: `linux-mnt-${kernelMountId}` } : {}),
+      ...(sourceSpec ? { sourceSpec } : {}),
     });
   }
   return out;
@@ -832,6 +835,58 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
   return mounts;
 }
 
+/** Extracts lowercase `localMountpoint -> remoteUncPath` mappings from Windows SMB/PSDrive JSON and `net use` output. */
+export function extractWindowsShareTargets(smbJson: string, netUseOutput: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const trimmedJson = smbJson.trim();
+  if (trimmedJson) {
+    try {
+      const parsed = JSON.parse(trimmedJson) as unknown;
+      const items: SmbMappingRecord[] = Array.isArray(parsed)
+        ? (parsed as SmbMappingRecord[])
+        : parsed && typeof parsed === "object"
+          ? [parsed as SmbMappingRecord]
+          : [];
+      for (const item of items) {
+        const remotePath = typeof item.RemotePath === "string" ? item.RemotePath.trim() : "";
+        const localPath = typeof item.LocalPath === "string" && item.LocalPath.trim() ? item.LocalPath.trim() : remotePath;
+        if (!remotePath || !localPath) continue;
+        const status = typeof item.Status === "string" ? item.Status.toLowerCase() : "ok";
+        if (status === "unavailable" || status === "disconnected") continue;
+        const mp = /^[a-zA-Z]:$/.test(localPath) ? `${localPath}\\` : localPath;
+        out.set(mp.toLowerCase(), remotePath);
+      }
+    } catch {
+      // Fall through to net use parsing
+    }
+  }
+  for (const rawLine of netUseOutput.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const statusLead = /^(OK|确定|Disconnected|Unavailable|已断开|不可用)\s+(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
+    const blankStatusLead = statusLead ? null : /^(?:([A-Z]:)\s+)?(\\\\.*)$/i.exec(trimmed);
+    if (!statusLead && !blankStatusLead) continue;
+    if (statusLead) {
+      const st = statusLead[1].toLowerCase();
+      if (st !== "ok" && st !== "确定") continue;
+    }
+    const driveRaw = statusLead ? statusLead[2] : blankStatusLead![1];
+    const drive = driveRaw ? `${driveRaw}\\` : null;
+    const remainder = statusLead ? statusLead[3] : blankStatusLead![2];
+    const knownProviderMatch = KNOWN_WINDOWS_NETWORK_PROVIDER_RE.exec(remainder);
+    const remotePath = knownProviderMatch
+      ? knownProviderMatch[1]
+      : remainder.split(/\s{2,}/).length === 1 &&
+          !/\s+(Microsoft Windows Network|WinFsp(?:\.Np)?|Web Client Network)$/i.test(remainder)
+        ? remainder
+        : null;
+    if (!remotePath || !/^\\\\[^\\]+\\[^\\]+/.test(remotePath)) continue;
+    const mp = (drive ?? remotePath).toLowerCase();
+    if (!out.has(mp)) out.set(mp, remotePath);
+  }
+  return out;
+}
+
 // ============================================================================
 // SSH config & target hint parsers
 // ============================================================================
@@ -931,6 +986,118 @@ export function expandCandidateSshHosts(
     }
   }
   return candidateHosts;
+}
+
+/**
+ * Selects a single compatible SSH endpoint record (user + port together, never splicing fields
+ * from separate mounts/aliases) for zero-config SSH terminal fallback.
+ * Precedence:
+ *   1. Exact `~/.ssh/config` Host alias matching `sshHost` (overrides inferred mount defaults).
+ *   2. Single unambiguous compatible live SSH mount record (or a single compatible `HostName` alias
+ *      record that agrees with and strictly encompasses that mount's known fields).
+ *   3. Single unambiguous compatible `HostName` alias record when no informative SSH mount exists.
+ */
+export function resolveFallbackSshEndpoint(input: {
+  sshHost: string;
+  hintUser?: string | null;
+  hintPort?: number | null;
+  sshAliases: readonly SshConfigAliasEntry[];
+  compatibleMounts: ReadonlyArray<{ remoteUser: string | null; remotePort: number | null }>;
+}): { user: string | null; port: number | null } {
+  const explicitUser = input.hintUser?.trim() || null;
+  const explicitPort =
+    typeof input.hintPort === "number" &&
+    Number.isInteger(input.hintPort) &&
+    input.hintPort >= 1 &&
+    input.hintPort <= 65535
+      ? input.hintPort
+      : null;
+  if (explicitUser !== null && explicitPort !== null) {
+    return { user: explicitUser, port: explicitPort };
+  }
+
+  const normalizePort = (p: number | null | undefined): number | null =>
+    typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
+  const normalizeUser = (u: string | null | undefined): string | null => u?.trim() || null;
+  const isAliasCompatible = (user: string | null, port: number | null): boolean => {
+    if (explicitUser !== null && user !== null && user !== explicitUser) return false;
+    if (explicitPort !== null && port !== null && port !== explicitPort) return false;
+    return true;
+  };
+
+  const lowerHost = input.sshHost.trim().toLowerCase();
+
+  // 1. Exact Host alias takes strict precedence over inferred mount/HostName defaults (no splicing with mounts!).
+  const exactAlias = input.sshAliases.find((e) => e.alias.toLowerCase() === lowerHost);
+  if (exactAlias) {
+    const aliasUser = normalizeUser(exactAlias.user);
+    const aliasPort = normalizePort(exactAlias.port);
+    if (!isAliasCompatible(aliasUser, aliasPort)) {
+      return { user: explicitUser, port: explicitPort };
+    }
+    return {
+      user: explicitUser ?? aliasUser,
+      port: explicitPort ?? aliasPort,
+    };
+  }
+
+  // Deduplicate compatible HostName alias records that supply at least one parameter.
+  const hostNameRecords = new Map<string, { user: string | null; port: number | null }>();
+  for (const e of input.sshAliases) {
+    if (e.hostName?.toLowerCase() !== lowerHost) continue;
+    const u = normalizeUser(e.user);
+    const p = normalizePort(e.port);
+    if (!isAliasCompatible(u, p)) continue;
+    if (u === null && p === null) continue;
+    hostNameRecords.set(`${u ?? ""}\0${p ?? ""}`, { user: u, port: p });
+  }
+  const uniqueHostNameRecord = hostNameRecords.size === 1 ? [...hostNameRecords.values()][0] : null;
+
+  // 2. Compatible live SSH mount records evaluated as whole (user, port) endpoint tuples.
+  const mountRecords = new Map<string, { user: string | null; port: number | null }>();
+  for (const m of input.compatibleMounts) {
+    const u = normalizeUser(m.remoteUser);
+    const p = normalizePort(m.remotePort);
+    if (explicitUser !== null && u !== explicitUser) continue;
+    if (explicitPort !== null && p !== explicitPort) continue;
+    if (u === null && p === null) continue;
+    mountRecords.set(`${u ?? ""}\0${p ?? ""}`, { user: u, port: p });
+  }
+  if (mountRecords.size > 1) {
+    // Multiple conflicting/partial mount records: never splice user from one with port from another!
+    return { user: explicitUser, port: explicitPort };
+  }
+  if (mountRecords.size === 1) {
+    const onlyMount = [...mountRecords.values()][0];
+    // If a single compatible HostName alias record itself owns ALL known mount fields AND fills a missing field
+    // (e.g. macOS SSHFS mount has user without port, while the HostName alias owns both user & port), use that ONE record!
+    if (
+      uniqueHostNameRecord &&
+      (onlyMount.user === null || uniqueHostNameRecord.user === onlyMount.user) &&
+      (onlyMount.port === null || uniqueHostNameRecord.port === onlyMount.port) &&
+      ((onlyMount.user === null && uniqueHostNameRecord.user !== null) ||
+        (onlyMount.port === null && uniqueHostNameRecord.port !== null))
+    ) {
+      return {
+        user: explicitUser ?? uniqueHostNameRecord.user,
+        port: explicitPort ?? uniqueHostNameRecord.port,
+      };
+    }
+    return {
+      user: explicitUser ?? onlyMount.user,
+      port: explicitPort ?? onlyMount.port,
+    };
+  }
+
+  // 3. Unique compatible HostName alias record when no informative live SSH mount exists.
+  if (uniqueHostNameRecord) {
+    return {
+      user: explicitUser ?? uniqueHostNameRecord.user,
+      port: explicitPort ?? uniqueHostNameRecord.port,
+    };
+  }
+
+  return { user: explicitUser, port: explicitPort };
 }
 
 export interface MountPrefixInferenceContext {

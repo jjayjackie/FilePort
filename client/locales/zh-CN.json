@@ -207,6 +207,9 @@
     "addMapping": "添加自定义挂载映射",
     "remotePrefix": "远端前缀路径（如 /srv/projects）",
     "localPrefix": "本机挂载路径（如 /Volumes/build）",
+    "sshHost": "SSH 主机（可选）",
+    "sshUser": "SSH 用户名（可选）",
+    "sshPort": "SSH 端口（可选）",
     "saveMapping": "保存映射",
     "updateMapping": "更新映射",
     "editMapping": "编辑",
@@ -234,6 +237,7 @@
     "autoDetectDesktop": "自动检测本机桌面",
     "saveHostId": "保存",
     "loadError": "无法加载设置：{{error}}",
+    "saveError": "无法保存设置。",
     "saved": "设置已保存"
   },
   "dialogs": {

@@ -113,6 +113,15 @@ export const ResourceLimitsSchema = z.strictObject({
 });
 export type ResourceLimits = z.infer<typeof ResourceLimitsSchema>;
 
+export const DesktopActionKindSchema = z.enum([
+  "reveal",
+  "open-default",
+  "open-containing-folder",
+  "open-native-terminal",
+  "open-ssh-terminal",
+]);
+export type DesktopActionKind = z.infer<typeof DesktopActionKindSchema>;
+
 export const HostCapabilitiesSchema = z.strictObject({
   hostInstanceId: CapSchema,
   os: HostOsSchema,
@@ -124,6 +133,7 @@ export const HostCapabilitiesSchema = z.strictObject({
   desktopOpenUnavailableReason: z.string().nullable(),
   availableTerminals: z.array(z.string().min(1).max(64)),
   fileManagerLabel: z.enum(["finder", "explorer", "files", "folder"]),
+  supportedDesktopActions: z.array(DesktopActionKindSchema).optional(),
 });
 export type HostCapabilities = z.infer<typeof HostCapabilitiesSchema>;
 
@@ -284,8 +294,10 @@ export const DiscoveredMountSchema = z.strictObject({
 });
 export type DiscoveredMount = z.infer<typeof DiscoveredMountSchema>;
 
+export const MappingIdSchema = z.string().min(1).max(128);
+
 export const MountMappingSchema = z.strictObject({
-  id: z.string().min(1).max(128),
+  id: MappingIdSchema,
   desktopHostId: z.string().min(1).max(256),
   remoteHostId: z.string().min(1).max(256),
   remoteHostLabel: z.string().min(1).max(256),
@@ -301,15 +313,6 @@ export const MountMappingSchema = z.strictObject({
   enabled: z.boolean(),
 });
 export type MountMapping = z.infer<typeof MountMappingSchema>;
-
-export const DesktopActionKindSchema = z.enum([
-  "reveal",
-  "open-default",
-  "open-containing-folder",
-  "open-native-terminal",
-  "open-ssh-terminal",
-]);
-export type DesktopActionKind = z.infer<typeof DesktopActionKindSchema>;
 
 export const DesktopCandidateSchema = z.strictObject({
   source: z.enum(["mapping", "auto-mount"]),

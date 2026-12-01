@@ -140,6 +140,34 @@ export class MountMappingStore {
     this.mappings = nextMappings;
   }
 
+  /**
+   * Pure read-only lookup for candidate selection: reads v2 or legacy v1 files without creating
+   * directories, acquiring lock files, or writing migrations to disk.
+   */
+  async listReadOnly(): Promise<{ revision: string; mappings: MountMapping[] }> {
+    const raw = await readPrivateJson<unknown>(this.filePath);
+    if (raw === null) {
+      return { revision: "rev-0-empty", mappings: [] };
+    }
+    const parsedV2 = MappingsFileV2Schema.safeParse(raw);
+    if (parsedV2.success) {
+      const revision = parsedV2.data.revision || this.computeRevision(parsedV2.data.counter, parsedV2.data.mappings);
+      return { revision, mappings: [...parsedV2.data.mappings] };
+    }
+    const parsedV1 = MappingsFileLegacyV1Schema.safeParse(raw);
+    if (parsedV1.success) {
+      const downgraded: MountMapping[] = parsedV1.data.mappings.map((m) => ({
+        ...m,
+        remoteShellFlavor: m.remoteShellFlavor === "posix" ? "unknown" : m.remoteShellFlavor,
+      }));
+      return {
+        revision: parsedV1.data.revision || this.computeRevision(parsedV1.data.counter, downgraded),
+        mappings: downgraded,
+      };
+    }
+    throw new Error(`Persisted mount-mappings.json is corrupted: ${parsedV2.error.message}`);
+  }
+
   async list(): Promise<{ revision: string; mappings: MountMapping[] }> {
     await this.ensureLoaded();
     return this.mutex.run("mappings", async () => {
@@ -153,6 +181,7 @@ export class MountMappingStore {
   async save(
     expectedRevision: string,
     inputMapping: MountMapping,
+    options?: { replaceMappingIds?: readonly string[] },
   ): Promise<{
     status: "saved" | "conflict";
     revision: string;
@@ -184,13 +213,13 @@ export class MountMappingStore {
           remotePrefix: normalizePrefixPath(inputMapping.remotePrefix, inputMapping.remoteFlavor),
           localPrefix: normalizePrefixPath(inputMapping.localPrefix, localFlavor),
         };
-        const nextMappings = [...this.mappings];
-        const idx = nextMappings.findIndex((item) => item.id === normalized.id);
-        if (idx >= 0) {
-          nextMappings[idx] = normalized;
-        } else {
-          nextMappings.push(normalized);
-        }
+        const replaceSet = new Set(
+          (options?.replaceMappingIds ?? []).filter((id) => id && id !== normalized.id),
+        );
+        const nextMappings = this.mappings.filter(
+          (item) => item.id !== normalized.id && !replaceSet.has(item.id),
+        );
+        nextMappings.push(normalized);
         await this.commitNextState(nextMappings);
         return {
           status: "saved" as const,

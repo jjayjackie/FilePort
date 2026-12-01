@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { MAX_REPLACE_MAPPING_IDS } from "./frames";
 import {
   Base64PayloadSchema,
   CapSchema,
@@ -12,6 +13,7 @@ import {
   EntrySchema,
   HostCapabilitiesSchema,
   JobStatusSchema,
+  MappingIdSchema,
   MountMappingSchema,
   MutationConflictSchema,
   NameSchema,
@@ -596,7 +598,9 @@ export const opStatus = defineRpc({
 
 export const desktopInfo = defineRpc({
   name: "desktop.info",
-  input: z.strictObject({}),
+  input: z.strictObject({
+    readOnly: z.boolean().optional(),
+  }),
   output: z.strictObject({
     capabilities: HostCapabilitiesSchema,
     selfServerId: z.string().nullable(),
@@ -614,6 +618,7 @@ export const mountsDiscover = defineRpc({
   name: "mounts.discover",
   input: z.strictObject({
     forceRefresh: z.boolean().default(false),
+    readOnly: z.boolean().optional(),
   }),
   output: z.strictObject({
     mounts: z.array(DiscoveredMountSchema),
@@ -624,18 +629,23 @@ export const mountsDiscover = defineRpc({
 
 export const mappingList = defineRpc({
   name: "mapping.list",
-  input: z.strictObject({}),
+  input: z.strictObject({
+    readOnly: z.boolean().optional(),
+  }),
   output: z.strictObject({
     revision: RevSchema,
     mappings: z.array(MountMappingSchema),
   }),
 });
 
+export { MAX_REPLACE_MAPPING_IDS };
+
 export const mappingSave = defineRpc({
   name: "mapping.save",
   input: z.strictObject({
     expectedRevision: RevSchema,
     mapping: MountMappingSchema,
+    replaceMappingIds: z.array(MappingIdSchema).max(MAX_REPLACE_MAPPING_IDS).optional(),
   }),
   output: z.strictObject({
     status: z.enum(["saved", "conflict"]),
@@ -649,7 +659,7 @@ export const mappingRemove = defineRpc({
   name: "mapping.remove",
   input: z.strictObject({
     expectedRevision: RevSchema,
-    mappingId: z.string().min(1).max(128),
+    mappingId: MappingIdSchema,
   }),
   output: z.strictObject({
     status: z.enum(["saved", "conflict"]),
@@ -668,7 +678,9 @@ export const desktopResolve = defineRpc({
     remoteHostId: z.string().min(1).max(256).optional(),
     remoteHostName: z.string().max(255).optional(),
     remoteHomePath: PathStringSchema.nullable().optional(),
+    remoteAddresses: z.array(z.string().max(255)).max(16).optional(),
     sshTargetHint: z.string().max(512).optional(),
+    sshTargetAuthoritative: z.boolean().optional(),
     remotePath: PathStringSchema.optional(),
     remoteParentDir: PathStringSchema.optional(),
     remoteFlavor: PlatformFlavorSchema.default("posix"),
@@ -703,7 +715,9 @@ export const desktopExecute = defineRpc({
     remoteHostId: z.string().min(1).max(256).optional(),
     remoteHostName: z.string().max(255).optional(),
     remoteHomePath: PathStringSchema.nullable().optional(),
+    remoteAddresses: z.array(z.string().max(255)).max(16).optional(),
     sshTargetHint: z.string().max(512).optional(),
+    sshTargetAuthoritative: z.boolean().optional(),
     remotePath: PathStringSchema.optional(),
     remoteParentDir: PathStringSchema.optional(),
     remoteFlavor: PlatformFlavorSchema.default("posix"),

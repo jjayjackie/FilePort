@@ -289,6 +289,8 @@ async function defaultExec(cmd: ExecCommand): Promise<void> {
 }
 
 let cachedDarwinManagerName: string | null | undefined;
+let cachedWinInteractiveSession: { value: boolean | null; atMs: number } | null = null;
+const WIN_INTERACTIVE_ERROR_RETRY_MS = 15_000;
 
 function probeDarwinLaunchctlManagerName(): string | null {
   if (process.platform !== "darwin") return null;
@@ -306,6 +308,48 @@ function probeDarwinLaunchctlManagerName(): string | null {
   return cachedDarwinManagerName;
 }
 
+function probeWindowsInteractiveSession(): boolean | null {
+  if (process.platform !== "win32") return null;
+  if (cachedWinInteractiveSession !== null) {
+    if (
+      cachedWinInteractiveSession.value !== null ||
+      Date.now() - cachedWinInteractiveSession.atMs < WIN_INTERACTIVE_ERROR_RETRY_MS
+    ) {
+      return cachedWinInteractiveSession.value;
+    }
+  }
+  try {
+    const psPath = join(
+      process.env.SystemRoot || "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const out = execFileSync(
+      psPath,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$sid = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 0 }; $ui = try { [Environment]::UserInteractive } catch { $false }; if ($sid -gt 0 -and $ui) { Write-Output '1' } else { Write-Output '0' }",
+      ],
+      {
+        timeout: 4000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      },
+    );
+    const trimmed = out.trim();
+    const parsed = trimmed === "1" ? true : trimmed === "0" ? false : null;
+    cachedWinInteractiveSession = { value: parsed, atMs: Date.now() };
+  } catch {
+    cachedWinInteractiveSession = { value: null, atMs: Date.now() };
+  }
+  return cachedWinInteractiveSession.value;
+}
+
 /**
  * Strictly establishes whether an interactive desktop GUI session exists for the daemon process.
  * Fails closed (`false`) for background LaunchDaemons, SSH-only shells, Windows services, and headless containers!
@@ -314,6 +358,7 @@ export function detectInteractiveGuiSession(
   platform: NodeJS.Platform,
   envVars: NodeJS.ProcessEnv = process.env,
   darwinManagerNameOverride?: string | null,
+  winInteractiveOverride?: boolean | null,
 ): boolean {
   if (platform === "linux") {
     return Boolean(envVars.DISPLAY?.trim() || envVars.WAYLAND_DISPLAY?.trim());
@@ -341,10 +386,18 @@ export function detectInteractiveGuiSession(
   }
   if (platform === "win32") {
     const sessionName = envVars.SESSIONNAME?.trim() ?? "";
-    if (!sessionName) return false;
-    const lower = sessionName.toLowerCase();
-    if (lower === "services") return false;
-    return lower === "console" || lower.startsWith("rdp-tcp#");
+    if (sessionName) {
+      const lower = sessionName.toLowerCase();
+      if (lower === "services") return false;
+      return lower === "console" || lower.startsWith("rdp-tcp#");
+    }
+    const interactive =
+      winInteractiveOverride !== undefined
+        ? winInteractiveOverride
+        : envVars === process.env && process.platform === "win32"
+          ? probeWindowsInteractiveSession()
+          : undefined;
+    return interactive === true;
   }
   return false;
 }
@@ -484,7 +537,8 @@ export function buildSshArgv(input: {
   const sshBin = input.sshExecutable ?? "ssh";
   const argv = [sshBin, "-t"];
   const previewArgv = ["ssh", "-t"];
-  if (input.port && input.port !== 22) {
+  // Pass `-p` for EVERY explicit valid port (including 22) so `~/.ssh/config` cannot override the validated port!
+  if (input.port !== undefined && input.port !== null) {
     argv.push("-p", String(input.port));
     previewArgv.push("-p", String(input.port));
   }

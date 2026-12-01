@@ -50,6 +50,7 @@ import {
   wireEcho,
 } from "./shared/contracts";
 import { HostSettingsSchema, hostSettingsDefinition, type HostSettings } from "./shared/schemas";
+import { parseSshTargetHint } from "./shared/mount-parsers";
 import { FilePortService } from "./server/service";
 
 /**
@@ -309,10 +310,11 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // Zero-pairing desktop host info, mount discovery, optional mappings, and direct 1-click OS launchers
-  server.handle(desktopInfo, async (_input, { paseo }) => {
-    await ensureReady();
-    const capabilities = await service.getHostCapabilities();
-    const dir = await paseo.hosts?.list?.().catch(() => null);
+  server.handle(desktopInfo, async (input, { paseo }) => {
+    const capabilities = input.readOnly
+      ? await service.getHostCapabilitiesReadOnly()
+      : (await ensureReady(), await service.getHostCapabilities());
+    const dir = await paseo?.hosts?.list?.().catch(() => null);
     const selfServerId = dir?.self?.serverId ?? null;
     const connectedHosts = (dir?.hosts ?? [])
       .filter((h): h is typeof h & { serverId: string } => typeof h.serverId === "string" && h.serverId.length > 0)
@@ -324,19 +326,23 @@ export default function contribute(server: PluginServerContext) {
     return { capabilities, selfServerId, connectedHosts };
   });
 
-  server.handle(mountsDiscover, async ({ forceRefresh }) => {
-    await ensureReady();
+  server.handle(mountsDiscover, async ({ forceRefresh, readOnly }) => {
+    const capabilities = readOnly
+      ? await service.getHostCapabilitiesReadOnly()
+      : (await ensureReady(), await service.getHostCapabilities());
     const result = await service.mountDiscovery.discover(forceRefresh);
-    const capabilities = await service.getHostCapabilities();
     return { ...result, capabilities };
   });
-  server.handle(mappingList, async () => {
+  server.handle(mappingList, async (input) => {
+    if (input.readOnly) {
+      return service.mappings.listReadOnly();
+    }
     await ensureReady();
     return service.mappings.list();
   });
-  server.handle(mappingSave, async ({ expectedRevision, mapping }) => {
+  server.handle(mappingSave, async ({ expectedRevision, mapping, replaceMappingIds }) => {
     await ensureReady();
-    return service.mappings.save(expectedRevision, mapping);
+    return service.mappings.save(expectedRevision, mapping, { replaceMappingIds });
   });
   server.handle(mappingRemove, async ({ expectedRevision, mappingId }) => {
     await ensureReady();
@@ -344,11 +350,13 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(desktopResolve, async (input, { paseo }) => {
     await ensureReady();
-    let sshTargetHint = input.sshTargetHint;
-    if (!sshTargetHint && input.remoteHostId) {
-      const dir = await paseo.hosts?.list?.().catch(() => null);
+    let sshTargetHint = parseSshTargetHint(input.sshTargetHint) ? input.sshTargetHint : undefined;
+    if (!sshTargetHint && !input.sshTargetAuthoritative && input.remoteHostId) {
+      const dir = await paseo?.hosts?.list?.().catch(() => null);
       const matched = dir?.hosts?.find((h) => h.serverId === input.remoteHostId);
-      if (matched?.targetDescription) sshTargetHint = matched.targetDescription;
+      if (matched?.targetDescription && parseSshTargetHint(matched.targetDescription)) {
+        sshTargetHint = matched.targetDescription;
+      }
     }
     return service.desktopResolver.resolveAction({
       mode: input.mode,
@@ -357,6 +365,7 @@ export default function contribute(server: PluginServerContext) {
       remoteHostId: input.remoteHostId,
       remoteHostName: input.remoteHostName,
       remoteHomePath: input.remoteHomePath,
+      remoteAddresses: input.remoteAddresses,
       sshTargetHint,
       remotePath: input.remotePath,
       remoteParentDir: input.remoteParentDir,
@@ -376,11 +385,13 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(desktopExecute, async (input, { paseo }) => {
     await ensureReady();
-    let sshTargetHint = input.sshTargetHint;
-    if (!sshTargetHint && input.remoteHostId) {
-      const dir = await paseo.hosts?.list?.().catch(() => null);
+    let sshTargetHint = parseSshTargetHint(input.sshTargetHint) ? input.sshTargetHint : undefined;
+    if (!sshTargetHint && !input.sshTargetAuthoritative && input.remoteHostId) {
+      const dir = await paseo?.hosts?.list?.().catch(() => null);
       const matched = dir?.hosts?.find((h) => h.serverId === input.remoteHostId);
-      if (matched?.targetDescription) sshTargetHint = matched.targetDescription;
+      if (matched?.targetDescription && parseSshTargetHint(matched.targetDescription)) {
+        sshTargetHint = matched.targetDescription;
+      }
     }
     return service.desktopResolver.executeAction({
       mode: input.mode,
@@ -389,6 +400,7 @@ export default function contribute(server: PluginServerContext) {
       remoteHostId: input.remoteHostId,
       remoteHostName: input.remoteHostName,
       remoteHomePath: input.remoteHomePath,
+      remoteAddresses: input.remoteAddresses,
       sshTargetHint,
       remotePath: input.remotePath,
       remoteParentDir: input.remoteParentDir,
