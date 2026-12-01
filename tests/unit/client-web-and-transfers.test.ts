@@ -10718,8 +10718,8 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     //   a) Windows UNC prefix `\\fileserver\share\work` MUST save as `remoteFlavor: "win32"`!
     //   b) POSIX prefix `/srv/work` on Unknown Host S6 MUST save as `remoteFlavor: "posix"` (stale win32 flavor reset)!
     const tree4 = await renderSettleR6(() => SettingsCompR6(sPropsR6));
-    const knownWinPill = findNodesR6(tree4, (n) => n.props.label === "Known Win S6")[0];
-    const unknownPill = findNodesR6(tree4, (n) => n.props.label === "Unknown Host S6")[0];
+    const knownWinPill = findNodesR6(tree4, (n) => n.props.label === "Known Win S6").at(-1);
+    const unknownPill = findNodesR6(tree4, (n) => n.props.label === "Unknown Host S6").at(-1);
     assert.ok(knownWinPill && unknownPill);
     (knownWinPill.props.onPress as () => void)();
     await renderSettleR6(() => SettingsCompR6(sPropsR6));
@@ -10742,8 +10742,9 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     );
 
     const tree7 = await renderSettleR6(() => SettingsCompR6(sPropsR6));
-    const knownWinPill7 = findNodesR6(tree7, (n) => n.props.label === "Known Win S6")[0];
-    const unknownPill7 = findNodesR6(tree7, (n) => n.props.label === "Unknown Host S6")[0];
+    const knownWinPill7 = findNodesR6(tree7, (n) => n.props.label === "Known Win S6").at(-1);
+    const unknownPill7 = findNodesR6(tree7, (n) => n.props.label === "Unknown Host S6").at(-1);
+    assert.ok(knownWinPill7 && unknownPill7);
     (knownWinPill7.props.onPress as () => void)();
     await renderSettleR6(() => SettingsCompR6(sPropsR6));
     (unknownPill7.props.onPress as () => void)();

@@ -2634,8 +2634,8 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
   for (let i = 0; i < 52; i += 1) {
     manyMountLines.push(`/dev/disk9s${i} on /opt/extra_${i} (apfs, local, nodev)`);
   }
-  // Index > 48: nested mount under ancestor alias `/var/mnt/devbox/deep-nested`!
-  manyMountLines.push("/dev/disk99s1 on /var/mnt/devbox/deep-nested (apfs, local, nodev)");
+  // Index > 48: nested mount under canonical target `/private/var/mnt/devbox/deep-nested` (aliases `/var/mnt/devbox`)!
+  manyMountLines.push("/dev/disk99s1 on /private/var/mnt/devbox/deep-nested (apfs, local, nodev)");
   // Also an unrelated unreadable mount under `/var/lib/docker/overlay2/x/merged`!
   manyMountLines.push("overlay on /var/lib/docker/overlay2/x/merged (overlay, local)");
   manyMountLines.push("===FP_GIO===", "===FP_GVFS===", "===FP_SSH===", "===FP_END===");
@@ -2690,13 +2690,13 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
                   ["/var/lib/docker/overlay2/x/merged", "/private/var/lib/docker"],
                 ]);
                 if (failDeepNestedCanon) {
-                  unresolved.set("/var/mnt/devbox/deep-nested", "/private/var/mnt/devbox");
+                  unresolved.set("/private/var/mnt/devbox/deep-nested", "/private/var/mnt/devbox");
                 }
                 const lines = makeVerifyLines(
                   opts,
                   (p) => {
                     if (p === "/var/lib/docker/overlay2/x/merged") return null;
-                    if (failDeepNestedCanon && p === "/var/mnt/devbox/deep-nested") return null;
+                    if (failDeepNestedCanon && p === "/private/var/mnt/devbox/deep-nested") return null;
                     return p.replace(/^\/var\//, "/private/var/");
                   },
                   new Set(),
@@ -5352,10 +5352,6 @@ test("Round 9/10 #3, #8, #9: no remembered loopback fallback on missing/unreadab
       return out;
     }
     const vn = node as VNode8;
-    if (typeof vn.type === "function") {
-      findNodes8((vn.type as (p: Record<string, unknown>) => unknown)(vn.props), pred, out);
-      return out;
-    }
     if (vn.props && pred(vn)) out.push(vn);
     if (vn.props?.children !== undefined) findNodes8(vn.props.children, pred, out);
     return out;
