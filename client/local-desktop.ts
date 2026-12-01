@@ -5971,10 +5971,14 @@ async function refreshRegisteredBridgeFresh(
       bridge.cachedInfo = info;
       registeredBridgeInvalidated.delete(bridge);
       registeredBridgeInvalidatedAt.delete(bridge);
+      const now = Date.now();
       const refreshedAt =
-        bridge.cachedInfoRefreshedAt && bridge.cachedInfoRefreshedAt > 0
+        bridge.cachedInfoRefreshedAt &&
+        bridge.cachedInfoRefreshedAt > lastRefreshed &&
+        now - bridge.cachedInfoRefreshedAt < HOST_CACHE_TTL_MS
           ? bridge.cachedInfoRefreshedAt
-          : Date.now();
+          : now;
+      bridge.cachedInfoRefreshedAt = refreshedAt;
       registeredBridgeRefreshedAt.set(bridge, refreshedAt);
       return { info, fresh: true };
     }
