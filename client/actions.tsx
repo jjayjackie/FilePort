@@ -311,14 +311,16 @@ export function installFocusRetryCancelGuard(
   onCancel: () => void,
   target?: MinimalEventTarget | null,
 ): () => void {
+  const globalWin =
+    typeof globalThis !== "undefined" ? (globalThis as { window?: unknown }).window : undefined;
   const eventTarget: MinimalEventTarget | null =
     target !== undefined
       ? target
-      : typeof globalThis !== "undefined" &&
-          typeof (globalThis as { window?: unknown }).window === "object" &&
-          (globalThis as { window?: MinimalEventTarget | null }).window &&
-          typeof (globalThis as { window?: MinimalEventTarget }).window?.addEventListener === "function"
-        ? (globalThis as { window: MinimalEventTarget }).window
+      : globalWin &&
+          typeof globalWin === "object" &&
+          typeof (globalWin as Partial<MinimalEventTarget>).addEventListener === "function" &&
+          typeof (globalWin as Partial<MinimalEventTarget>).removeEventListener === "function"
+        ? (globalWin as MinimalEventTarget)
         : null;
   if (!eventTarget) {
     return () => undefined;
