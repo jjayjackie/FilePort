@@ -1030,6 +1030,18 @@ test("Round 7 #2 & #7 (client): daemon canonical path resolution rejects symlink
                 };
               }
               const lReq = extractVerifiedLaunchReq(opts);
+              if (lReq?.mode === "win-inline") {
+                const blockedJunc = lReq.lexicalTarget.toLowerCase().includes("junc_escape");
+                if (!blockedJunc) winSpawns.push(opts);
+                return {
+                  id: "launch-wj",
+                  capture: async () => ({
+                    lines: blockedJunc ? ["===FP_LAUNCH_BLOCKED=REPARSE_POINT==="] : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               if (lReq?.mode === "win-stdin") {
                 let sBuf = "";
                 let sDone = false;
@@ -5130,7 +5142,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
           lexicalMountpoint: mntDir,
           expectedCanonicalMountpoint: canonMnt,
         },
-        env.localDesktop.MAX_WIN_VERIFY_CMDLINE_CHARS,
+        5_000,
       );
       assert.equal(forcedStdinCmd.mode, "stdin");
       assert.ok(forcedStdinCmd.stdinInput && forcedStdinCmd.stdinInput.endsWith("GO\n"));

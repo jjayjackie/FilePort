@@ -162,6 +162,7 @@ function extractVerifiedLaunchDetails(opts: { command?: string; args?: string[] 
   expectedCanonicalPrefix: string;
   lexicalMountpoint: string;
   expectedCanonicalMountpoint: string;
+  expectedMountSource?: string;
 } | null {
   const args = opts.args ?? [];
   if (opts.command === "/bin/sh" && args.length >= 13 && args[2] === "fp-launch") {
@@ -205,6 +206,7 @@ function extractVerifiedLaunchDetails(opts: { command?: string; args?: string[] 
       ep?: string;
       lm?: string;
       em?: string;
+      es?: string;
       act?: string;
       dir?: boolean;
     };
@@ -218,6 +220,7 @@ function extractVerifiedLaunchDetails(opts: { command?: string; args?: string[] 
       expectedCanonicalPrefix: parsed.ep ?? "",
       lexicalMountpoint: parsed.lm ?? "",
       expectedCanonicalMountpoint: parsed.em ?? "",
+      expectedMountSource: parsed.es ?? "",
     };
   }
   return null;
@@ -2026,6 +2029,20 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
             const isProbe = opts.name === "FilePort Probe";
             if (!isProbe) {
               verifyCount += 1;
+              if (!isMockWindowsStdinLaunch(opts)) {
+                const parsed = extractVerifiedLaunchDetails(opts);
+                const blockedDirect = !(parsed?.lexicalTarget ?? "").toLowerCase().startsWith("z:\\valid_mount");
+                return {
+                  id: `term-sync-${winCalls.length}`,
+                  capture: async () => ({
+                    lines: blockedDirect
+                      ? ["===FP_LAUNCH_BLOCKED=TARGET_MISSING==="]
+                      : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               let stdinBuf = "";
               let done = false;
               let blocked = false;
@@ -7658,6 +7675,20 @@ test("Round 4 client hardening: positive locality in all auto tiers, mountIdenti
                 };
               }
               zeroSpawns.push(opts);
+              if (!isMockWindowsStdinLaunch(opts)) {
+                const parsed = extractVerifiedLaunchDetails(opts) as { expectedMountSource?: string } | null;
+                const expectedShare = parsed?.expectedMountSource ?? "";
+                const liveShare = `\\\\192.168.137.12\\${smbShareName}`;
+                const shareMismatch = Boolean(expectedShare && expectedShare.toLowerCase() !== liveShare.toLowerCase());
+                return {
+                  id: "term-z4-action",
+                  capture: async () => ({
+                    lines: shareMismatch ? ["===FP_LAUNCH_BLOCKED=MOUNT_SHARE==="] : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               if (isMockWindowsStdinLaunch(opts)) {
                 let stdinBuf = "";
                 let done = false;
