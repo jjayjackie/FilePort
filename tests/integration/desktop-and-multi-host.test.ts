@@ -406,7 +406,15 @@ test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH m
       terminalId: simulatedPlatform === "win32" ? "wt" : "Terminal",
     });
     if (simulatedPlatform === "win32") {
-      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\wt\.exe$/i);
+      const lastWinSshCmd = executedCommands.at(-1);
+      assert.match(lastWinSshCmd?.command ?? "", /^[a-zA-Z]:\\.*\\powershell\.exe$/i);
+      const decodedWinSshPs = Buffer.from(lastWinSshCmd?.args[3] ?? "", "base64").toString("utf16le");
+      const lastWtMatch = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedWinSshPs);
+      assert.match(
+        lastWtMatch ? Buffer.from(lastWtMatch[1], "base64").toString("utf8") : "",
+        /^[a-zA-Z]:\\.*\\wt\.exe$/i,
+      );
+      assert.ok(decodedWinSshPs.includes("NamedPipeServerStream"));
     } else {
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/osascript");
     }
