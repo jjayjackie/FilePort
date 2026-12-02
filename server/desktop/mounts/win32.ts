@@ -354,15 +354,16 @@ export async function verifySingleWindowsMountLive(
 
   // Prefer the lossless UTF-8 PowerShell (`WNetGetConnectionW` / `Get-PSDrive`) UNC identity whenever available.
   // Fall back to `net use` UNC ONLY when PowerShell didn't supply RemotePath and both expected & observed paths are clean ASCII.
+  const hasNonAscii = (s: string): boolean => Array.from(s).some((ch) => ch.charCodeAt(0) > 0x7f);
   const hasNonAsciiExpected =
-    /[^\x00-\x7f]/.test(mount.windowsUncSource ?? "") ||
-    /[^\x00-\x7f]/.test(mount.remotePrefix ?? "") ||
-    /[^\x00-\x7f]/.test(mount.remoteHost ?? "");
+    hasNonAscii(mount.windowsUncSource ?? "") ||
+    hasNonAscii(mount.remotePrefix ?? "") ||
+    hasNonAscii(mount.remoteHost ?? "");
   const liveRemote =
     psRemote ??
     (psNetUseText !== null && netRemote && !/[?\ufffd]/.test(netRemote)
       ? netRemote
-      : !psParsed && netRemote && !hasNonAsciiExpected && !/[?\ufffd]/.test(netRemote) && !/[^\x00-\x7f]/.test(netRemote)
+      : !psParsed && netRemote && !hasNonAsciiExpected && !/[?\ufffd]/.test(netRemote) && !hasNonAscii(netRemote)
         ? netRemote
         : null);
 
