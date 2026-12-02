@@ -405,6 +405,7 @@ export class FilePortService {
   private termStartupSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private termStartupSweepAtMs = 0;
   private staleTermStatusSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private postInitSweepAtMs = 0;
   private readonly untrackedStatusFirstSeen = new Map<string, number>();
   private disposed = false;
 
@@ -414,11 +415,16 @@ export class FilePortService {
       clearTimeout(this.staleTermStatusSweepTimer);
       this.staleTermStatusSweepTimer = null;
     }
+    const now = Date.now();
+    if (schedulePostInitFollowUp) {
+      this.postInitSweepAtMs = Math.max(this.postInitSweepAtMs, now + TERM_STARTUP_STALE_SWEEP_AGE_MS);
+    } else if (this.postInitSweepAtMs > 0 && now >= this.postInitSweepAtMs) {
+      this.postInitSweepAtMs = 0;
+    }
     const statusDir = join(this.dataDir, "term-status");
     const dirSt = await lstat(statusDir).catch(() => null);
     let earliestFollowUp = Number.POSITIVE_INFINITY;
     if (dirSt && !dirSt.isSymbolicLink() && dirSt.isDirectory()) {
-      const now = Date.now();
       const trackedPaths = new Set<string>();
       for (const entry of this.pendingTermStartups.values()) {
         trackedPaths.add(entry.statusPath);
@@ -459,10 +465,10 @@ export class FilePortService {
     } else {
       this.untrackedStatusFirstSeen.clear();
     }
-    if (schedulePostInitFollowUp && !Number.isFinite(earliestFollowUp)) {
-      // Schedule one post-init sweep so a wrapper paused across a reload that writes after an
-      // empty startup scan is still discovered and cleaned up without waiting for another restart.
-      earliestFollowUp = Date.now() + TERM_STARTUP_STALE_SWEEP_AGE_MS;
+    if (this.postInitSweepAtMs > 0 && this.postInitSweepAtMs < earliestFollowUp) {
+      // Retain the post-init sweep horizon even if an almost-stale file triggers an earlier sweep,
+      // ensuring a pre-reload wrapper writing shortly after init() is still discovered and cleaned up!
+      earliestFollowUp = this.postInitSweepAtMs;
     }
     if (Number.isFinite(earliestFollowUp) && !this.disposed && !this.staleTermStatusSweepTimer) {
       const delay = Math.min(
@@ -683,6 +689,7 @@ export class FilePortService {
       clearTimeout(this.staleTermStatusSweepTimer);
       this.staleTermStatusSweepTimer = null;
     }
+    this.postInitSweepAtMs = 0;
     this.untrackedStatusFirstSeen.clear();
     this.termStatusDirIdentity = null;
     this.termStatusDirInitPromise = null;

@@ -5638,25 +5638,26 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     rmSync(tmpSvc, { recursive: true, force: true });
   }
 
-  // R9/R10/R11 P2 source invariants: full owner-SID check, synchronous cancel mutation, observed-age sweep cap, post-init follow-up, and child deadline guard!
+  // R9/R10/R11/R12 source invariants: full owner-SID check, synchronous cancel mutation, observed-age sweep cap, persistent post-init horizon, and shared hardware QPC tick child deadline!
   const svcSrc = readFileSync(join(repoRoot, "server", "service.ts"), "utf8");
   assert.ok(
     svcSrc.includes("ensurePrivateDir(statusDir, false)") &&
       svcSrc.includes("entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;") &&
       svcSrc.includes("untrackedStatusFirstSeen") &&
+      svcSrc.includes("postInitSweepAtMs") &&
       svcSrc.includes("sweepStaleTermStatusFiles(true)") &&
       svcSrc.indexOf("entry.cleaned = true;") < svcSrc.indexOf("await unlink(statusPath).catch"),
-    "Server term-status MUST verify child owner SID, bound future-dated sweeps via observed age, schedule post-init follow-up, and update tombstone synchronously before unlink",
+    "Server term-status MUST verify child owner SID, bound future-dated sweeps via observed age, keep persistent post-init horizon, and update tombstone synchronously before unlink",
   );
   const srvLaunchSrc = readFileSync(join(repoRoot, "server", "desktop", "launch.ts"), "utf8");
   assert.ok(
-    srvLaunchSrc.includes("$psw=[Diagnostics.Stopwatch]::StartNew()") &&
-      srvLaunchSrc.includes("($psw.ElapsedMilliseconds + 250) -ge $jb"),
-    "Server Windows Terminal SSH child MUST enforce monotonic budget $jb before calling Process::Start",
+    srvLaunchSrc.includes("[Diagnostics.Stopwatch]::GetTimestamp()") &&
+      srvLaunchSrc.includes("([Diagnostics.Stopwatch]::GetTimestamp()+$qRes) -ge $je"),
+    "Server Windows Terminal SSH child MUST enforce shared hardware QPC deadline tick $je before calling Process::Start",
   );
 
-  // 2. R7/R8/R9/R10/R11 Windows SSH monotonic deadline & READY->DL+RM->GO handshake + child deadline guard:
-  //    - Pure monotonic Stopwatch (`$dlSw` + `$readySw` + child `$psw` checking `$jb`) + browser `monotonicNowMs()`
+  // 2. R7/R8/R9/R10/R11/R12 Windows SSH monotonic deadline & READY->DL+RM->GO handshake + shared QPC child deadline:
+  //    - Pure monotonic Stopwatch (`$dlSw` + `$readySw` + shared hardware QPC `$endTick`/`$je` across parent & child!)
   //    - Deflated outer stdin script (~11.5K) eliminates 6.6 KB `S+` PTY streaming (1 single ~200B PTY write on short launches!)
   const env = await loadZeroInstallBundle({});
   const directShort = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, false);
@@ -5665,9 +5666,9 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     directShort.script.includes("$dlSw = [Diagnostics.Stopwatch]::StartNew();") &&
       directShort.script.includes("function FpRem") &&
       directShort.script.includes("FpBlk 'LAUNCH_TIMEOUT'") &&
-      directShort.script.includes("($psw.ElapsedMilliseconds + 250) -ge $jb") &&
+      directShort.script.includes("([Diagnostics.Stopwatch]::GetTimestamp()+$qRes) -ge $je") &&
       !directShort.script.includes("ToUnixTimeMilliseconds"),
-    "Windows SSH launcher & WT child MUST enforce pure monotonic Stopwatch deadlines before spawning SSH",
+    "Windows SSH launcher & WT child MUST enforce shared hardware QPC deadline tick $je before spawning SSH",
   );
   // Live mode (`dynamicStdinDeadline = true`) ALWAYS forces compact deflated stdin READY -> DL+RM -> GO with ZERO `S+` lines!
   const liveShortStdin = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);

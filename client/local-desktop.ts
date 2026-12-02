@@ -96,7 +96,6 @@ const VERIFIED_LAUNCH_TIMEOUT_MS = 10_000;
 const WIN_SSH_MIN_HANDOFF_BUDGET_MS = 1_500;
 const WIN_SSH_MAX_HANDOFF_BUDGET_MS = 5_500;
 const WIN_SSH_STDIN_POST_GO_RESERVE_MS = 1_500;
-const WIN_SSH_RETURN_RESERVE_MS = 250;
 const WIN_SSH_DYNAMIC_DL_MARKER = "DL=__DYNAMIC_DL__";
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
@@ -3028,7 +3027,7 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "    $pSrv = New-Object IO.Pipes.NamedPipeServerStream($pn, [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous, 1024, 65536, $pSec);",
   "    $pAr = $pSrv.BeginWaitForConnection($null, $null);",
   "    $connBudget = [Math]::Max(500, [int]($wtAvail * 0.55));",
-  "    $pInner = 'function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$cl=New-Object IO.Pipes.NamedPipeClientStream(''.'',''' + $pn + ''',[IO.Pipes.PipeDirection]::InOut);$pr=$null;try{$cl.Connect(' + $connBudget + ');$psw=[Diagnostics.Stopwatch]::StartNew();$rdr=New-Object IO.StreamReader($cl,[Text.Encoding]::UTF8,$false,4096,$true);$line=$rdr.ReadLine();if($null -eq $line){exit 78};$j=$line|ConvertFrom-Json;if($j.t -ne ''' + $tk + '''){exit 77};$jb=[int]$j.b;if($jb -gt 0 -and ($psw.ElapsedMilliseconds + 250) -ge $jb){exit 79};$a=@($j.a|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[string]$j.s;$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;if($jb -gt 0 -and ($psw.ElapsedMilliseconds + 250) -ge $jb){exit 79};try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};$st=if($null -eq $pr){''FAIL:''}elseif(-not $pr.WaitForExit(150) -or $pr.ExitCode -eq 0){''OK:''}else{''EXITED:''};$ack=[Text.Encoding]::UTF8.GetBytes($st+''' + $tk + '''+\"`n\");try{$cl.Write($ack,0,$ack.Length);$cl.Flush()}catch{}}finally{$cl.Dispose()};if($pr){$pr.WaitForExit();exit $pr.ExitCode}else{exit 78}';",
+  "    $pInner = 'function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$cl=New-Object IO.Pipes.NamedPipeClientStream(''.'',''' + $pn + ''',[IO.Pipes.PipeDirection]::InOut);$pr=$null;try{$cl.Connect(' + $connBudget + ');$rdr=New-Object IO.StreamReader($cl,[Text.Encoding]::UTF8,$false,4096,$true);$line=$rdr.ReadLine();if($null -eq $line){exit 78};$j=$line|ConvertFrom-Json;if($j.t -ne ''' + $tk + '''){exit 77};$je=[int64]$j.e;$qRes=[int64](0.25*[Diagnostics.Stopwatch]::Frequency);if($je -gt 0 -and ([Diagnostics.Stopwatch]::GetTimestamp()+$qRes) -ge $je){exit 79};$a=@($j.a|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[string]$j.s;$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;if($je -gt 0 -and ([Diagnostics.Stopwatch]::GetTimestamp()+$qRes) -ge $je){exit 79};try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};$st=if($null -eq $pr){''FAIL:''}elseif(-not $pr.WaitForExit(150) -or $pr.ExitCode -eq 0){''OK:''}else{''EXITED:''};$ack=[Text.Encoding]::UTF8.GetBytes($st+''' + $tk + '''+\"`n\");try{$cl.Write($ack,0,$ack.Length);$cl.Flush()}catch{}}finally{$cl.Dispose()};if($pr){$pr.WaitForExit();exit $pr.ExitCode}else{exit 78}';",
   "    $pB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pInner));",
   "    $psi = New-Object Diagnostics.ProcessStartInfo;",
   "    $psi.FileName = $wt; $psi.Arguments = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $pB64; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
@@ -3043,7 +3042,8 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "        $bRem = FpRem;",
   "        if ($bRem -lt 300) { FpBlk 'LAUNCH_TIMEOUT' }",
   "        $dispatched = $true;",
-  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk; b = $bRem } | ConvertTo-Json -Compress) + \"`n\"));",
+  "        $endTick = [Diagnostics.Stopwatch]::GetTimestamp() + [int64](([double]$bRem / 1000.0) * [Diagnostics.Stopwatch]::Frequency);",
+  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk; e = $endTick } | ConvertTo-Json -Compress) + \"`n\"));",
   "        $wrRem = [Math]::Min(1200, [Math]::Max(1, (FpRem)));",
   "        $wrAr = $pSrv.BeginWrite($pay, 0, $pay.Length, $null, $null);",
   "        if ($wrAr.AsyncWaitHandle.WaitOne($wrRem)) {",
@@ -3546,7 +3546,11 @@ async function writeChunkedStdinToTerminal(
     }
     const dlVal = Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(handoffBudget));
     const readyAnchor = remAtReadyMs ?? remBeforeGo;
-    const rmBudget = Math.floor(readyAnchor - WIN_SSH_RETURN_RESERVE_MS);
+    // `$readySw` on the desktop already covers `L_up` (READY delivery) + `L_down` (GO delivery), while
+    // `DL` reserves `WIN_SSH_STDIN_POST_GO_RESERVE_MS` for localhost/low-latency return cushion.
+    // Sending `RM = floor(readyAnchor)` avoids double-subtracting delayed READY captures while still
+    // guaranteeing `T_end <= T_deadline - L_up` on every launch!
+    const rmBudget = Math.floor(readyAnchor);
     if (rmBudget < WIN_SSH_MIN_HANDOFF_BUDGET_MS) {
       return null;
     }
