@@ -1389,12 +1389,13 @@ function expandWindowsEnvVars(raw: string, envVars: NodeJS.ProcessEnv): string {
  * while preserving all quoted JSON string contents verbatim (matching Windows Terminal's jsoncpp parser).
  */
 export function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  const input = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   // Pass 1: strip // and /* ... */ comments outside strings
   let noComments = "";
   let inString = false;
   let escaped = false;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
     if (inString) {
       noComments += ch;
       if (escaped) {
@@ -1411,18 +1412,18 @@ export function stripJsonCommentsAndTrailingCommas(raw: string): string {
       noComments += ch;
       continue;
     }
-    if (ch === "/" && i + 1 < raw.length && raw[i + 1] === "/") {
+    if (ch === "/" && i + 1 < input.length && input[i + 1] === "/") {
       i += 1;
-      while (i + 1 < raw.length && raw[i + 1] !== "\n") {
+      while (i + 1 < input.length && input[i + 1] !== "\n") {
         i += 1;
       }
       continue;
     }
-    if (ch === "/" && i + 1 < raw.length && raw[i + 1] === "*") {
+    if (ch === "/" && i + 1 < input.length && input[i + 1] === "*") {
       i += 1;
-      while (i + 1 < raw.length) {
+      while (i + 1 < input.length) {
         i += 1;
-        if (raw[i] === "*" && i + 1 < raw.length && raw[i + 1] === "/") {
+        if (input[i] === "*" && i + 1 < input.length && input[i + 1] === "/") {
           i += 1;
           break;
         }
@@ -1472,12 +1473,13 @@ export function parseWindowsTerminalDefaultShellPref(
   rawJson: string,
   envVars: NodeJS.ProcessEnv = process.env,
 ): WindowsTerminalDefaultShellPref {
+  const withoutBom = rawJson.startsWith("\uFEFF") ? rawJson.slice(1) : rawJson;
   let parsed: unknown = null;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(withoutBom);
   } catch {
     try {
-      parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(rawJson));
+      parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(withoutBom));
     } catch {
       return { kind: "prefer_pwsh" };
     }

@@ -10992,7 +10992,8 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
   assert.equal(actions.buildIntegratedTerminalCdCommand("/bad\x7fdir", "/Users/alice/repo", "posix"), null, "POSIX cd helper MUST reject DEL control characters");
   assert.equal(actions.buildIntegratedTerminalCdCommand('C:\\bad"dir', "C:\\Work", "win32"), null);
 
-  // P0/P1 startup options: pass out-of-workspace directory strictly as process startup args (ZERO PTY writes / typing collisions!)
+  // P0/P1 startup options: pass validated target directory directly as `cwd` while retaining `workspaceId`
+  // (ZERO /bin/sh or powershell.exe wrappers, ZERO -l login overrides, preserving macOS zsh integration & Windows default shell!)
   assertDeepEqualPlain(
     actions.buildIntegratedTerminalCreateOptions("wks-1", "/Users/alice/repo/src", "/Users/alice/repo", "posix"),
     { workspaceId: "wks-1", cwd: "/Users/alice/repo/src" },
@@ -11000,23 +11001,17 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
   const posixOutOpts = actions.buildIntegratedTerminalCreateOptions("wks-1", "/Users/alice/dir\x15name", "/Users/alice/repo", "posix");
   assertDeepEqualPlain(posixOutOpts, {
     workspaceId: "wks-1",
-    cwd: "/Users/alice/repo",
-    command: "/bin/sh",
-    args: ["-c", 'cd -- "$1" && exec "${SHELL:-/bin/sh}" -l', "fp-cd", "/Users/alice/dir\x15name"],
+    cwd: "/Users/alice/dir\x15name",
   });
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "/bad\0dir", "/Users/alice/repo", "posix"), null);
 
   const winOutOpts = actions.buildIntegratedTerminalCreateOptions("wks-1", evilWinPath, "C:\\Work\\App", "win32");
-  assert.ok(winOutOpts && winOutOpts.cwd === "C:\\Work\\App" && winOutOpts.command?.endsWith("powershell.exe"));
-  assert.equal(winOutOpts.args?.[0], "-NoProfile");
-  assert.equal(winOutOpts.args?.[1], "-NoExit");
-  assert.equal(winOutOpts.args?.[2], "-EncodedCommand");
-  const decodedWinStartup = Buffer.from(winOutOpts.args?.[3] ?? "", "base64").toString("utf16le");
-  assert.ok(decodedWinStartup.includes("Set-Location -LiteralPath $d") && decodedWinStartup.includes("$ErrorActionPreference=$fpEap"));
-  assert.equal(decodedWinStartup.includes("$(calc)"), false);
-  const winStartupB64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(decodedWinStartup);
-  assert.ok(winStartupB64 && Buffer.from(winStartupB64[1], "base64").toString("utf8") === evilWinPath);
+  assertDeepEqualPlain(winOutOpts, {
+    workspaceId: "wks-1",
+    cwd: evilWinPath,
+  });
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "C:\\bad\x1bdir", "C:\\Work\\App", "win32"), null);
+  assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", 'C:\\bad"dir', "C:\\Work\\App", "win32"), null);
 
   // P1 queue cancellation: cancelAll() aborts queued creates AND suppresses late in-flight onCreatedLatest!
   let resolveFirst!: (h: { id: string }) => void;

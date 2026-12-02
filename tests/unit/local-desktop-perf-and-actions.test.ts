@@ -5229,7 +5229,90 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
     rmSync(tmpDirSshSaved, { recursive: true, force: true });
   }
 
-  // 10. Real Windows live verification of FpShell (JSONC inline/block comments + trailing commas + profile name + omitted profiles.list) on Windows CI!
+  // 9g. R3 P1 #1: Oversized Windows SSH NamedPipe uses duplex InOut + newline framing + post-Process::Start child ack!
+  assert.ok(
+    sshBodySrc.includes("NamedPipeServerStream($pn, [IO.Pipes.PipeDirection]::InOut") &&
+      sshBodySrc.includes("[IO.Pipes.PipeDirection]::InOut);$pr=$null") &&
+      sshBodySrc.includes("$line=$rdr.ReadLine()") &&
+      sshBodySrc.includes("$ackLine -eq ('OK:' + $tk)") &&
+      sshBodySrc.includes("$ackLine -eq ('EXITED:' + $tk)"),
+    "Oversized Windows SSH NamedPipe MUST verify post-start child ack over duplex InOut pipe before reporting FP_LAUNCH_OK",
+  );
+
+  // 9h. R3 P1 #2: Direct UNC verification validates BOTH lexical originalDrivePath AND canonical localTargetPath in ONE invocation!
+  let capturedUncTargets: string[] = [];
+  let uncCallCount = 0;
+  const uncDualPathRunner: WinMountExecRunner = async (_file, args) => {
+    uncCallCount += 1;
+    const cmd = args.join(" ");
+    const b64Match = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(cmd);
+    assert.ok(b64Match, "Direct UNC verifier MUST pass Base64 JSON payload");
+    const payload = JSON.parse(Buffer.from(b64Match[1], "base64").toString("utf8")) as {
+      base: string;
+      targets: string[];
+    };
+    capturedUncTargets = payload.targets;
+    return {
+      stdout: JSON.stringify({
+        Ok: true,
+        Volumes: payload.targets.map(() => "\\\\files.internal\\share\\"),
+        Reparse: false,
+        CrossVolume: false,
+      }),
+    };
+  };
+  const uncDualLive = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    uncDualPathRunner,
+    "\\\\files.internal\\share\\data\\app.ts",
+    "\\\\files.internal\\share\\alias\\app.ts",
+  );
+  assert.equal(uncDualLive.live, true);
+  assert.equal(uncCallCount, 1, "Direct UNC dual-path verification MUST run in ONE PowerShell invocation");
+  assertDeepEqualPlain(
+    capturedUncTargets,
+    ["\\\\files.internal\\share\\alias\\app.ts", "\\\\files.internal\\share\\data\\app.ts"],
+    "Direct UNC verifier MUST walk BOTH lexical originalDrivePath and canonical localTargetPath",
+  );
+  const uncLexicalEscape = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    uncDualPathRunner,
+    "\\\\files.internal\\share\\data\\app.ts",
+    "\\\\files.internal\\other-share\\alias\\app.ts",
+  );
+  assert.equal(uncLexicalEscape.live, false, "Direct UNC verifier MUST reject lexical path outside share root");
+
+  // 9i. R3 P1 #3: Integrated terminal starts host shell directly at cwd (no /bin/sh wrapper) and scopes useTerminals by workspaceId!
+  assert.ok(
+    !actionsR2Src.includes('command: "/bin/sh"') &&
+      actionsR2Src.includes("terminal.workspace.id === workspaceId"),
+    "Integrated terminal MUST start configured shell directly at cwd and scope terminal updates by workspaceId",
+  );
+
+  // 9j. R3 P1 #4: UTF-8 BOM-prefixed Windows Terminal settings.json (strict JSON AND JSONC) preserves legacy Windows PowerShell 5.1 default!
+  const bomStrictJson = `\uFEFF${JSON.stringify({
+    defaultProfile: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+    profiles: { list: [{ guid: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", name: "Windows PowerShell" }] },
+  })}`;
+  const bomJsonc = `\uFEFF${jsoncWtSettings}`;
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(bomStrictJson, winEnvVars),
+    { kind: "legacy_powershell" },
+    "Server WT settings parser MUST strip UTF-8 BOM before strict JSON.parse",
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(bomJsonc, winEnvVars),
+    { kind: "legacy_powershell" },
+    "Server WT settings parser MUST strip UTF-8 BOM before JSONC parse",
+  );
+  assert.ok(
+    env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("0xFEFF"),
+    "Client FpShell MUST strip leading UTF-8 BOM before parsing settings.json",
+  );
+
+  // 10. Real Windows live verification of FpShell (JSONC + UTF-8 BOM + profile name + omitted profiles.list) on Windows CI!
   if (process.platform === "win32") {
     const tmpR1Win = mkdtempSync(join(tmpdir(), "fp-r1-win-"));
     try {
@@ -5237,8 +5320,8 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
       const wtSettingsDir = join(fakeLa, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState");
       mkdirSync(wtSettingsDir, { recursive: true });
       const psExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-      // Write WT JSONC settings with inline // comment, /* */ block comment, trailing comma, quoted URL, and defaultProfile by name!
-      writeFileSync(join(wtSettingsDir, "settings.json"), jsoncWtSettings, "utf8");
+      // Write WT JSONC settings with UTF-8 BOM + inline // comment, /* */ block comment, trailing comma, quoted URL, and defaultProfile by name!
+      writeFileSync(join(wtSettingsDir, "settings.json"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(jsoncWtSettings, "utf8")]));
       const fpShellMatch = /function FpShell\(\$la0,\$px0\)\{[^\n]+\}/.exec(env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT);
       assert.ok(fpShellMatch);
       const testPs = [
@@ -5253,7 +5336,7 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
       });
       assert.ok(
         outR1.includes(`R1=${psExe}`),
-        `Client FpShell with JSONC inline/block comments & trailing commas MUST return legacy powershell.exe, got: ${outR1}`,
+        `Client FpShell with UTF-8 BOM + JSONC inline/block comments & trailing commas MUST return legacy powershell.exe, got: ${outR1}`,
       );
     } finally {
       rmSync(tmpR1Win, { recursive: true, force: true });

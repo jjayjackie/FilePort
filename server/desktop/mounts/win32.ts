@@ -251,21 +251,33 @@ export async function verifySingleWindowsMountLive(
 
   const verifyWindowsUncTargetUnprivileged = async (
     baseRoot: string,
-    targetPath: string,
+    targetPaths: string[],
   ): Promise<{ ok: boolean; reason: string | null }> => {
     const normBase = normalizeWinSlash(stripWinExtendedPrefix(baseRoot));
-    const normTarget = normalizeWinSlash(stripWinExtendedPrefix(targetPath));
-    if (!normBase.startsWith("\\\\") || !normTarget) {
+    const normTargets: string[] = [];
+    for (const rawTarget of targetPaths) {
+      const nt = normalizeWinSlash(stripWinExtendedPrefix(rawTarget));
+      if (!nt) continue;
+      if (!normTargets.some((existing) => existing.toLowerCase() === nt.toLowerCase())) {
+        normTargets.push(nt);
+      }
+    }
+    if (!normBase.startsWith("\\\\") || normTargets.length === 0) {
       return { ok: false, reason: "Invalid Windows UNC share path" };
     }
-    const b64Req = Buffer.from(JSON.stringify({ base: normBase, target: normTarget }), "utf8").toString("base64");
+    for (const nt of normTargets) {
+      if (!isWinWithin(normBase, nt)) {
+        return { ok: false, reason: "Target path escaped expected Windows UNC share" };
+      }
+    }
+    const b64Req = Buffer.from(JSON.stringify({ base: normBase, targets: normTargets }), "utf8").toString("base64");
     // Unprivileged direct UNC check (NO mountvol.exe — mountvol only lists local drive-letter volumes and
     // always fails with Access Denied for standard Windows 11 users!).
-    // Verifies:
-    // 1. Live share root via `GetVolumePathNameW(target)`.
-    // 2. Authoritative handle-level boundary checks walking from `target` up to `baseRoot` via
+    // Verifies ALL distinct components of both lexical and canonical paths in ONE invocation:
+    // 1. Live share root via `GetVolumePathNameW(tp)` for every target path.
+    // 2. Authoritative handle-level boundary checks walking from each target up to `baseRoot` via
     //    open-file-safe `CreateFileW(0x00100080, 7, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`
-    //    + `GetFileInformationByHandle` (catching server-side NTFS mounted folders / junctions via
+    //    + `GetFileInformationByHandle` (catching traversed reparse aliases / NTFS mounted folders via
     //    `FILE_ATTRIBUTE_REPARSE_POINT` AND cross-volume boundaries via `dwVolumeSerialNumber`!).
     const uncPs =
       "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
@@ -285,27 +297,32 @@ export async function verifySingleWindowsMountLive(
       "$kt=$tb.CreateType();" +
       `$req=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Req}'))|ConvertFrom-Json;` +
       "$br=([string]$req.base).Replace('/','\\').TrimEnd('\\');" +
-      "$tp=([string]$req.target).Replace('/','\\').TrimEnd('\\');" +
+      "$tlist=@($req.targets|ForEach-Object{([string]$_).Replace('/','\\').TrimEnd('\\')}|Where-Object{$_});" +
       "function FpExU([string]$p){if($p.StartsWith('\\\\?\\')){$p}elseif($p.StartsWith('\\\\')){'\\\\?\\UNC\\'+$p.Substring(2)}else{'\\\\?\\'+$p}};" +
       "function FpInfoU([string]$p){$h=$kt::CreateFileW((FpExU $p),0x00100080,7,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);if($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)){return $null};try{$q=[byte[]]::new(52);if(-not $kt::GetFileInformationByHandle($h,$q)){return $null};@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28))}finally{[void]$kt::CloseHandle($h)}};" +
-      "$vsb=[Text.StringBuilder]::new(1024);" +
-      "if($kt::GetVolumePathNameW($tp,$vsb,1024)){" +
-      "$vp=$vsb.ToString().Trim();" +
-      "if($vp){" +
-      "$vols+=$vp;" +
       "$ri=FpInfoU $br;" +
-      "if($ri){" +
+      "if($ri -and $tlist.Count -gt 0){" +
       "if(($ri[0] -band 1024) -ne 0){$reparse=$true};" +
-      "$rVol=$ri[1];$walkOk=$true;$cur=$tp;" +
+      "$rVol=$ri[1];$walkOk=$true;" +
+      "$seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);" +
+      "foreach($tp in $tlist){" +
+      "$vsb=[Text.StringBuilder]::new(1024);" +
+      "if(-not $kt::GetVolumePathNameW($tp,$vsb,1024)){$walkOk=$false;break};" +
+      "$vp=$vsb.ToString().Trim();" +
+      "if(-not $vp){$walkOk=$false;break};" +
+      "$vols+=$vp;" +
+      "$cur=$tp;" +
       "while($cur.Length -gt $br.Length){" +
+      "if($seen.Add($cur)){" +
       "$ci=FpInfoU $cur;if(-not $ci){$walkOk=$false;break};" +
       "if(($ci[0] -band 1024) -ne 0){$reparse=$true};" +
-      "if($rVol -ne 0 -and $ci[1] -ne 0 -and $ci[1] -ne $rVol){$crossVol=$true};" +
+      "if($rVol -ne 0 -and $ci[1] -ne 0 -and $ci[1] -ne $rVol){$crossVol=$true}" +
+      "};" +
       "$sl=$cur.LastIndexOf('\\');if($sl -le $br.Length){break};$cur=$cur.Substring(0,$sl)" +
       "};" +
+      "if(-not $walkOk){break}" +
+      "};" +
       "$ok=$walkOk" +
-      "}" +
-      "}" +
       "}" +
       "}catch{$ok=$false};" +
       "@{Ok=$ok;Volumes=$vols;Reparse=$reparse;CrossVolume=$crossVol} | ConvertTo-Json -Compress";
@@ -344,7 +361,7 @@ export async function verifySingleWindowsMountLive(
         parsedOk = false;
       }
     }
-    if (!parsedOk || volumes.length === 0) {
+    if (!parsedOk || volumes.length < normTargets.length) {
       return { ok: false, reason: "Windows UNC volume topology check failed before launch" };
     }
     if (reparse) {
@@ -359,7 +376,7 @@ export async function verifySingleWindowsMountLive(
         return { ok: false, reason: `Windows UNC volume root (${vol}) does not match expected share` };
       }
     }
-    return checkNestedMountVolLines(volumes, baseRoot, [targetPath]);
+    return checkNestedMountVolLines(volumes, baseRoot, normTargets);
   };
 
   const driveMatch = /^([a-zA-Z]):(?:\\|$)/.exec(mp);
@@ -376,11 +393,18 @@ export async function verifySingleWindowsMountLive(
         remotePort: info.remotePort,
       };
       if (doesDiscoveredMountMatchIdentity(synthetic, expectedMountId, mp)) {
-        if (localTargetPath && !isWinWithin(mp, localTargetPath)) {
-          return { live: false, reason: "Target path escaped expected Windows UNC share" };
+        const uncTargets: string[] = [];
+        for (const cand of [originalDrivePath, localTargetPath]) {
+          if (!cand || !cand.trim()) continue;
+          if (!isWinWithin(mp, cand)) {
+            return { live: false, reason: "Target path escaped expected Windows UNC share" };
+          }
+          if (!uncTargets.some((existing) => existing.toLowerCase() === cand.toLowerCase())) {
+            uncTargets.push(cand);
+          }
         }
-        if (localTargetPath) {
-          const uncCheck = await verifyWindowsUncTargetUnprivileged(mp, localTargetPath);
+        if (uncTargets.length > 0) {
+          const uncCheck = await verifyWindowsUncTargetUnprivileged(mp, uncTargets);
           return uncCheck.ok ? { live: true, reason: null } : { live: false, reason: uncCheck.reason };
         }
         return { live: true, reason: null };

@@ -25,7 +25,6 @@ import {
   wireEcho,
 } from "../shared/contracts";
 import {
-  encodeUtf16LeBase64,
   encodeUtf8Base64,
   formatByteSize,
   matchRemotePrefix,
@@ -311,59 +310,27 @@ export interface IntegratedTerminalCreateOptions {
 
 /**
  * Builds startup options for `paseo.terminals.create`:
- * - When `targetCwd` is inside `workspaceDir` (or `workspaceDir` is unset), starts the host's native
- *   default shell directly at `targetCwd`.
- * - When `targetCwd` is outside `workspaceDir` (e.g., browsing a parent folder), sets `cwd` to
- *   `workspaceDir` so Paseo keeps workspace tab ownership, and passes `targetCwd` strictly as process
- *   startup data (`command` + `args`, ZERO PTY keystroke writes or delayed timers!) so user typing
- *   and Readline control characters can NEVER collide with or rewrite directory navigation!
+ * Passes the validated target directory directly as `cwd` while retaining `workspaceId` so Paseo
+ * launches the host's configured shell (preserving macOS zsh integration, avoiding `.zprofile` login
+ * `cd` overrides, and starting Windows `pwsh`/configured shell directly at `cwd` with ZERO wrapper
+ * commands or PTY keystroke writes).
  */
 export function buildIntegratedTerminalCreateOptions(
   workspaceId: string,
   targetCwd: string,
-  workspaceDir: string | null | undefined,
+  _workspaceDir: string | null | undefined,
   flavor: PlatformFlavor = "posix",
 ): IntegratedTerminalCreateOptions | null {
   if (!targetCwd || targetCwd.includes("\0")) return null;
-  const needsOutsideStartup = Boolean(workspaceDir) && !isDirWithinWorkspaceRoot(workspaceDir, targetCwd, flavor);
-  if (!needsOutsideStartup || !workspaceDir) {
-    return { workspaceId, cwd: targetCwd };
-  }
   if (flavor === "win32") {
     if (TERMINAL_CONTROL_CHAR_RE.test(targetCwd)) return null;
     const normTarget = normalizePrefixPath(targetCwd, "win32");
     if (!normTarget || normTarget.includes('"')) return null;
-    const b64 = encodeUtf8Base64(normTarget);
-    const startupPs = [
-      "$fpEap=$ErrorActionPreference;$ErrorActionPreference='Stop';",
-      `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));`,
-      "Set-Location -LiteralPath $d -EA 1;",
-      "[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);",
-      "$pf=if($env:ProgramFiles){$env:ProgramFiles}else{'C:\\Program Files'};",
-      "$la=if($env:LOCALAPPDATA){$env:LOCALAPPDATA}else{''};",
-      "$cands=[Collections.Generic.List[string]]::new();",
-      "foreach($c in @(\"$pf\\PowerShell\\7\\pwsh.exe\",\"$pf\\PowerShell\\7-preview\\pwsh.exe\",$(if($la){\"$la\\Microsoft\\WindowsApps\\pwsh.exe\"}))){if($c -and [IO.File]::Exists($c) -and !$cands.Contains($c)){[void]$cands.Add($c)}};",
-      "try{$pd=\"$pf\\PowerShell\";if([IO.Directory]::Exists($pd)){foreach($sd in [IO.Directory]::GetDirectories($pd)){$pe=\"$sd\\pwsh.exe\";if([IO.File]::Exists($pe) -and !$cands.Contains($pe)){[void]$cands.Add($pe)}}}}catch{};",
-      "$pw='';$bv=[Version]'0.0.0.0';",
-      "foreach($c in $cands){$cv=[Version]'0.0.0.0';try{$fv=[Diagnostics.FileVersionInfo]::GetVersionInfo($c);$cv=[Version]::new([Math]::Max(0,$fv.FileMajorPart),[Math]::Max(0,$fv.FileMinorPart),[Math]::Max(0,$fv.FileBuildPart),[Math]::Max(0,$fv.FilePrivatePart))}catch{};if(!$pw -or $cv -gt $bv){$pw=$c;$bv=$cv}};",
-      "$ErrorActionPreference=$fpEap;",
-      "if($pw){& $pw;exit $LASTEXITCODE}",
-    ].join("");
-    return {
-      workspaceId,
-      cwd: workspaceDir,
-      command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-      args: ["-NoProfile", "-NoExit", "-EncodedCommand", encodeUtf16LeBase64(startupPs)],
-    };
+    return { workspaceId, cwd: normTarget };
   }
   const normTarget = normalizePrefixPath(targetCwd, "posix");
   if (!normTarget) return null;
-  return {
-    workspaceId,
-    cwd: workspaceDir,
-    command: "/bin/sh",
-    args: ["-c", 'cd -- "$1" && exec "${SHELL:-/bin/sh}" -l', "fp-cd", normTarget],
-  };
+  return { workspaceId, cwd: normTarget };
 }
 
 const INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS = [140, 380] as const;
@@ -425,10 +392,12 @@ export function installFocusRetryCancelGuard(
 
 /**
  * Creates Paseo integrated terminals at target `cwd`s in FIFO order (queueing rapid clicks
- * instead of dropping them), sets out-of-workspace directories at shell startup via process args
- * (zero PTY keystroke writes or typing collisions), tracks focus intent from enqueue through
- * slow terminal creation and workspace tab reconciliation (cancelling immediately on any user
- * pointer/key interaction), and cancels queued launches on unmount or host/workspace switch!
+ * instead of dropping them), starts the host's configured shell directly at `cwd` while retaining
+ * `workspaceId` (preserving macOS zsh integration and Windows default shell with zero wrapper
+ * commands or PTY keystroke writes), scopes terminal-tab updates by `workspaceId`, tracks focus
+ * intent from enqueue through slow terminal creation and workspace tab reconciliation (cancelling
+ * immediately on any user pointer/key interaction), and cancels queued launches on unmount or
+ * host/workspace switch!
  */
 export function useOpenPaseoTerminalAtDir(
   hostId: string,
@@ -437,7 +406,10 @@ export function useOpenPaseoTerminalAtDir(
 ) {
   const paseo = usePaseo();
   const toast = useToast();
-  const terminals = useTerminals({ hosts: [hostId] });
+  const terminals = useTerminals({
+    hosts: [hostId],
+    where: (terminal) => terminal.workspace.id === workspaceId,
+  });
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
   const workspaceDirRef = useRef(options?.workspaceDir ?? null);
