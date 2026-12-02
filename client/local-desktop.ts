@@ -2999,8 +2999,11 @@ export function buildWindowsVerifiedLaunchCommand(
 }
 
 const WIN_SSH_LAUNCH_BODY_LINES = [
+  "$dlStartTick = [Diagnostics.Stopwatch]::GetTimestamp();",
   "$dlSw = [Diagnostics.Stopwatch]::StartNew();",
   "$maxMs = if ($dlMs -gt 0) { [Math]::Min(6500, [int]$dlMs) } else { 5500 };",
+  "$dlEndTick = $dlStartTick + [int64](([double]$maxMs / 1000.0) * [Diagnostics.Stopwatch]::Frequency);",
+  "if ($rmMs -gt 0 -and $readyStartTick -gt 0) { $rmEndTick = $readyStartTick + [int64](([double]$rmMs / 1000.0) * [Diagnostics.Stopwatch]::Frequency); if ($rmEndTick -lt $dlEndTick) { $dlEndTick = $rmEndTick } };",
   "function FpRem{ $r = $maxMs - [int]$dlSw.ElapsedMilliseconds; if ($rmMs -gt 0 -and $null -ne $readySw) { $r2 = $rmMs - [int]$readySw.ElapsedMilliseconds; if ($r2 -lt $r) { $r = $r2 } }; return $r }",
   "function FpBlk($c){Write-Output('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
   "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
@@ -3042,8 +3045,7 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "        $bRem = FpRem;",
   "        if ($bRem -lt 300) { FpBlk 'LAUNCH_TIMEOUT' }",
   "        $dispatched = $true;",
-  "        $endTick = [Diagnostics.Stopwatch]::GetTimestamp() + [int64](([double]$bRem / 1000.0) * [Diagnostics.Stopwatch]::Frequency);",
-  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk; e = $endTick } | ConvertTo-Json -Compress) + \"`n\"));",
+  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk; e = $dlEndTick } | ConvertTo-Json -Compress) + \"`n\"));",
   "        $wrRem = [Math]::Min(1200, [Math]::Max(1, (FpRem)));",
   "        $wrAr = $pSrv.BeginWrite($pay, 0, $pay.Length, $null, $null);",
   "        if ($wrAr.AsyncWaitHandle.WaitOne($wrRem)) {",
@@ -3100,7 +3102,7 @@ export function buildWindowsPowerShellLaunchSsh(
     `$ab = '${argsJsonB64}';`,
     `$preferPs = ${preferPs};`,
     `$dlMs = ${clampedDl};`,
-    "$rmMs = 0; $readySw = $null;",
+    "$rmMs = 0; $readySw = $null; $readyStartTick = [int64]0;",
     ...WIN_SSH_LAUNCH_BODY_LINES,
   ].join("\n");
 }
@@ -3136,7 +3138,7 @@ function getWinSshStdinOuter(): { script: string; encoded: string } {
     const script = [
       "$ErrorActionPreference='Stop';",
       "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
-      "$ab='';$preferPs=$false;$dlMs=5500;$rmMs=0;$go=$false;$readySw=[Diagnostics.Stopwatch]::StartNew();Write-Output '===FP_LAUNCH_READY===';",
+      "$ab='';$preferPs=$false;$dlMs=5500;$rmMs=0;$go=$false;$readyStartTick=[Diagnostics.Stopwatch]::GetTimestamp();$readySw=[Diagnostics.Stopwatch]::StartNew();Write-Output '===FP_LAUNCH_READY===';",
       "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('DL=')){$dlMs=[int]$ln.Substring(3)}elseif($ln.StartsWith('RM=')){$rmMs=[int]$ln.Substring(3)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
       "if(-not $go){Write-Output '===FP_LAUNCH_BLOCKED=NO_GO===';Start-Sleep -Milliseconds 300;exit 0}",
       "if(-not $ab){Write-Output '===FP_LAUNCH_BLOCKED=NO_ARGS===';Start-Sleep -Milliseconds 300;exit 0}",
@@ -3168,7 +3170,7 @@ export function buildWindowsSshLaunchCommand(
     const deflatedBody = getDeflatedWinSshBodyPacked();
     const directOuter = [
       "$ErrorActionPreference='Stop';",
-      `$ab='${argsJsonB64}';$preferPs=${preferPs};$dlMs=${clampedDl};$rmMs=0;$readySw=$null;`,
+      `$ab='${argsJsonB64}';$preferPs=${preferPs};$dlMs=${clampedDl};$rmMs=0;$readySw=$null;$readyStartTick=[int64]0;`,
       `$zb=[Collections.Generic.List[byte]]::new();$zv=0;$zn=0;foreach($zc in '${deflatedBody.packed}'.ToCharArray()){$zv=$zv -bor (([int]$zc - 19968) -shl $zn);$zn+=14;while($zn -ge 8){$zb.Add([byte]($zv -band 255));$zv=$zv -shr 8;$zn-=8}};`,
       `$zm=[IO.MemoryStream]::new($zb.ToArray(),0,${deflatedBody.len});`,
       "$zd=[IO.Compression.DeflateStream]::new($zm,[IO.Compression.CompressionMode]::Decompress);",
