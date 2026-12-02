@@ -798,7 +798,7 @@ export class DesktopActionResolver {
       sshHost: string,
       sshUser: string | null,
       sshPort: number | null,
-    ): DesktopResolveResponse => {
+    ): DesktopResolveResult => {
       const remoteDir =
         input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
           ? input.remoteParentDir
