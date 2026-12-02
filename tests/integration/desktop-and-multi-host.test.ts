@@ -540,14 +540,14 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   assert.equal(sshCmd.args[1], "-NonInteractive");
   assert.equal(sshCmd.args[2], "-EncodedCommand");
   const decodedSshWrap = Buffer.from(sshCmd.args[3] ?? "", "base64").toString("utf16le");
-  const wtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  const sshWtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
   assert.equal(
-    wtB64Match ? Buffer.from(wtB64Match[1], "base64").toString("utf8") : "",
+    sshWtB64Match ? Buffer.from(sshWtB64Match[1], "base64").toString("utf8") : "",
     "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
   );
-  const pxB64Match = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  const sshPxB64Match = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
   assert.equal(
-    pxB64Match ? Buffer.from(pxB64Match[1], "base64").toString("utf8") : "",
+    sshPxB64Match ? Buffer.from(sshPxB64Match[1], "base64").toString("utf8") : "",
     "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
   );
   const sshExeB64Match = /\$ssh=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
