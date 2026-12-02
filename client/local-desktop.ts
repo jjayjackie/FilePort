@@ -101,8 +101,9 @@ const WIN_SSH_DYNAMIC_DL_MARKER = "DL=__DYNAMIC_DL__";
 
 /** Monotonic clock in milliseconds (immune to browser wall-clock jumps / NTP steps). */
 function monotonicNowMs(): number {
-  if (typeof performance !== "undefined" && typeof performance.now === "function") {
-    return performance.now();
+  const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+  if (perf && typeof perf.now === "function") {
+    return perf.now();
   }
   return Date.now();
 }
