@@ -63,6 +63,7 @@ export async function verifySingleDarwinMountLive(
   if (!mount.localMountpoint) {
     return { live: false, reason: "macOS mount is missing a local mountpoint" };
   }
+  const mp = mount.localMountpoint;
   const stdout = await execFileAsync("/sbin/mount", [], {
     timeout: 2000,
     maxBuffer: 1024 * 1024,
@@ -74,8 +75,8 @@ export async function verifySingleDarwinMountLive(
   }
   const allDiscovered = parseDarwinMountOutput(stdout);
   const topoAll = parseAllDarwinMountpoints(stdout);
-  const exact = allDiscovered.filter((m) => m.localMountpoint === mount.localMountpoint);
-  const topoExact = topoAll.filter((e) => e.mountpoint === mount.localMountpoint);
+  const exact = allDiscovered.filter((m) => m.localMountpoint === mp);
+  const topoExact = topoAll.filter((e) => e.mountpoint === mp);
   if (exact.length !== 1 || topoExact.length !== 1) {
     return { live: false, reason: "macOS mountpoint is offline or overmounted" };
   }
@@ -85,14 +86,14 @@ export async function verifySingleDarwinMountLive(
   if (localTargetPath) {
     const normTarget = resolve(localTargetPath);
     const canonTarget = await realpath(normTarget).catch(() => normTarget);
-    const canonRoot = await realpath(resolve(mount.localMountpoint)).catch(() => resolve(mount.localMountpoint));
-    if (!isPathWithin(canonRoot, canonTarget) && !isPathWithin(mount.localMountpoint, normTarget)) {
+    const canonRoot = await realpath(resolve(mp)).catch(() => resolve(mp));
+    if (!isPathWithin(canonRoot, canonTarget) && !isPathWithin(mp, normTarget)) {
       return { live: false, reason: "Target path escaped expected macOS mountpoint" };
     }
     for (const entry of topoAll) {
-      if (entry.mountpoint === mount.localMountpoint) continue;
+      if (entry.mountpoint === mp) continue;
       const covers = isPathWithin(entry.mountpoint, normTarget) || isPathWithin(entry.mountpoint, canonTarget);
-      if (covers && entry.mountpoint.length > mount.localMountpoint.length) {
+      if (covers && entry.mountpoint.length > mp.length) {
         return { live: false, reason: `Target path is shadowed by nested macOS mount (${entry.fsType})` };
       }
       if (!covers && (entry.mountpoint.startsWith("/var/") || entry.mountpoint.startsWith("/tmp/") || entry.mountpoint.startsWith("/etc/"))) {

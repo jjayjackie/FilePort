@@ -600,8 +600,14 @@ function deriveParentSftpUriSrv(rawUri: string): string | null {
     const parsed = new URL(rawUri);
     const trimmed = parsed.pathname.replace(/\/+$/, "");
     const lastSlash = trimmed.lastIndexOf("/");
-    parsed.pathname = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
-    return sanitizeSftpUri(parsed.toString());
+    const parentPath = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
+    const auth = parsed.username ? `${parsed.username}@` : "";
+    const hostPart =
+      parsed.hostname.includes(":") && !parsed.hostname.startsWith("[")
+        ? `[${parsed.hostname}]`
+        : parsed.hostname;
+    const portPart = parsed.port ? `:${parsed.port}` : "";
+    return sanitizeSftpUri(`${parsed.protocol}//${auth}${hostPart}${portPart}${parentPath}`);
   } catch {
     return null;
   }
