@@ -314,6 +314,8 @@ export interface IntegratedTerminalCreateOptions {
   cwd: string;
   command?: string;
   args?: string[];
+  /** Confirmation channel chosen by `buildIntegratedTerminalCreateOptions` when `command` is set. */
+  startupStatusMode?: "status-file" | "marker";
 }
 
 const DEFAULT_WIN_POWERSHELL_EXE = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -694,7 +696,7 @@ export function buildIntegratedTerminalCreateOptions(
   const statusFilePath =
     rawStatusPath.length > 0 &&
     !rawStatusPath.includes("\0") &&
-    !TERMINAL_CONTROL_CHAR_RE.test(rawStatusPath)
+    (flavor !== "win32" || !TERMINAL_CONTROL_CHAR_RE.test(rawStatusPath))
       ? rawStatusPath
       : null;
   const lookupComplete = startupOptions?.workspaceLookupComplete ?? true;
@@ -724,6 +726,7 @@ export function buildIntegratedTerminalCreateOptions(
       cwd: recordedCwd,
       command: winPsExe,
       args: ["-NoExit", "-EncodedCommand", encodeUtf16LeBase64(psStartup)],
+      startupStatusMode: statusFilePath ? "status-file" : "marker",
     };
   }
   const normTarget = normalizePrefixPath(targetCwd, "posix");
@@ -747,11 +750,12 @@ export function buildIntegratedTerminalCreateOptions(
         args: [
           "-f",
           "-c",
-          `builtin cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "$0"`,
+          `builtin cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Failed to record terminal startup status\\n" >&2; exit 1; }; exec "$0"`,
           shellPath,
           normTarget,
           statusFilePath,
         ],
+        startupStatusMode: "status-file",
       };
     }
     return {
@@ -766,6 +770,7 @@ export function buildIntegratedTerminalCreateOptions(
         normTarget,
         safeToken,
       ],
+      startupStatusMode: "marker",
     };
   }
   if (statusFilePath) {
@@ -776,7 +781,7 @@ export function buildIntegratedTerminalCreateOptions(
       args: shellPath
         ? [
             "-c",
-            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "$3"`,
+            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Failed to record terminal startup status\\n" >&2; exit 1; }; exec "$3"`,
             "fp-cd",
             normTarget,
             statusFilePath,
@@ -784,11 +789,12 @@ export function buildIntegratedTerminalCreateOptions(
           ]
         : [
             "-c",
-            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "\${SHELL:-/bin/sh}"`,
+            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Failed to record terminal startup status\\n" >&2; exit 1; }; exec "\${SHELL:-/bin/sh}"`,
             "fp-cd",
             normTarget,
             statusFilePath,
           ],
+      startupStatusMode: "status-file",
     };
   }
   return {
@@ -811,6 +817,7 @@ export function buildIntegratedTerminalCreateOptions(
           normTarget,
           safeToken,
         ],
+    startupStatusMode: "marker",
   };
 }
 
@@ -1072,7 +1079,7 @@ export function useOpenPaseoTerminalAtDir(
                   statusFilePath: prep.statusPath,
                 },
               );
-              if (withStatusOpts) {
+              if (withStatusOpts && withStatusOpts.startupStatusMode === "status-file") {
                 createOpts = withStatusOpts;
               } else {
                 cleanupPrepared();
@@ -1081,9 +1088,10 @@ export function useOpenPaseoTerminalAtDir(
               throw new TerminalLaunchCancelledError();
             }
           }
+          const { startupStatusMode, ...terminalCreatePayload } = createOpts;
           let handle: Awaited<ReturnType<typeof paseo.terminals.create>>;
           try {
-            handle = await paseo.terminals.create(createOpts);
+            handle = await paseo.terminals.create(terminalCreatePayload);
           } catch (err) {
             cleanupPrepared();
             throw err;
@@ -1094,7 +1102,8 @@ export function useOpenPaseoTerminalAtDir(
             throw new TerminalLaunchCancelledError();
           }
           if (createOpts.command) {
-            const activePrepToken = preparedStartup?.token ?? null;
+            const useStatusFile = startupStatusMode === "status-file";
+            const activePrepToken = useStatusFile ? (preparedStartup?.token ?? null) : null;
             await verifyWrappedIntegratedTerminalStartup(handle, targetCwd, {
               startupToken,
               pollStatus:

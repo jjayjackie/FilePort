@@ -11496,4 +11496,33 @@ test("Round 7 P1 fixes: private startup status channel immune to shell clear, ca
     true,
     "Unrelated sibling '/repo/subproject/src' (without trailing space) MUST still belong to '/repo'",
   );
+
+  // R8 P2 #1: POSIX statusFilePath with embedded tab is accepted in status-file mode, explicit startupStatusMode
+  // is returned on both status-file and marker fallbacks, and POSIX status-file write failure fails closed!
+  const posixTabStatusOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-1",
+    "/Users/alice",
+    "/Users/alice/repo",
+    "posix",
+    "/bin/zsh",
+    null,
+    { statusFilePath: "/tmp/paseo\tdata/term-status/tok.txt" },
+  );
+  assert.ok(posixTabStatusOpts && posixTabStatusOpts.startupStatusMode === "status-file");
+  assert.equal(posixTabStatusOpts.args?.[5], "/tmp/paseo\tdata/term-status/tok.txt");
+  assert.ok(
+    posixTabStatusOpts.args?.[2]?.includes("Failed to record terminal startup status") &&
+      !posixTabStatusOpts.args?.[2]?.includes('printf "OK\\n" > "$2" 2>/dev/null || true'),
+    "POSIX status-file wrapper MUST fail closed instead of swallowing status-file write failures",
+  );
+  const winTabFallbackOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-1",
+    "Z:\\repo",
+    "C:\\Work\\App",
+    "win32",
+    null,
+    null,
+    { startupToken: "wintab1", statusFilePath: "C:\\bad\tpath\\tok.txt" },
+  );
+  assert.ok(winTabFallbackOpts && winTabFallbackOpts.startupStatusMode === "marker");
 });

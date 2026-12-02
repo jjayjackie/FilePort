@@ -1,4 +1,4 @@
-import { lstat, readFile, unlink } from "node:fs/promises";
+import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { BASE64_RAW_CHUNK_BYTES, BINARY_CHUNK_BYTES } from "../shared/frames";
@@ -56,6 +56,10 @@ export interface FilePortServiceOptions {
 }
 
 const DEFAULT_RPC_MUTATION_DEADLINE_MS = 20_000;
+const MAX_ACTIVE_TERM_STARTUPS = 64;
+const MAX_CLEANED_TERM_TOMBSTONES = 256;
+const TERM_STARTUP_TTL_MS = 30_000;
+const TERM_STARTUP_CANCEL_SWEEP_MS = 10_000;
 
 export class FilePortService {
   readonly dataDir: string;
@@ -75,6 +79,7 @@ export class FilePortService {
   private readonly rpcMutationDeadlineMs: number;
   private readonly inFlightRpcOps = new Map<string, { promise: Promise<unknown>; ownerWorkspaceRoot?: string }>();
   private initPromise: Promise<void> | null = null;
+  private dataDirVerified = false;
   private hostInstanceIdPromise: Promise<string> | null = null;
   private ephemeralHostInstanceId: string | null = null;
 
@@ -130,7 +135,9 @@ export class FilePortService {
         // Establish and verify owner-only permissions (including Windows owner SID + DACL)
         // BEFORE reading recovery evidence, pairing state, grants, or mappings!
         await ensurePrivateDir(this.dataDir);
+        this.dataDirVerified = true;
         await migrateLegacyPluginDataIfNeeded(this.dataDir);
+        await this.sweepStaleTermStatusFiles();
         await this.getHostInstanceId();
         await this.journal.ensureLoaded();
         await this.roots.ensureInitialized();
@@ -390,9 +397,91 @@ export class FilePortService {
       sessionId: string;
       statusPath: string;
       expiresAtMs: number;
+      cleaned?: boolean;
       resolved?: { status: "ok" | "error"; error?: string };
     }
   >();
+  private termStatusDirIdentity: { path: string; dev: bigint; ino: bigint } | null = null;
+  private termStatusDirInitPromise: Promise<{ dev: bigint; ino: bigint }> | null = null;
+  private termStartupSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private termStartupSweepAtMs = 0;
+
+  private async sweepStaleTermStatusFiles(): Promise<void> {
+    const statusDir = join(this.dataDir, "term-status");
+    const dirSt = await lstat(statusDir).catch(() => null);
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
+    const names = await readdir(statusDir).catch(() => []);
+    for (const name of names) {
+      if (!name.endsWith(".txt")) continue;
+      const full = join(statusDir, name);
+      const st = await lstat(full).catch(() => null);
+      if (st && st.isFile() && !st.isSymbolicLink()) {
+        await unlink(full).catch(() => {});
+      }
+    }
+  }
+
+  private async ensureTermStatusDir(): Promise<string> {
+    const statusDir = join(this.dataDir, "term-status");
+    const cached = this.termStatusDirIdentity;
+    if (cached && cached.path === statusDir) {
+      const st = await lstat(statusDir, { bigint: true }).catch(() => null);
+      if (st && !st.isSymbolicLink() && st.isDirectory() && st.dev === cached.dev && st.ino === cached.ino) {
+        return statusDir;
+      }
+      this.termStatusDirIdentity = null;
+    }
+    if (!this.termStatusDirInitPromise) {
+      this.termStatusDirInitPromise = ensurePrivateDir(statusDir, this.dataDirVerified)
+        .then((id) => {
+          this.termStatusDirIdentity = { path: statusDir, dev: id.dev, ino: id.ino };
+          return id;
+        })
+        .finally(() => {
+          this.termStatusDirInitPromise = null;
+        });
+    }
+    await this.termStatusDirInitPromise;
+    return statusDir;
+  }
+
+  private scheduleTermStartupSweep(): void {
+    if (this.pendingTermStartups.size === 0) return;
+    let nextAt = Number.POSITIVE_INFINITY;
+    for (const entry of this.pendingTermStartups.values()) {
+      if (entry.expiresAtMs < nextAt) nextAt = entry.expiresAtMs;
+    }
+    if (!Number.isFinite(nextAt)) return;
+    const targetAt = nextAt + 25;
+    if (this.termStartupSweepTimer && this.termStartupSweepAtMs <= targetAt) return;
+    if (this.termStartupSweepTimer) {
+      clearTimeout(this.termStartupSweepTimer);
+      this.termStartupSweepTimer = null;
+      this.termStartupSweepAtMs = 0;
+    }
+    const delay = Math.max(50, targetAt - Date.now());
+    this.termStartupSweepAtMs = Date.now() + delay;
+    const timer = setTimeout(() => {
+      if (this.termStartupSweepTimer === timer) {
+        this.termStartupSweepTimer = null;
+        this.termStartupSweepAtMs = 0;
+      }
+      this.pruneExpiredTermStartups();
+      this.scheduleTermStartupSweep();
+    }, delay);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    this.termStartupSweepTimer = timer;
+  }
+
+  private countActiveTermStartups(): number {
+    let active = 0;
+    for (const entry of this.pendingTermStartups.values()) {
+      if (!entry.cleaned) active += 1;
+    }
+    return active;
+  }
 
   private pruneExpiredTermStartups(now = Date.now()): void {
     for (const [token, entry] of this.pendingTermStartups) {
@@ -401,28 +490,35 @@ export class FilePortService {
         void unlink(entry.statusPath).catch(() => {});
       }
     }
+    if (this.pendingTermStartups.size === 0 && this.termStartupSweepTimer) {
+      clearTimeout(this.termStartupSweepTimer);
+      this.termStartupSweepTimer = null;
+      this.termStartupSweepAtMs = 0;
+    }
   }
 
   async prepareTerminalStartup(sessionId: string): Promise<{ token: string; statusPath: string }> {
     this.roots.requireSession(sessionId);
+    this.pruneExpiredTermStartups();
+    if (this.countActiveTermStartups() >= MAX_ACTIVE_TERM_STARTUPS) {
+      throw new Error("Too many concurrent integrated terminal startups; please retry");
+    }
+    const statusDir = await this.ensureTermStatusDir();
+    // Re-check capacity synchronously after awaiting directory initialization so concurrent
+    // prepares can never race past MAX_ACTIVE_TERM_STARTUPS or evict active launches!
     const now = Date.now();
     this.pruneExpiredTermStartups(now);
-    while (this.pendingTermStartups.size >= 64) {
-      const oldest = this.pendingTermStartups.keys().next().value;
-      if (!oldest) break;
-      const entry = this.pendingTermStartups.get(oldest);
-      this.pendingTermStartups.delete(oldest);
-      if (entry) void unlink(entry.statusPath).catch(() => {});
+    if (this.countActiveTermStartups() >= MAX_ACTIVE_TERM_STARTUPS) {
+      throw new Error("Too many concurrent integrated terminal startups; please retry");
     }
-    const statusDir = join(this.dataDir, "term-status");
-    await ensurePrivateDir(statusDir);
     const token = randomCap();
     const statusPath = join(statusDir, `${token}.txt`);
     this.pendingTermStartups.set(token, {
       sessionId,
       statusPath,
-      expiresAtMs: now + 30_000,
+      expiresAtMs: now + TERM_STARTUP_TTL_MS,
     });
+    this.scheduleTermStartupSweep();
     return { token, statusPath };
   }
 
@@ -434,12 +530,38 @@ export class FilePortService {
     this.roots.requireSession(sessionId);
     this.pruneExpiredTermStartups();
     const entry = this.pendingTermStartups.get(token);
-    if (!entry || entry.sessionId !== sessionId) {
+    if (!entry || entry.sessionId !== sessionId || entry.cleaned) {
       return { status: "error", error: "Terminal startup status token expired or invalid" };
     }
     if (cleanup) {
-      this.pendingTermStartups.delete(token);
       await unlink(entry.statusPath).catch(() => {});
+      if (entry.resolved) {
+        this.pendingTermStartups.delete(token);
+        if (this.pendingTermStartups.size === 0 && this.termStartupSweepTimer) {
+          clearTimeout(this.termStartupSweepTimer);
+          this.termStartupSweepTimer = null;
+          this.termStartupSweepAtMs = 0;
+        }
+      } else {
+        // Retain a bounded tombstone through a short grace window so a shell that writes
+        // its status file just before kill arrives still gets swept cleanly on expiry.
+        entry.cleaned = true;
+        entry.expiresAtMs = Math.min(entry.expiresAtMs, Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS);
+        let cleanedCount = 0;
+        let oldestCleanedKey: string | null = null;
+        for (const [k, v] of this.pendingTermStartups) {
+          if (v.cleaned) {
+            cleanedCount += 1;
+            if (!oldestCleanedKey) oldestCleanedKey = k;
+          }
+        }
+        if (cleanedCount > MAX_CLEANED_TERM_TOMBSTONES && oldestCleanedKey) {
+          const evicted = this.pendingTermStartups.get(oldestCleanedKey);
+          this.pendingTermStartups.delete(oldestCleanedKey);
+          if (evicted) void unlink(evicted.statusPath).catch(() => {});
+        }
+        this.scheduleTermStartupSweep();
+      }
       return { status: "pending" };
     }
     if (entry.resolved) {
@@ -487,6 +609,13 @@ export class FilePortService {
   }
 
   async dispose(): Promise<void> {
+    if (this.termStartupSweepTimer) {
+      clearTimeout(this.termStartupSweepTimer);
+      this.termStartupSweepTimer = null;
+      this.termStartupSweepAtMs = 0;
+    }
+    this.termStatusDirIdentity = null;
+    this.termStatusDirInitPromise = null;
     for (const entry of this.pendingTermStartups.values()) {
       await unlink(entry.statusPath).catch(() => {});
     }

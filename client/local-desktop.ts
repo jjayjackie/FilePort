@@ -129,6 +129,8 @@ interface ZeroInstallLocalState {
   windowsShareTargets: Map<string, string>;
   topologyScanStatus: LocalTopologyScanStatus;
   sshAliases: SshConfigAliasEntry[];
+  /** Desktop UTC clock minus browser `Date.now()` in ms (calibrated from `===FP_NOW=...===`), or null if unknown. */
+  clockOffsetMs: number | null;
   scannedAtMs: number;
   probeSeq: number;
   /** Immutable bridge view permanently bound to local-transport authorization (Auto resolution). */
@@ -880,6 +882,7 @@ interface LocalHostProbeResult {
   windowsShareTargets: Map<string, string>;
   topologyScanStatus: LocalTopologyScanStatus;
   sshAliases: SshConfigAliasEntry[];
+  clockOffsetMs: number | null;
 }
 
 function parseWindowsMountVolOutput(raw: string): LocalOsTopologyEntry[] {
@@ -959,7 +962,7 @@ async function runLocalHostProbe(
     "if (-not $mvOk) { try { $ld = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -ne [IO.DriveType]::Network } | ForEach-Object { $_.Name }); $mvOk = 1; $mvOut = ($ld -join \"`n\") } catch { $mvOk = 0 } }; " +
     'Write-Output ("===FP_VOL_OK=" + $mvOk + "==="); Write-Output "===FP_VOL==="; if ($mvOut) { Write-Output $mvOut }; ' +
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
-    'Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
+    'Write-Output ("===FP_NOW=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "==="); Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
 
   const deadline = Date.now() + (isWinHost ? PROBE_TIMEOUT_WIN_MS : PROBE_TIMEOUT_POSIX_MS);
   const handle = await createBoundedTerminal(
@@ -979,6 +982,7 @@ async function runLocalHostProbe(
   }
 
   let capturedText = "";
+  let capturedAtMs = Date.now();
   let lastSig = "";
   let unchangedPolls = 0;
   try {
@@ -993,6 +997,7 @@ async function runLocalHostProbe(
       if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
         capturedText = cap.lines.join("\n");
         if (capturedText.includes("===FP_END===")) {
+          capturedAtMs = Date.now();
           break;
         }
         const sig = `${capturedText.length}:${capturedText.slice(-128)}`;
@@ -1041,8 +1046,11 @@ async function runLocalHostProbe(
       "===FP_SSH===",
       "===FP_END===",
     ]);
-    const volRaw = extractSection(normalized, "===FP_VOL===", ["===FP_SSH===", "===FP_END==="]);
-    const sshRaw = extractSection(normalized, "===FP_SSH===", ["===FP_END==="]);
+    const volRaw = extractSection(normalized, "===FP_VOL===", ["===FP_SSH===", "===FP_NOW=", "===FP_END==="]);
+    const sshRaw = extractSection(normalized, "===FP_SSH===", ["===FP_NOW=", "===FP_END==="]);
+    const nowMatch = /===FP_NOW=(\d+)===/.exec(normalized);
+    const parsedHostNow = nowMatch ? Number(nowMatch[1]) : Number.NaN;
+    const clockOffsetMs = Number.isFinite(parsedHostNow) ? parsedHostNow - capturedAtMs : null;
     const volOkMatch = /===FP_VOL_OK=([01])===/.exec(normalized);
     const topologyScanStatus: LocalTopologyScanStatus = volOkMatch?.[1] === "1" ? "ok" : "failed";
 
@@ -1065,6 +1073,7 @@ async function runLocalHostProbe(
       windowsShareTargets: extractWindowsShareTargets(smbJson, netUse),
       topologyScanStatus,
       sshAliases: parseSshConfigAliases(sshRaw),
+      clockOffsetMs,
     };
   }
 
@@ -1131,6 +1140,7 @@ async function runLocalHostProbe(
     windowsShareTargets: new Map<string, string>(),
     topologyScanStatus,
     sshAliases: parseSshConfigAliases(sshRaw),
+    clockOffsetMs: null,
   };
 }
 
@@ -3071,7 +3081,7 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
 const WIN_SSH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';",
   "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
-  "$ab='';$sf='';$preferPs=$false;$dlMs=5500;$dlAt=[int64]0;$go=$false;Write-Output '===FP_LAUNCH_READY===';",
+  "$ab='';$sf='';$preferPs=$false;$dlMs=5500;$dlAt=[int64]0;$go=$false;Write-Output ('===FP_NOW='+[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+'===');Write-Output '===FP_LAUNCH_READY===';",
   "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln.StartsWith('DL=')){$dlMs=[int]$ln.Substring(3)}elseif($ln.StartsWith('AT=')){$dlAt=[int64]$ln.Substring(3)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
   "if(-not $go){Write-Output '===FP_LAUNCH_BLOCKED=NO_GO===';Start-Sleep -Milliseconds 300;exit 0}",
   "if(-not $ab){Write-Output '===FP_LAUNCH_BLOCKED=NO_ARGS===';Start-Sleep -Milliseconds 300;exit 0}",
@@ -3474,6 +3484,7 @@ async function writeChunkedStdinToTerminal(
   useCrLf: boolean,
   deadline: number,
   authorize?: () => Promise<boolean>,
+  clockOffsetMs: number | null = null,
 ): Promise<"ok" | "timeout" | "unauthorized" | "failed"> {
   // Keep every stdin line <= 180 chars (<254 Win32 console cap) and batch up to 1024B on Windows / 2048B on POSIX.
   const eol = useCrLf ? "\r\n" : "\n";
@@ -3546,8 +3557,11 @@ async function writeChunkedStdinToTerminal(
         return "timeout";
       }
       const dlVal = Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(handoffBudget));
-      const dlAt = Math.max(0, Math.floor(deadline - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS));
-      return sendBounded(`DL=${dlVal}${eol}AT=${dlAt}${eol}GO${eol}`, false);
+      if (clockOffsetMs !== null && Number.isFinite(clockOffsetMs)) {
+        const dlAt = Math.max(0, Math.floor(deadline + clockOffsetMs - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS));
+        return sendBounded(`DL=${dlVal}${eol}AT=${dlAt}${eol}GO${eol}`, false);
+      }
+      return sendBounded(`DL=${dlVal}${eol}GO${eol}`, false);
     }
     return sendBounded(`GO${eol}`, true);
   }
@@ -3690,12 +3704,18 @@ async function runVerifiedLaunchTerminal(
         const parsed = parseLaunchStatus(compact);
         if (parsed) return parsed;
         if (!stdinSent && effectiveStdin && sender && compact.includes("===FP_LAUNCH_READY===")) {
+          const readyNowMatch = /===FP_NOW=(\d+)===/.exec(compact);
+          const readyHostNow = readyNowMatch ? Number(readyNowMatch[1]) : Number.NaN;
+          const effectiveClockOffsetMs = Number.isFinite(readyHostNow)
+            ? readyHostNow - Date.now()
+            : state.clockOffsetMs;
           const writeStatus = await writeChunkedStdinToTerminal(
             sender,
             effectiveStdin,
             state.os === "win32",
             deadline,
             authorize,
+            effectiveClockOffsetMs,
           );
           if (writeStatus === "unauthorized") {
             return { status: "unauthorized", reason: "Desktop host authorization revoked before launch dispatch" };
@@ -3880,13 +3900,17 @@ async function spawnOnLocalDaemon(
           if (handoffBudget < WIN_SSH_MIN_HANDOFF_BUDGET_MS) {
             return null;
           }
+          const desktopDeadlineEpochMs =
+            state.clockOffsetMs !== null && Number.isFinite(state.clockOffsetMs)
+              ? Math.max(0, Math.floor(deadlineEpochMs + state.clockOffsetMs - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS))
+              : 0;
           const sshCmd = buildWindowsSshLaunchCommand(
             built.argv,
             spec.terminalId,
             MAX_WIN_VERIFY_CMDLINE_CHARS,
             Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, handoffBudget),
             true,
-            Math.max(0, Math.floor(deadlineEpochMs - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS)),
+            desktopDeadlineEpochMs,
           );
           return {
             command: sshCmd.command,
@@ -6291,6 +6315,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
       existing.windowsShareTargets = probe.windowsShareTargets;
       existing.topologyScanStatus = probe.topologyScanStatus;
       existing.sshAliases = probe.sshAliases;
+      existing.clockOffsetMs = probe.clockOffsetMs;
       existing.scannedAtMs = Date.now();
       existing.probeSeq = ++probeCommitSeq;
       syncZeroInstallBridgeSnapshots(existing);
@@ -6380,6 +6405,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         live.windowsShareTargets = freshProbe.windowsShareTargets;
         live.topologyScanStatus = freshProbe.topologyScanStatus;
         live.sshAliases = freshProbe.sshAliases;
+        live.clockOffsetMs = freshProbe.clockOffsetMs;
         live.scannedAtMs = Date.now();
         live.probeSeq = ++probeCommitSeq;
         syncZeroInstallBridgeSnapshots(live);
@@ -6430,6 +6456,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         windowsShareTargets: probe.windowsShareTargets,
         topologyScanStatus: probe.topologyScanStatus,
         sshAliases: probe.sshAliases,
+        clockOffsetMs: probe.clockOffsetMs,
         scannedAtMs: Date.now(),
         probeSeq: ++probeCommitSeq,
       },

@@ -5534,12 +5534,51 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
       assert.match(symRes.error ?? "", /unsafe/i);
       assert.equal(existsSync(prepSym.statusPath), false);
     }
+
+    // d) R8 P2 #2: Cancelled startup retains tombstone so late shell writes are swept on dispose / restart!
+    const prepCancel = await svc.prepareTerminalStartup(sess1.sessionId);
+    await svc.pollTerminalStartup(sess1.sessionId, prepCancel.token, true);
+    assert.equal((await svc.pollTerminalStartup(sess1.sessionId, prepCancel.token)).status, "error");
+    // Simulate late shell write arriving AFTER cleanup before kill landed:
+    writeFileSync(prepCancel.statusPath, "OK\n", "utf8");
+    assert.equal(existsSync(prepCancel.statusPath), true);
+
+    // e) R8 P2 #3: Token cap (64) MUST reject excess concurrent prepares WITHOUT evicting active launches!
+    const activeBatch = await Promise.all(
+      Array.from({ length: 64 }, () => svc.prepareTerminalStartup(sess1.sessionId)),
+    );
+    assert.equal(activeBatch.length, 64);
+    await assert.rejects(() => svc.prepareTerminalStartup(sess1.sessionId), /Too many concurrent/i);
+    // The very first active token MUST still be alive (never evicted by later prepares)!
+    writeFileSync(activeBatch[0].statusPath, "OK\n", "utf8");
+    assertDeepEqualPlain(await svc.pollTerminalStartup(sess1.sessionId, activeBatch[0].token), { status: "ok" });
+    for (const item of activeBatch) {
+      await svc.pollTerminalStartup(sess1.sessionId, item.token, true);
+    }
+
+    // Dispose MUST unlink late-written cancelled status file!
+    await svc.dispose();
+    assert.equal(existsSync(prepCancel.statusPath), false, "Late-written cancelled status file MUST be swept on dispose");
+
+    // Restart sweep: stale *.txt files left in term-status/ from a prior daemon run MUST be cleaned during init()!
+    const stalePath = join(dataDir, "term-status", "stale-from-crash.txt");
+    writeFileSync(stalePath, "OK\n", "utf8");
+    const svcRestart = new FilePortService({
+      dataDir,
+      resolveWorkspaceDirectory: async () => wsDir,
+    });
+    try {
+      await svcRestart.init();
+      assert.equal(existsSync(stalePath), false, "Stale term-status files MUST be swept on service init()");
+    } finally {
+      await svcRestart.dispose();
+    }
   } finally {
     await svc.dispose();
     rmSync(tmpSvc, { recursive: true, force: true });
   }
 
-  // 2. R7 P1 #4: Direct AND stdin Windows SSH launch commands enforce absolute UTC epoch deadline $dlAt before spawning wt.exe / ssh.exe!
+  // 2. R7 P1 #4 & R8 P1 #1: Direct AND stdin Windows SSH launch commands convert deadline to desktop clock via ===FP_NOW=...===!
   const env = await loadZeroInstallBundle({});
   const targetEpoch = Date.now() + 8_000;
   const directWithEpoch = env.localDesktop.buildWindowsSshLaunchCommand(
@@ -5574,8 +5613,117 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
   const localDesktopSrc = readFileSync(join(repoRoot, "client", "local-desktop.ts"), "utf8");
   assert.ok(
     localDesktopSrc.includes('if (code === "LAUNCH_TIMEOUT")') &&
-      localDesktopSrc.includes("WIN_SSH_EPOCH_DELIVERY_RESERVE_MS"),
-    "Client launch parser MUST map LAUNCH_TIMEOUT to timeout status and compute epoch reserve",
+      localDesktopSrc.includes("WIN_SSH_EPOCH_DELIVERY_RESERVE_MS") &&
+      localDesktopSrc.includes("state.clockOffsetMs"),
+    "Client launch parser MUST map LAUNCH_TIMEOUT to timeout status and convert deadline using calibrated clockOffsetMs",
+  );
+
+  // R8 P1 #1 end-to-end test: Remote Windows desktop whose clock is +10,000ms AHEAD of browser MUST convert
+  // $dlAt into the desktop's own clock (so $dlAt - desktopNow is ~+8,800ms, NOT -1,200ms)!
+  const skewAheadMs = 10_000;
+  let capturedSshArgs: string[] = [];
+  const skewedWinEnv = await loadZeroInstallBundle({
+    navigatorMock: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+    initialLocalStorage: {
+      "@paseo:daemon-registry": JSON.stringify([
+        {
+          serverId: "srv_win_skew",
+          label: "RemoteWinSkew",
+          connections: [{ id: "rel-win", type: "relay", url: "https://relay.example.test" }],
+        },
+        {
+          serverId: "srv_dev_rem",
+          label: "DevBox",
+          connections: [{ id: "ssh-dev", type: "remoteSsh", host: "alice@devbox.internal", daemonPort: 6767 }],
+        },
+      ]),
+    },
+    paseoClients: new Map<string, unknown>([
+      [
+        "srv_win_skew",
+        {
+          hosts: {
+            list: async () => ({
+              self: { serverId: "srv_win_skew", label: "RemoteWinSkew" },
+              hosts: [{ serverId: "srv_dev_rem", label: "DevBox" }],
+            }),
+          },
+          workspaces: {
+            list: async () => ({
+              entries: [{ id: "wks_win_skew", name: "FilePort Desktop Bridge", workspaceDirectory: "C:\\Users\\alice" }],
+            }),
+            create: async () => ({ id: "wks_win_skew", directory: "C:\\Users\\alice" }),
+          },
+          terminals: {
+            create: async (opts: { name?: string; command?: string; args?: string[] }) => {
+              if (opts.name === "FilePort Probe") {
+                const skewedDesktopNow = Date.now() + skewAheadMs;
+                const probeLines = [
+                  "WIN32",
+                  "HOME=C:\\Users\\alice",
+                  "GUI=1",
+                  "===FP_SMB===",
+                  "===FP_NET===",
+                  "===FP_VOL_OK=1===",
+                  "===FP_VOL===",
+                  "C:\\",
+                  "===FP_SSH===",
+                  `===FP_NOW=${skewedDesktopNow}===`,
+                  "===FP_END===",
+                ];
+                return {
+                  id: "probe-win-skew",
+                  capture: async () => ({ lines: probeLines, totalLines: probeLines.length }),
+                  kill: async () => {},
+                };
+              }
+              capturedSshArgs = opts.args ?? [];
+              return {
+                id: "launch-win-skew",
+                capture: async () => ({ lines: ["===FP_LAUNCH_TERM=WT===", "===FP_LAUNCH_OK==="], totalLines: 2 }),
+                kill: async () => {},
+              };
+            },
+          },
+        },
+      ],
+    ]),
+  });
+  const skewTarget = await skewedWinEnv.localDesktop.resolveDesktopExecutionTarget({
+    currentHostId: "srv_dev_rem",
+    preferredDesktopHostId: "srv_win_skew",
+    hosts: [
+      { serverId: "srv_win_skew", label: "RemoteWinSkew", status: "online" },
+      { serverId: "srv_dev_rem", label: "DevBox", status: "online" },
+    ],
+  });
+  assert.equal(skewTarget.kind, "remote_bridge");
+  if (skewTarget.kind !== "remote_bridge") throw new Error("unreachable");
+  const beforeSshMs = Date.now();
+  const skewRes = await skewTarget.bridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_dev_rem",
+    remoteHostName: "DevBox",
+    remotePath: "/srv/repo/src/index.ts",
+    remoteParentDir: "/srv/repo/src",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
+    sshTargetHint: "alice@devbox.internal",
+    targetKind: "file",
+    action: "open-ssh-terminal",
+  });
+  assert.equal(skewRes.status, "launched");
+  const encIdx = capturedSshArgs.indexOf("-EncodedCommand");
+  assert.ok(encIdx >= 0 && capturedSshArgs[encIdx + 1]);
+  const decodedDirectOuter = Buffer.from(capturedSshArgs[encIdx + 1], "base64").toString("utf16le");
+  const dlAtMatch = /\$dlAt=\[int64\](\d+);/.exec(decodedDirectOuter);
+  assert.ok(dlAtMatch, `Expected calibrated $dlAt in direct Windows SSH launcher, got: ${decodedDirectOuter}`);
+  const sentDesktopDlAt = Number(dlAtMatch[1]);
+  const expectedDesktopNow = beforeSshMs + skewAheadMs;
+  const remOnDesktop = sentDesktopDlAt - expectedDesktopNow;
+  assert.ok(
+    remOnDesktop >= 7_000 && remOnDesktop <= 9_500,
+    `Calibrated $dlAt on +10s skewed remote Windows desktop MUST leave ~8,800ms on the desktop clock (not negative!), got ${remOnDesktop}ms`,
   );
 
   // Live Windows CI check: expired $dlAt aborts cleanly with LAUNCH_TIMEOUT BEFORE spawning wt.exe or ssh.exe!
