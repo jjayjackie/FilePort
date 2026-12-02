@@ -96,8 +96,9 @@ const VERIFIED_LAUNCH_TIMEOUT_MS = 10_000;
 const WIN_SSH_MIN_HANDOFF_BUDGET_MS = 1_500;
 const WIN_SSH_MAX_HANDOFF_BUDGET_MS = 5_500;
 const WIN_SSH_STDIN_POST_GO_RESERVE_MS = 1_500;
-const WIN_SSH_RETURN_RESERVE_MS = 600;
+const WIN_SSH_RETURN_RESERVE_MS = 250;
 const WIN_SSH_DYNAMIC_DL_MARKER = "DL=__DYNAMIC_DL__";
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
 /** Monotonic clock in milliseconds (immune to browser wall-clock jumps / NTP steps). */
 function monotonicNowMs(): number {
@@ -263,9 +264,10 @@ export function clearZeroInstallDesktopCache(): void {
 
 function withTimeout<T, F = T>(promise: Promise<T>, timeoutMs: number, fallback: F): Promise<T | F> {
   if (timeoutMs <= 0) return Promise.resolve(fallback);
+  const safeTimeoutMs = Math.min(Math.floor(timeoutMs), MAX_SAFE_TIMER_MS);
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<F>((resolve) => {
-    timer = setTimeout(() => resolve(fallback), timeoutMs);
+    timer = setTimeout(() => resolve(fallback), safeTimeoutMs);
   });
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer !== null) clearTimeout(timer);
@@ -969,7 +971,7 @@ async function runLocalHostProbe(
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
     'Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
 
-  const deadline = Date.now() + (isWinHost ? PROBE_TIMEOUT_WIN_MS : PROBE_TIMEOUT_POSIX_MS);
+  const deadline = monotonicNowMs() + (isWinHost ? PROBE_TIMEOUT_WIN_MS : PROBE_TIMEOUT_POSIX_MS);
   const handle = await createBoundedTerminal(
     api,
     {
@@ -980,7 +982,7 @@ async function runLocalHostProbe(
       args: isWinHost ? ["-NoProfile", "-NonInteractive", "-Command", winProbe] : ["-c", posixProbe],
       size: { rows: 80, cols: 1000 },
     },
-    Math.max(50, deadline - Date.now()),
+    Math.max(50, deadline - monotonicNowMs()),
   );
   if (!handle) {
     return null;
@@ -991,7 +993,7 @@ async function runLocalHostProbe(
   let unchangedPolls = 0;
   try {
     while (true) {
-      const remaining = deadline - Date.now();
+      const remaining = deadline - monotonicNowMs();
       if (remaining <= 0) break;
       const cap = await withTimeout(
         handle.capture({ stripAnsi: true }).catch(() => null),
@@ -1013,7 +1015,7 @@ async function runLocalHostProbe(
       } else {
         unchangedPolls += 1;
       }
-      const afterWait = deadline - Date.now();
+      const afterWait = deadline - monotonicNowMs();
       if (afterWait <= 0) break;
       const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
       await delayMs(Math.min(stepDelay, afterWait));
@@ -3025,20 +3027,23 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "    $pSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)));",
   "    $pSrv = New-Object IO.Pipes.NamedPipeServerStream($pn, [IO.Pipes.PipeDirection]::InOut, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous, 1024, 65536, $pSec);",
   "    $pAr = $pSrv.BeginWaitForConnection($null, $null);",
-  "    $pInner = 'function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$cl=New-Object IO.Pipes.NamedPipeClientStream(''.'',''' + $pn + ''',[IO.Pipes.PipeDirection]::InOut);$pr=$null;try{$cl.Connect(4000);$rdr=New-Object IO.StreamReader($cl,[Text.Encoding]::UTF8,$false,4096,$true);$line=$rdr.ReadLine();$j=$line|ConvertFrom-Json;if($j.t -ne ''' + $tk + '''){exit 77};$a=@($j.a|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[string]$j.s;$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};$st=if($null -eq $pr){''FAIL:''}elseif(-not $pr.WaitForExit(150) -or $pr.ExitCode -eq 0){''OK:''}else{''EXITED:''};$ack=[Text.Encoding]::UTF8.GetBytes($st+''' + $tk + '''+\"`n\");try{$cl.Write($ack,0,$ack.Length);$cl.Flush()}catch{}}finally{$cl.Dispose()};if($pr){$pr.WaitForExit();exit $pr.ExitCode}else{exit 78}';",
+  "    $connBudget = [Math]::Max(500, [int]($wtAvail * 0.55));",
+  "    $pInner = 'function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$cl=New-Object IO.Pipes.NamedPipeClientStream(''.'',''' + $pn + ''',[IO.Pipes.PipeDirection]::InOut);$pr=$null;try{$cl.Connect(' + $connBudget + ');$psw=[Diagnostics.Stopwatch]::StartNew();$rdr=New-Object IO.StreamReader($cl,[Text.Encoding]::UTF8,$false,4096,$true);$line=$rdr.ReadLine();if($null -eq $line){exit 78};$j=$line|ConvertFrom-Json;if($j.t -ne ''' + $tk + '''){exit 77};$jb=[int]$j.b;if($jb -gt 0 -and ($psw.ElapsedMilliseconds + 250) -ge $jb){exit 79};$a=@($j.a|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[string]$j.s;$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;if($jb -gt 0 -and ($psw.ElapsedMilliseconds + 250) -ge $jb){exit 79};try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};$st=if($null -eq $pr){''FAIL:''}elseif(-not $pr.WaitForExit(150) -or $pr.ExitCode -eq 0){''OK:''}else{''EXITED:''};$ack=[Text.Encoding]::UTF8.GetBytes($st+''' + $tk + '''+\"`n\");try{$cl.Write($ack,0,$ack.Length);$cl.Flush()}catch{}}finally{$cl.Dispose()};if($pr){$pr.WaitForExit();exit $pr.ExitCode}else{exit 78}';",
   "    $pB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pInner));",
   "    $psi = New-Object Diagnostics.ProcessStartInfo;",
   "    $psi.FileName = $wt; $psi.Arguments = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $pB64; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
   "    $pr = [Diagnostics.Process]::Start($psi);",
   "    if ($pr) {",
-  "      $conn = $false; $connCap = [int]$dlSw.ElapsedMilliseconds + [Math]::Max(500, [int]($wtAvail * 0.55));",
+  "      $conn = $false; $connCap = [int]$dlSw.ElapsedMilliseconds + $connBudget;",
   "      while ($dlSw.ElapsedMilliseconds -lt $connCap -and (FpRem) -gt 0) {",
   "        if ($pAr.AsyncWaitHandle.WaitOne(40)) { try { $pSrv.EndWaitForConnection($pAr); $conn = $true } catch {}; break }",
   "        if ($pr.HasExited -and $pr.ExitCode -ne 0) { break }",
   "      }",
   "      if ($conn) {",
+  "        $bRem = FpRem;",
+  "        if ($bRem -lt 300) { FpBlk 'LAUNCH_TIMEOUT' }",
   "        $dispatched = $true;",
-  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk } | ConvertTo-Json -Compress) + \"`n\"));",
+  "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk; b = $bRem } | ConvertTo-Json -Compress) + \"`n\"));",
   "        $wrRem = [Math]::Min(1200, [Math]::Max(1, (FpRem)));",
   "        $wrAr = $pSrv.BeginWrite($pay, 0, $pay.Length, $null, $null);",
   "        if ($wrAr.AsyncWaitHandle.WaitOne($wrRem)) {",
@@ -7626,7 +7631,7 @@ async function probeExistingPrefixesBatchOnDaemon(
     ];
   }
 
-  const deadline = Date.now() + PREFIX_PROBE_TIMEOUT_MS;
+  const deadline = monotonicNowMs() + PREFIX_PROBE_TIMEOUT_MS;
   const handle = await createBoundedTerminal(
     api,
     {
@@ -7637,7 +7642,7 @@ async function probeExistingPrefixesBatchOnDaemon(
       args,
       size: { rows: 64, cols: 240 },
     },
-    Math.max(50, deadline - Date.now()),
+    Math.max(50, deadline - monotonicNowMs()),
   );
   if (!handle) {
     return hits;
@@ -7685,7 +7690,7 @@ async function probeExistingPrefixesBatchOnDaemon(
       if (getWriteOutcome() === "unauthorized") {
         return new Set<number>();
       }
-      const remaining = deadline - Date.now();
+      const remaining = deadline - monotonicNowMs();
       if (remaining <= 0) break;
       const cap = await withTimeout(
         handle.capture({ stripAnsi: true }).catch(() => null),
@@ -7735,7 +7740,7 @@ async function probeExistingPrefixesBatchOnDaemon(
       if (curOutcome === "failed" || curOutcome === "timeout") {
         break;
       }
-      const afterWait = deadline - Date.now();
+      const afterWait = deadline - monotonicNowMs();
       if (afterWait <= 0) break;
       const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
       await delayMs(Math.min(stepDelay, afterWait));

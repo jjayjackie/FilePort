@@ -5599,14 +5599,20 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     await svc.dispose();
     assert.equal(existsSync(prepCancel.statusPath), false, "Late-written cancelled status file MUST be swept on dispose");
 
-    // Restart sweep (R9 P2 #4): stale *.txt files (> 60s old) MUST be swept on init(), while fresh files belonging
-    // to another concurrent live worker MUST be preserved untouched!
+    // Restart sweep (R9 P2 #4 + R11 P2 #3 & #4):
+    // - Stale *.txt files (> 60s old) MUST be swept on init()
+    // - Fresh files belonging to another concurrent live worker MUST be preserved untouched
+    // - Future-dated (+30d) files MUST NOT overflow Node's 32-bit timer cap or spin (bounded by untrackedStatusFirstSeen!)
     const stalePath = join(dataDir, "term-status", "stale-from-crash.txt");
     const freshLiveWorkerPath = join(dataDir, "term-status", "live-other-worker.txt");
+    const futureDatedPath = join(dataDir, "term-status", "future-mtime.txt");
     writeFileSync(stalePath, "OK\n", "utf8");
     const oldTime = new Date(Date.now() - 120_000);
     utimesSync(stalePath, oldTime, oldTime);
     writeFileSync(freshLiveWorkerPath, "OK\n", "utf8");
+    writeFileSync(futureDatedPath, "OK\n", "utf8");
+    const futureTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    utimesSync(futureDatedPath, futureTime, futureTime);
     const svcRestart = new FilePortService({
       dataDir,
       resolveWorkspaceDirectory: async () => wsDir,
@@ -5619,6 +5625,11 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
         true,
         "Fresh term-status files belonging to another live worker MUST NOT be deleted during init()",
       );
+      assert.equal(
+        existsSync(futureDatedPath),
+        true,
+        "Future-dated status file is tracked via observed age without overflowing setTimeout",
+      );
     } finally {
       await svcRestart.dispose();
     }
@@ -5627,19 +5638,26 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     rmSync(tmpSvc, { recursive: true, force: true });
   }
 
-  // R9/R10 P2 source invariants: full owner-SID check on cached term-status dir init, synchronous cancel mutation before unlink, and follow-up sweep timer
+  // R9/R10/R11 P2 source invariants: full owner-SID check, synchronous cancel mutation, observed-age sweep cap, post-init follow-up, and child deadline guard!
   const svcSrc = readFileSync(join(repoRoot, "server", "service.ts"), "utf8");
   assert.ok(
     svcSrc.includes("ensurePrivateDir(statusDir, false)") &&
       svcSrc.includes("entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;") &&
-      svcSrc.includes("staleTermStatusSweepTimer") &&
+      svcSrc.includes("untrackedStatusFirstSeen") &&
+      svcSrc.includes("sweepStaleTermStatusFiles(true)") &&
       svcSrc.indexOf("entry.cleaned = true;") < svcSrc.indexOf("await unlink(statusPath).catch"),
-    "Server term-status MUST verify child owner SID, schedule follow-up stale sweeps, and update tombstone synchronously before awaiting unlink",
+    "Server term-status MUST verify child owner SID, bound future-dated sweeps via observed age, schedule post-init follow-up, and update tombstone synchronously before unlink",
+  );
+  const srvLaunchSrc = readFileSync(join(repoRoot, "server", "desktop", "launch.ts"), "utf8");
+  assert.ok(
+    srvLaunchSrc.includes("$psw=[Diagnostics.Stopwatch]::StartNew()") &&
+      srvLaunchSrc.includes("($psw.ElapsedMilliseconds + 250) -ge $jb"),
+    "Server Windows Terminal SSH child MUST enforce monotonic budget $jb before calling Process::Start",
   );
 
-  // 2. R7/R8/R9/R10 Windows SSH monotonic deadline & READY->DL+RM->GO handshake:
-  //    - Pure monotonic Stopwatch (`$dlSw` + `$readySw` started BEFORE READY) + browser `monotonicNowMs()` (`performance.now()`)
-  //    - Deflated outer stdin script (~10.5K) eliminates 6.6 KB `S+` PTY streaming (1 single ~200B PTY write on short launches!)
+  // 2. R7/R8/R9/R10/R11 Windows SSH monotonic deadline & READY->DL+RM->GO handshake + child deadline guard:
+  //    - Pure monotonic Stopwatch (`$dlSw` + `$readySw` + child `$psw` checking `$jb`) + browser `monotonicNowMs()`
+  //    - Deflated outer stdin script (~11.5K) eliminates 6.6 KB `S+` PTY streaming (1 single ~200B PTY write on short launches!)
   const env = await loadZeroInstallBundle({});
   const directShort = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, false);
   assert.equal(directShort.mode, "direct");
@@ -5647,8 +5665,9 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     directShort.script.includes("$dlSw = [Diagnostics.Stopwatch]::StartNew();") &&
       directShort.script.includes("function FpRem") &&
       directShort.script.includes("FpBlk 'LAUNCH_TIMEOUT'") &&
+      directShort.script.includes("($psw.ElapsedMilliseconds + 250) -ge $jb") &&
       !directShort.script.includes("ToUnixTimeMilliseconds"),
-    "Windows SSH launcher MUST use a pure monotonic Stopwatch (zero wall-clock epoch comparisons)",
+    "Windows SSH launcher & WT child MUST enforce pure monotonic Stopwatch deadlines before spawning SSH",
   );
   // Live mode (`dynamicStdinDeadline = true`) ALWAYS forces compact deflated stdin READY -> DL+RM -> GO with ZERO `S+` lines!
   const liveShortStdin = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
@@ -5663,9 +5682,11 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
   assert.ok(
     localDesktopSrc.includes('if (code === "LAUNCH_TIMEOUT")') &&
       localDesktopSrc.includes("function monotonicNowMs()") &&
+      localDesktopSrc.includes("const deadline = monotonicNowMs() + PREFIX_PROBE_TIMEOUT_MS;") &&
+      localDesktopSrc.includes("MAX_SAFE_TIMER_MS") &&
       !localDesktopSrc.includes("clockOffsetMs") &&
       !localDesktopSrc.includes("===FP_NOW="),
-    "Client Windows SSH path MUST use monotonicNowMs() and READY->DL+RM->GO without wall-clock offset state",
+    "Client Windows SSH & AutoMap MUST both use monotonicNowMs() with safe timer clamping and zero wall-clock offset state",
   );
 
   // End-to-end test: remote Windows desktop with `# ===FP_NOW=1===` in .ssh/config + delayed READY capture

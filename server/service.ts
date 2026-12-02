@@ -136,7 +136,7 @@ export class FilePortService {
         // BEFORE reading recovery evidence, pairing state, grants, or mappings!
         await ensurePrivateDir(this.dataDir);
         await migrateLegacyPluginDataIfNeeded(this.dataDir);
-        await this.sweepStaleTermStatusFiles();
+        await this.sweepStaleTermStatusFiles(true);
         await this.getHostInstanceId();
         await this.journal.ensureLoaded();
         await this.roots.ensureInitialized();
@@ -405,9 +405,10 @@ export class FilePortService {
   private termStartupSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private termStartupSweepAtMs = 0;
   private staleTermStatusSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly untrackedStatusFirstSeen = new Map<string, number>();
   private disposed = false;
 
-  private async sweepStaleTermStatusFiles(): Promise<void> {
+  private async sweepStaleTermStatusFiles(schedulePostInitFollowUp = false): Promise<void> {
     if (this.disposed) return;
     if (this.staleTermStatusSweepTimer) {
       clearTimeout(this.staleTermStatusSweepTimer);
@@ -415,34 +416,64 @@ export class FilePortService {
     }
     const statusDir = join(this.dataDir, "term-status");
     const dirSt = await lstat(statusDir).catch(() => null);
-    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
-    const now = Date.now();
-    const trackedPaths = new Set<string>();
-    for (const entry of this.pendingTermStartups.values()) {
-      trackedPaths.add(entry.statusPath);
-    }
     let earliestFollowUp = Number.POSITIVE_INFINITY;
-    const names = await readdir(statusDir).catch(() => []);
-    for (const name of names) {
-      if (!name.endsWith(".txt")) continue;
-      const full = join(statusDir, name);
-      if (trackedPaths.has(full)) continue;
-      const st = await lstat(full).catch(() => null);
-      if (!st || !st.isFile() || st.isSymbolicLink()) continue;
-      if (now - st.mtimeMs >= TERM_STARTUP_STALE_SWEEP_AGE_MS) {
-        await unlink(full).catch(() => {});
-      } else {
-        const dueAt = st.mtimeMs + TERM_STARTUP_STALE_SWEEP_AGE_MS;
-        if (dueAt < earliestFollowUp) earliestFollowUp = dueAt;
+    if (dirSt && !dirSt.isSymbolicLink() && dirSt.isDirectory()) {
+      const now = Date.now();
+      const trackedPaths = new Set<string>();
+      for (const entry of this.pendingTermStartups.values()) {
+        trackedPaths.add(entry.statusPath);
       }
+      const seenUntracked = new Set<string>();
+      const names = await readdir(statusDir).catch(() => []);
+      for (const name of names) {
+        if (!name.endsWith(".txt")) continue;
+        const full = join(statusDir, name);
+        if (trackedPaths.has(full)) continue;
+        const st = await lstat(full).catch(() => null);
+        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+        const firstSeen = this.untrackedStatusFirstSeen.get(full) ?? now;
+        const ageByMtime = now - st.mtimeMs;
+        const ageByObserved = now - firstSeen;
+        if (ageByMtime >= TERM_STARTUP_STALE_SWEEP_AGE_MS || ageByObserved >= TERM_STARTUP_STALE_SWEEP_AGE_MS) {
+          this.untrackedStatusFirstSeen.delete(full);
+          await unlink(full).catch(() => {});
+        } else {
+          seenUntracked.add(full);
+          if (!this.untrackedStatusFirstSeen.has(full)) {
+            this.untrackedStatusFirstSeen.set(full, firstSeen);
+          }
+          // Bound due time by `firstSeen + TTL*2` so future-dated mtime files never overflow
+          // Node's 32-bit setTimeout limit or spin, and still get swept after 60s of observation!
+          const mtimeDue =
+            st.mtimeMs <= now ? st.mtimeMs + TERM_STARTUP_STALE_SWEEP_AGE_MS : Number.POSITIVE_INFINITY;
+          const observedDue = firstSeen + TERM_STARTUP_STALE_SWEEP_AGE_MS;
+          const dueAt = Math.min(mtimeDue, observedDue);
+          if (dueAt < earliestFollowUp) earliestFollowUp = dueAt;
+        }
+      }
+      for (const key of [...this.untrackedStatusFirstSeen.keys()]) {
+        if (!seenUntracked.has(key)) {
+          this.untrackedStatusFirstSeen.delete(key);
+        }
+      }
+    } else {
+      this.untrackedStatusFirstSeen.clear();
+    }
+    if (schedulePostInitFollowUp && !Number.isFinite(earliestFollowUp)) {
+      // Schedule one post-init sweep so a wrapper paused across a reload that writes after an
+      // empty startup scan is still discovered and cleaned up without waiting for another restart.
+      earliestFollowUp = Date.now() + TERM_STARTUP_STALE_SWEEP_AGE_MS;
     }
     if (Number.isFinite(earliestFollowUp) && !this.disposed && !this.staleTermStatusSweepTimer) {
-      const delay = Math.max(50, earliestFollowUp - Date.now() + 50);
+      const delay = Math.min(
+        TERM_STARTUP_STALE_SWEEP_AGE_MS + 50,
+        Math.max(50, earliestFollowUp - Date.now() + 50),
+      );
       const timer = setTimeout(() => {
         if (this.staleTermStatusSweepTimer === timer) {
           this.staleTermStatusSweepTimer = null;
         }
-        void this.sweepStaleTermStatusFiles().catch(() => {});
+        void this.sweepStaleTermStatusFiles(false).catch(() => {});
       }, delay);
       if (typeof (timer as { unref?: () => void }).unref === "function") {
         (timer as { unref: () => void }).unref();
@@ -652,6 +683,7 @@ export class FilePortService {
       clearTimeout(this.staleTermStatusSweepTimer);
       this.staleTermStatusSweepTimer = null;
     }
+    this.untrackedStatusFirstSeen.clear();
     this.termStatusDirIdentity = null;
     this.termStatusDirInitPromise = null;
     for (const entry of this.pendingTermStartups.values()) {
