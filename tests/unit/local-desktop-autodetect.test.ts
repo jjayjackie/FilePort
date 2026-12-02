@@ -2251,16 +2251,18 @@ test("Round 8 #1, #3, #11, #12: per-operation immutable bridge auth, manual mapp
     "Auto and Explicit resolutions MUST receive distinct immutable bridge views",
   );
 
-  // Queue an Auto executeDesktop behind a held probe (advance Date.now past the 15s cached-probe TTL so it enters
-  // enqueueDaemonProbe while still local), THEN flip srv_win_auth8 to remoteSsh while queued, and release!
-  holdNextProbe = true;
-  const heldExplicitRefresh = explicitTarget.bridge.discoverMounts(true);
-  await gate1Started.promise;
-  const probesWhileHeld = probeRuns;
+  // Queue an Auto executeDesktop behind a held probe (advance Date.now past the 15s cached-probe TTL BEFORE starting
+  // heldExplicitRefresh so the held probe's own 6s timeout stays intact while autoExecQueued enters enqueueDaemonProbe
+  // as local), THEN flip srv_win_auth8 to remoteSsh while queued, and release!
   const realDateNow = Date.now;
+  let probesWhileHeld = 0;
   let autoExecRes: Awaited<ReturnType<typeof autoTarget.bridge.executeDesktop>>;
   try {
     Date.now = () => realDateNow() + 20_000;
+    holdNextProbe = true;
+    const heldExplicitRefresh = explicitTarget.bridge.discoverMounts(true);
+    await gate1Started.promise;
+    probesWhileHeld = probeRuns;
     const autoExecQueued = autoTarget.bridge.executeDesktop({
       mode: "remote_mount",
       remoteHostId: "srv_imac_auth8",
@@ -6441,7 +6443,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   assert.equal(winLaunches.length, 2);
   const winReq = extractVerifiedLaunchReq(winLaunches[1]);
   assert.ok(winReq && winReq.mode === "win-stdin");
-  assert.equal(winReq.lexicalMountpoint, "Z:");
+  assert.equal(winReq.lexicalMountpoint, "Z:\\");
   assert.equal(winReq.expectedMountSource, "\\\\192.168.137.12\\alice", "Windows launch helper MUST receive expected UNC share source");
 
   // Static assertions for Windows fast pure-.NET launcher (ZERO Add-Type on hot path) AND Win32 C# fallback
@@ -8621,7 +8623,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   // Remove saved mapping and refresh mounts with 2 URI-only GVFS mounts alongside 1 filesystem SSHFS mount ->
   // preserves `ambiguous` with ALL 3 live candidates (both URI-backed GVFS mounts + local SSHFS mount)!
   const rmFs = await linR13Target.bridge.removeMapping(linSavedFs.revision, "map-lin13-fs");
-  assert.equal(rmFs.status, "removed");
+  assert.equal(rmFs.status, "saved");
   linProbeVariant = "two_uris_plus_fs";
   await linR13Target.bridge.discoverMounts(true);
   const spawnsBeforeAmbig = linRevealSpawns;

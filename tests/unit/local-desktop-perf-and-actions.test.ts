@@ -489,16 +489,17 @@ test("Bug #1 (Windows): zero-install restores all 5 desktop actions, uses zero-A
   });
   assert.equal(longCmd.fastPath, false, ">=248-char path MUST route to C# extended-length Win32 fallback");
   assert.ok(longCmd.script.includes("$T::Rv("), "C# reveal script MUST invoke FpWinPath::Rv");
-  assert.ok(longCmd.script.includes("function FpQExp($r)"), "C# fallback script MUST quote Explorer drive roots cleanly without trailing-backslash escape");
+  assert.ok(longCmd.script.includes("$T::QE("), "C# fallback script MUST quote Explorer drive roots via FpWinPath::QE without trailing-backslash escape");
   const longCsB64 = longCmd.stdinInput
     .replace(/\r\n/g, "\n")
     .split("\n")
     .filter((ln) => ln.startsWith("CS+"))
     .map((ln) => ln.slice(3))
     .join("");
+  const longCsSrc = Buffer.from(longCsB64, "base64").toString("utf8");
   assert.ok(
-    Buffer.from(longCsB64, "base64").toString("utf8").includes("SHOpenFolderAndSelectItems"),
-    "Decoded CS+ payload in long-path reveal MUST contain SHOpenFolderAndSelectItems",
+    longCsSrc.includes("SHOpenFolderAndSelectItems") && longCsSrc.includes("public static S QE(S r)"),
+    "Decoded CS+ payload in long-path reveal MUST contain SHOpenFolderAndSelectItems and FpWinPath.QE",
   );
 
   // 8. LAUNCH_FAIL / UNSUPPORTED_ACTION map cleanly to unavailable (never launched!)
@@ -1711,7 +1712,7 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
     remoteHost: "192.168.137.12",
     remoteUser: null,
     remotePort: null,
-    remotePrefix: "/Users/victel",
+    remotePrefix: "/victel",
     remoteUri: null,
     mountRoot: null,
     fsType: "smb",
@@ -3371,7 +3372,7 @@ test("Round 3 Fixes (#1–#21): Win Base64/Pipe/Alias/LazySh, Linux re-walk/port
   //            with `localTargetPath` (mountvol check), and slow `executeAction` retry doesn't run redundant `discover(true)`!
   const tmpSrv = mkdtempSync(join(tmpdir(), "fp-r3-srv-"));
   try {
-    const mountDir = realpathSync(tmpSrv);
+    const mountDir = realpathSync.native(tmpSrv);
     const fileA = join(mountDir, "a,b.txt");
     writeFileSync(fileA, "hello", "utf8");
     let targetedVerifyCalls = 0;

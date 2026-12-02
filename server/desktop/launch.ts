@@ -1,7 +1,15 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, win32 as pathWin32 } from "node:path";
+import { isAbsolute, join, posix as pathPosix, win32 as pathWin32 } from "node:path";
 import { pathToFileURL } from "node:url";
+
+function posixPathToFileUrl(absPosixPath: string): string {
+  if (process.platform !== "win32") {
+    return pathToFileURL(absPosixPath).href;
+  }
+  const normalized = pathPosix.resolve(absPosixPath);
+  return `file://${normalized.split("/").map((seg) => encodeURIComponent(seg)).join("/")}`;
+}
 import { promisify } from "node:util";
 import { isSafeSshHost, isSafeSshUser, quotePosixSingleArg } from "../../shared/frames";
 import type { DesktopActionKind, EntryKind, PlatformFlavor, RemoteShellFlavor } from "../../shared/schemas";
@@ -177,9 +185,9 @@ export async function resolveTrustedPosixExecutable(
   for (const rawDir of pathDirs) {
     // Strictly ignore empty entries (which POSIX shells treat as `.`) and any non-absolute entries!
     if (!rawDir || !rawDir.startsWith("/")) continue;
-    const absDir = resolve(rawDir);
+    const absDir = pathPosix.resolve(rawDir);
     if (forbiddenDir && isPathWithin(forbiddenDir, absDir, "linux")) continue;
-    const candidate = join(absDir, executable);
+    const candidate = pathPosix.join(absDir, executable);
     const st = await stat(candidate).catch(() => null);
     if (!st || !st.isFile()) continue;
     const ok = await access(candidate, constants.X_OK)
@@ -690,7 +698,7 @@ export function buildWindowsVerifiedExplorerAliasCommand(
     "function FpR([string]$x){if($x.Length -eq 2 -and $x[1] -eq ':'){$x+'\\'}else{$x}}",
     "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
     "function FpQE([string]$x){$r=FpR $x;if($r.Length -eq 3 -and $r[1] -eq ':' -and $r[2] -eq '\\'){$r}else{'\"'+$r.TrimEnd('\\')+'\"'}}",
-    "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
     "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvExA',1).DefineDynamicModule('M').DefineType('FpSrvEx',0x100181)",
     "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
@@ -724,9 +732,9 @@ export function buildWindowsPidlRevealEncodedCommand(absPath: string, aliasPath?
     `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Path}')).Replace('/','\\')`,
     `$al=if('${b64Alias}'){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Alias}')).Replace('/','\\')}else{''}`,
     "function FpExt([string]$x){$r=if($x.Length -eq 2 -and $x[1] -eq ':'){$x+'\\'}else{$x};if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
-    "$D=[Runtime.InteropServices.DllImportAttribute]",
-    "$ca=$D.GetConstructor([type[]]@([string]))",
-    "$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$da=[Runtime.InteropServices.DllImportAttribute]",
+    "$ca=$da.GetConstructor([type[]]@([string]))",
+    "$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
     "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvShA',1).DefineDynamicModule('M').DefineType('FpSrvSh',0x100181)",
     "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false),@('ole32','CoInitializeEx',[int],@([IntPtr],[uint32]),$false),@('ole32','CoUninitialize',[void],@(),$false),@('shell32','ILCreateFromPathW',[IntPtr],@([string]),$false),@('shell32','SHOpenFolderAndSelectItems',[int],@([IntPtr],[uint32],[IntPtr],[uint32]),$false),@('shell32','ILFree',[void],@([IntPtr]),$false))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
@@ -750,7 +758,7 @@ const WIN_SRV_TERM_CHILD_TPL = [
   "if($gp -and $gp.TrimEnd('\\').Equals(([string]$c.d).TrimEnd('\\'),5)){",
   "[IO.Directory]::SetCurrentDirectory($gp);",
   "if([IO.Directory]::GetCurrentDirectory().TrimEnd('\\').Equals($gp.TrimEnd('\\'),5)){",
-  "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'));",
+  "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'));",
   "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSCA',1).DefineDynamicModule('M').DefineType('FpSCN',0x100181);",
   "$sp=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('CloseHandle',[bool],@([IntPtr])));",
   "foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};",
@@ -803,7 +811,7 @@ export function buildWindowsVerifiedTerminalEncodedCommand(
     "function FpR([string]$c){if($c.Length -eq 2 -and $c[1] -eq ':'){$c+'\\'}else{$c}}",
     "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
     "function FpQW([string]$a){'\"'+(($a -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\+)$','$1$1')+'\"'}",
-    "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
     "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvTA',1).DefineDynamicModule('M').DefineType('FpSrvT',0x100181)",
     "$specs=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32])),@('CloseHandle',[bool],@([IntPtr])))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[0],0x2016,$s[1],[type[]]$s[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))}",
@@ -917,7 +925,7 @@ export async function launchOpenContainingFolder(
     throw new Error("Missing local directory path for Open Containing Folder");
   }
 
-  const absDir = env.platform === "win32" ? target.localPath : resolve(target.localPath);
+  const absDir = env.platform === "win32" ? target.localPath : pathPosix.resolve(target.localPath);
 
   if (env.platform === "darwin") {
     await env.exec({ command: "/usr/bin/open", args: ["--", absDir], detached: true });
@@ -958,7 +966,7 @@ export async function launchOpenContainingFolder(
   }
 
   if (env.platform === "linux") {
-    const folderUri = pathToFileURL(absDir).href;
+    const folderUri = posixPathToFileUrl(absDir);
     const gdbusPath = await resolvePosixExecForEnv(env, "gdbus", absDir);
     if (gdbusPath) {
       try {
@@ -1084,7 +1092,7 @@ export async function launchRevealInFileManager(
     throw new Error("Missing local path for file manager reveal");
   }
 
-  const absPath = env.platform === "win32" ? target.localPath : resolve(target.localPath);
+  const absPath = env.platform === "win32" ? target.localPath : pathPosix.resolve(target.localPath);
 
   if (env.platform === "darwin") {
     const parentInScope = isRevealParentInScope(absPath, target.containmentRoots, "posix");
@@ -1102,11 +1110,11 @@ export async function launchRevealInFileManager(
   if (env.platform === "win32") {
     if (verifiedEntryKind === "directory") {
       const explorerPath =
-        (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
+        (await resolveWindowsExecForEnv(env, "explorer.exe", pathWin32.dirname(absPath))) ??
         defaultTrustedWindowsPath("explorer.exe");
       if (absPath.length > 259) {
         const psPath =
-          (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+          (await resolveWindowsExecForEnv(env, "powershell.exe", pathWin32.dirname(absPath))) ??
           defaultTrustedWindowsPath("powershell.exe");
         await env.exec({
           command: psPath,
@@ -1137,7 +1145,7 @@ export async function launchRevealInFileManager(
       throw new Error("Refusing to reveal a file whose parent lies outside the allowed mount or mapping root");
     }
     const psPath =
-      (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+      (await resolveWindowsExecForEnv(env, "powershell.exe", pathWin32.dirname(absPath))) ??
       defaultTrustedWindowsPath("powershell.exe");
     await env.exec({
       command: psPath,
@@ -1159,8 +1167,8 @@ export async function launchRevealInFileManager(
       throw new Error("Refusing to reveal a file whose parent lies outside the allowed mount or mapping root");
     }
     const revealSelfDir = verifiedEntryKind === "directory" && !parentInScope;
-    const fileUri = pathToFileURL(absPath).href;
-    const containingDir = verifiedEntryKind === "directory" ? absPath : dirname(absPath);
+    const fileUri = posixPathToFileUrl(absPath);
+    const containingDir = verifiedEntryKind === "directory" ? absPath : pathPosix.dirname(absPath);
     const gdbusPath = await resolvePosixExecForEnv(env, "gdbus", containingDir);
     if (gdbusPath) {
       try {
@@ -1238,7 +1246,7 @@ export async function launchOpenWithDefaultApp(
     throw new Error("Default app open requires a verified local path or Linux GVFS URI");
   }
 
-  const absPath = env.platform === "win32" ? localPath : resolve(localPath);
+  const absPath = env.platform === "win32" ? localPath : pathPosix.resolve(localPath);
 
   if (env.platform === "darwin") {
     await env.exec({ command: "/usr/bin/open", args: ["--", absPath], detached: true });
@@ -1247,11 +1255,11 @@ export async function launchOpenWithDefaultApp(
 
   if (env.platform === "win32") {
     const explorerPath =
-      (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
+      (await resolveWindowsExecForEnv(env, "explorer.exe", pathWin32.dirname(absPath))) ??
       defaultTrustedWindowsPath("explorer.exe");
     if (absPath.length > 259) {
       const psPath =
-        (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+        (await resolveWindowsExecForEnv(env, "powershell.exe", pathWin32.dirname(absPath))) ??
         defaultTrustedWindowsPath("powershell.exe");
       await env.exec({
         command: psPath,
@@ -1275,12 +1283,12 @@ export async function launchOpenWithDefaultApp(
   }
 
   if (env.platform === "linux") {
-    const gioPath = await resolvePosixExecForEnv(env, "gio", dirname(absPath));
+    const gioPath = await resolvePosixExecForEnv(env, "gio", pathPosix.dirname(absPath));
     if (gioPath) {
       await env.exec({ command: gioPath, args: ["open", absPath], detached: true });
       return { targetLabel: "Default App" };
     }
-    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", dirname(absPath));
+    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", pathPosix.dirname(absPath));
     if (xdgOpenPath) {
       await env.exec({ command: xdgOpenPath, args: [absPath], detached: true });
       return { targetLabel: "Default App" };
@@ -1304,7 +1312,7 @@ export async function launchNativeTerminalAtDir(
   if (!env.hasGuiSession()) {
     throw new Error("No interactive desktop GUI session is available on this host");
   }
-  const absDir = env.platform === "win32" ? localDir : resolve(localDir);
+  const absDir = env.platform === "win32" ? localDir : pathPosix.resolve(localDir);
 
   if (env.platform === "darwin") {
     const app = preferredTerminalId === "iTerm" ? "iTerm" : "Terminal";

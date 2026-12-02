@@ -218,11 +218,11 @@ export async function verifySingleWindowsMountLive(
     "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};" +
     "$r=$null;$c=-1;$nu=$null;" +
     "try{" +
-    "$D=[Runtime.InteropServices.DllImportAttribute];" +
+    "$da=[Runtime.InteropServices.DllImportAttribute];" +
     "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpWNet',1).DefineDynamicModule('M').DefineType('FpMpr',0x100181);" +
     "$m=$tb.DefineMethod('WNetGetConnectionW',0x2016,[uint32],[type[]]@([string],[Text.StringBuilder],[uint32].MakeByRefType()));" +
     "$m.SetImplementationFlags(128);" +
-    "$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($D.GetConstructor([type[]]@([string])),[object[]]@('mpr'),[Reflection.FieldInfo[]]@($D.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
+    "$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($da.GetConstructor([type[]]@([string])),[object[]]@('mpr'),[Reflection.FieldInfo[]]@($da.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
     "$nt=$tb.CreateType();" +
     "$sb=[Text.StringBuilder]::new(1024);[uint32]$ln=1024;" +
     `$c=$nt::WNetGetConnectionW('${driveColon}',$sb,[ref]$ln);` +

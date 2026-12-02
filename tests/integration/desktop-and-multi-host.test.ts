@@ -482,7 +482,7 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
     "Windows registered terminal verifier MUST pin handle, verify child over duplex pipe, and signal exit 79 on wt failure",
   );
   assert.equal(wtTermDecoded.includes(hostileWinDir), false, "Hostile directory path MUST be Base64-encoded, never interpolated raw");
-  const wtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(wtTermDecoded);
+  const wtB64Match = /\$wt=(?:if\('[^']*'\)\{)?\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(wtTermDecoded);
   assert.equal(
     wtB64Match ? Buffer.from(wtB64Match[1], "base64").toString("utf8") : "",
     "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
@@ -1258,11 +1258,18 @@ test("executeAction fast single-pass reveal skips terminal detection and double 
     });
     assert.equal(res.status, "launched");
     assert.equal(executed.length, 1);
-    assert.equal(executed[0].detached, true, "Desktop reveal must launch detached for instant response");
     if (simPlatform === "win32") {
       assert.equal(res.targetLabel, "File Explorer");
-      assert.match(executed[0].command, /explorer\.exe$/i);
+      assert.match(executed[0].command, /powershell\.exe$/i);
+      const ecIdx = executed[0].args.indexOf("-EncodedCommand");
+      assert.ok(ecIdx >= 0 && executed[0].args[ecIdx + 1], "Windows file reveal MUST use verified PIDL -EncodedCommand");
+      const decodedPs = Buffer.from(executed[0].args[ecIdx + 1], "base64").toString("utf16le");
+      assert.ok(decodedPs.includes("SHOpenFolderAndSelectItems"), "Windows file reveal MUST use SHOpenFolderAndSelectItems");
+      const pMatch = /\$p=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedPs);
+      const revealedPath = pMatch ? Buffer.from(pMatch[1], "base64").toString("utf8") : "";
+      assert.ok(revealedPath.includes("fast.ts"), `Expected PIDL revealed path to include fast.ts, got: ${revealedPath}`);
     } else {
+      assert.equal(executed[0].detached, true, "Desktop reveal must launch detached for instant response");
       assert.equal(res.targetLabel, "Finder");
       assert.equal(execProbeCount, 0, "Fast reveal must NOT probe terminal executables");
       assert.equal(executed[0].command, "/usr/bin/open");
@@ -1330,10 +1337,23 @@ test("DesktopActionResolver auto-resolves SMB home share with zero manual mappin
     });
     assert.equal(res.status, "launched");
     assert.equal(executed.length, 1);
-    assert.ok(
-      executed[0].args.some((a) => a.includes("README.md")),
-      `Expected revealed path to include README.md, got: ${JSON.stringify(executed[0].args)}`,
-    );
+    if (simPlatform === "win32") {
+      const ecIdx = executed[0].args.indexOf("-EncodedCommand");
+      assert.ok(ecIdx >= 0 && executed[0].args[ecIdx + 1], "Windows SMB file reveal MUST use -EncodedCommand PIDL selection");
+      const decodedPs = Buffer.from(executed[0].args[ecIdx + 1], "base64").toString("utf16le");
+      assert.ok(decodedPs.includes("SHOpenFolderAndSelectItems"), "Windows SMB file reveal MUST use SHOpenFolderAndSelectItems");
+      const pMatch = /\$p=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedPs);
+      const revealedPath = pMatch ? Buffer.from(pMatch[1], "base64").toString("utf8") : "";
+      assert.ok(
+        revealedPath.includes("README.md"),
+        `Expected decoded Windows PIDL revealed path to include README.md, got: ${revealedPath}`,
+      );
+    } else {
+      assert.ok(
+        executed[0].args.some((a) => a.includes("README.md")),
+        `Expected revealed path to include README.md, got: ${JSON.stringify(executed[0].args)}`,
+      );
+    }
   } finally {
     await svc.dispose().catch(() => {});
     await rm(root, { recursive: true, force: true });

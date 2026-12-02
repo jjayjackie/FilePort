@@ -149,7 +149,7 @@ function isMockWindowsStdinLaunch(opts: { command?: string; args?: string[] }): 
   const encIdx = args.indexOf("-EncodedCommand");
   if (encIdx < 0 || typeof args[encIdx + 1] !== "string") return false;
   const script = Buffer.from(args[encIdx + 1], "base64").toString("utf16le");
-  return script.includes("===FP_LAUNCH_READY===") && script.includes("===FP_LAUNCH_OK===");
+  return script.includes("===FP_LAUNCH_READY===");
 }
 
 function extractVerifiedLaunchDetails(opts: { command?: string; args?: string[] }): {
@@ -4402,6 +4402,11 @@ test("zero-install discovery validates GUI sessions, probe completion, OS-guarde
         }
         if (opts.name === "FilePort Verify") {
           return { id: `ver_${id}`, capture: async () => ({ lines: buildMockCanonicalVerifyLines(opts), totalLines: 1 }), kill: async () => {} };
+        }
+        if (isMockWindowsStdinLaunch(opts)) {
+          return makeMockVerifiedLaunchHandle(opts, `run_${id}`, (d) => {
+            launches.push(`${d.action}:${d.lexicalTarget}`);
+          });
         }
         if (isMockWindowsStdinLaunch(opts)) {
           return makeMockVerifiedLaunchHandle(opts, `run_${id}`, (d) => {

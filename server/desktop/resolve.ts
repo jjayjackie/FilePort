@@ -154,7 +154,10 @@ export class DesktopActionResolver {
   private async inspectAndContainLocalTarget(
     candidatePath: string,
     containmentRoots: string[],
-  ): Promise<{ ok: true; canonicalPath: string; actualKind: EntryKind; dev: string } | { ok: false; reason: string }> {
+  ): Promise<
+    | { ok: true; canonicalPath: string; canonicalRoots: string[]; actualKind: EntryKind; dev: string }
+    | { ok: false; reason: string }
+  > {
     if (this.localFlavor() === "win32" && isUnsafeWindowsNamespace(candidatePath)) {
       return { ok: false, reason: "Unsafe Windows device path rejected" };
     }
@@ -167,6 +170,7 @@ export class DesktopActionResolver {
     if (!canonicalTarget) {
       return { ok: false, reason: "Resolved target path cannot be canonically resolved (broken link or unreachable)" };
     }
+    const canonicalRoots: string[] = [];
     for (const root of containmentRoots) {
       const canonicalRoot = await realpath(root).catch(() => null);
       if (
@@ -179,6 +183,7 @@ export class DesktopActionResolver {
           reason: "Target symlink or path resolves outside the verified local mount or mapped prefix",
         };
       }
+      canonicalRoots.push(canonicalRoot);
     }
     const readable = await access(canonicalTarget, constants.R_OK)
       .then(() => true)
@@ -190,6 +195,7 @@ export class DesktopActionResolver {
     return {
       ok: true,
       canonicalPath: canonicalTarget,
+      canonicalRoots,
       actualKind: entryKindFromStats(finalStat),
       dev: String(finalStat.dev),
     };
@@ -299,6 +305,7 @@ export class DesktopActionResolver {
       const needsDirectoryTarget =
         effectiveAction === "open-native-terminal" || effectiveAction === "open-containing-folder";
       let finalPath = check.canonicalPath;
+      let finalCanonicalRoots = check.canonicalRoots;
       let finalKind: EntryKind = check.actualKind;
       let finalDev = check.dev;
       if (needsDirectoryTarget && check.actualKind !== "directory") {
@@ -320,6 +327,7 @@ export class DesktopActionResolver {
           };
         }
         finalPath = parentCheck.canonicalPath;
+        finalCanonicalRoots = parentCheck.canonicalRoots;
         finalKind = "directory";
         finalDev = parentCheck.dev;
       }
@@ -336,7 +344,7 @@ export class DesktopActionResolver {
         expectedMountId: null,
         expectedLiveInstanceId: null,
         expectedLocalDev: finalDev,
-        containmentRoots: [authorizingRootPath],
+        containmentRoots: finalCanonicalRoots,
         localMountpoint: null,
         localPath: finalPath,
         remoteUri: null,
@@ -734,6 +742,7 @@ export class DesktopActionResolver {
       const needsDirectoryTarget =
         input.action === "open-native-terminal" || input.action === "open-containing-folder";
       let targetPath = check.canonicalPath;
+      let targetCanonicalRoots = check.canonicalRoots;
       let lexicalTarget = chosen.localPath;
       let targetKind: EntryKind = check.actualKind;
       let targetDev = check.dev;
@@ -756,6 +765,7 @@ export class DesktopActionResolver {
           };
         }
         targetPath = parentCheck.canonicalPath;
+        targetCanonicalRoots = parentCheck.canonicalRoots;
         lexicalTarget = dirnameForFlavor(chosen.localPath, this.localFlavor());
         targetKind = "directory";
         targetDev = parentCheck.dev;
@@ -773,7 +783,7 @@ export class DesktopActionResolver {
         expectedMountId: canonicalMountCheck.mount.mountId,
         expectedLiveInstanceId: canonicalMountCheck.mount.liveInstanceId ?? null,
         expectedLocalDev: targetDev,
-        containmentRoots,
+        containmentRoots: targetCanonicalRoots,
         localMountpoint: canonicalMountCheck.mount.localMountpoint,
         localPath: targetPath,
         lexicalPath: lexicalTarget,
@@ -1076,6 +1086,7 @@ export class DesktopActionResolver {
         const needsDirectoryTarget =
           input.action === "open-native-terminal" || input.action === "open-containing-folder";
         let targetPath = check.canonicalPath;
+        let targetCanonicalRoots = check.canonicalRoots;
         let lexicalTarget = chosen.candidate.localPath;
         let targetKind: EntryKind = check.actualKind;
         let targetDev = check.dev;
@@ -1100,6 +1111,7 @@ export class DesktopActionResolver {
             };
           }
           targetPath = parentCheck.canonicalPath;
+          targetCanonicalRoots = parentCheck.canonicalRoots;
           lexicalTarget = dirnameForFlavor(chosen.candidate.localPath, this.localFlavor());
           targetKind = "directory";
           targetDev = parentCheck.dev;
@@ -1117,7 +1129,7 @@ export class DesktopActionResolver {
           expectedMountId: liveTargetCheck.mount.mountId,
           expectedLiveInstanceId: liveTargetCheck.mount.liveInstanceId ?? null,
           expectedLocalDev: targetDev,
-          containmentRoots: [liveTargetCheck.mount.localMountpoint],
+          containmentRoots: targetCanonicalRoots,
           localMountpoint: liveTargetCheck.mount.localMountpoint,
           localPath: targetPath,
           lexicalPath: lexicalTarget,
@@ -1433,6 +1445,7 @@ export class DesktopActionResolver {
       }
     }
 
+    let verifiedContainmentRoots = pending.containmentRoots;
     if (pending.localPath) {
       const recheck = await this.inspectAndContainLocalTarget(pending.localPath, pending.containmentRoots);
       const status = pending.expectedMountId ? "mount_offline" : "unavailable";
@@ -1446,6 +1459,7 @@ export class DesktopActionResolver {
         );
       }
       verifiedKind = recheck.actualKind;
+      verifiedContainmentRoots = recheck.canonicalRoots;
     }
 
     if (pending.effectiveAction === "open-default") {
@@ -1493,7 +1507,7 @@ export class DesktopActionResolver {
           aliasPath: pending.lexicalPath,
           remoteUri: pending.remoteUri,
           remoteMountBaseUri: pending.remoteMountBaseUri,
-          containmentRoots: pending.containmentRoots,
+          containmentRoots: verifiedContainmentRoots,
         },
         verifiedKind,
       );
