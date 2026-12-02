@@ -11009,6 +11009,8 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     "/Users/alice/repo",
     "posix",
     "/bin/zsh",
+    null,
+    { startupToken: "tok12345" },
   );
   assertDeepEqualPlain(posixZshOutOpts, {
     workspaceId: "wks-1",
@@ -11017,9 +11019,10 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     args: [
       "-f",
       "-c",
-      'builtin cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$0"',
+      'builtin cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "===FP_TERM_CD_OK:%s===\\n" "$2"; exec "$0"',
       "/bin/zsh",
       "/Users/alice/dir\x15name",
+      "tok12345",
     ],
   });
   const posixBashOutOpts = actions.buildIntegratedTerminalCreateOptions(
@@ -11028,6 +11031,8 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     "/Users/alice/repo",
     "posix",
     "/bin/bash",
+    null,
+    { startupToken: "tok12345" },
   );
   assertDeepEqualPlain(posixBashOutOpts, {
     workspaceId: "wks-1",
@@ -11035,13 +11040,61 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     command: "/bin/sh",
     args: [
       "-c",
-      'cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$2"',
+      'cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "===FP_TERM_CD_OK:%s===\\n" "$2"; exec "$3"',
       "fp-cd",
       "/Users/alice/other",
+      "tok12345",
       "/bin/bash",
     ],
   });
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "/bad\0dir", "/Users/alice/repo", "posix", "/bin/zsh"), null);
+
+  // R6 P1 #1: collectOtherWorkspaceDirsOnHost reads Paseo's `workspaceDirectory` across cursor pages and flags incomplete lookups!
+  const pagedRes = await actions.collectOtherWorkspaceDirsOnHost(
+    async ({ page }) => {
+      if (!page?.cursor) {
+        return {
+          entries: [
+            { id: "wks-parent", workspaceDirectory: "/repo" },
+            { id: "wks-sub1", workspaceDirectory: "/repo/sub1" },
+          ],
+          pageInfo: { nextCursor: "cur-2", hasMore: true },
+        };
+      }
+      return {
+        entries: [{ id: "wks-sub2", workspaceDirectory: "/repo/sub2" }],
+        pageInfo: { nextCursor: null, hasMore: false },
+      };
+    },
+    "wks-parent",
+  );
+  assertDeepEqualPlain(pagedRes, { complete: true, dirs: ["/repo/sub1", "/repo/sub2"] });
+  const incompleteRes = await actions.collectOtherWorkspaceDirsOnHost(
+    async () => ({
+      entries: [{ id: "wks-sub1", workspaceDirectory: "/repo/sub1" }],
+      pageInfo: { nextCursor: "stuck", hasMore: true },
+    }),
+    "wks-parent",
+    { maxPages: 1 },
+  );
+  assert.equal(incompleteRes.complete, false, "Truncated workspace pagination MUST report complete=false");
+  // When workspace listing is incomplete, subdirectories use the workspace-root wrapper while the exact root still uses direct cwd
+  const incompleteSubOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-parent",
+    "/repo/pkg/src",
+    "/repo",
+    "posix",
+    "/bin/zsh",
+    [],
+    { workspaceLookupComplete: false, startupToken: "tok9999" },
+  );
+  assert.ok(incompleteSubOpts && incompleteSubOpts.cwd === "/repo" && incompleteSubOpts.command === "/bin/zsh");
+  assertDeepEqualPlain(
+    actions.buildIntegratedTerminalCreateOptions("wks-parent", "/repo", "/repo", "posix", "/bin/zsh", [], {
+      workspaceLookupComplete: false,
+    }),
+    { workspaceId: "wks-parent", cwd: "/repo" },
+  );
 
   // R5 P1 #2: Nested active workspace ownership — target inside deeper active nested workspace uses parent's cwd + shell-aware startup!
   assert.equal(actions.isDirOwnedByWorkspaceRoot("/repo", "/repo/pkg/src", ["/repo/subproject"], "posix"), true);
@@ -11093,18 +11146,21 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
       winUncInOpts.args?.[0] === "-NoExit" &&
       winUncInOpts.args?.[1] === "-EncodedCommand",
   );
-  // R5 P1 #1: Windows out-of-workspace path keeps workspace cwd + fail-closed Set-Location -ErrorAction Stop + exit 1!
-  const winOutOpts = actions.buildIntegratedTerminalCreateOptions("wks-1", evilWinPath, "C:\\Work\\App", "win32");
+  // R5 P1 #1 & R6 P1 #2: Windows out-of-workspace path keeps workspace cwd + fail-closed Set-Location -ErrorAction Stop + per-launch OK marker!
+  const winOutOpts = actions.buildIntegratedTerminalCreateOptions("wks-1", evilWinPath, "C:\\Work\\App", "win32", null, null, {
+    startupToken: "wintok42",
+  });
   assert.ok(winOutOpts && winOutOpts.cwd === "C:\\Work\\App" && winOutOpts.command?.endsWith("powershell.exe"));
   assert.equal(winOutOpts.args?.[0], "-NoExit");
   assert.equal(winOutOpts.args?.[1], "-EncodedCommand");
   const decodedWinStartup = Buffer.from(winOutOpts.args?.[2] ?? "", "base64").toString("utf16le");
   assert.ok(
     decodedWinStartup.includes("-ErrorAction Stop") &&
+      decodedWinStartup.includes("===FP_TERM_CD_OK:wintok42===") &&
       decodedWinStartup.includes("===FP_TERM_CD_ERR===") &&
       decodedWinStartup.includes("exit 1") &&
       decodedWinStartup.includes("$ErrorActionPreference=$fpEap"),
-    `Windows wrapped startup MUST fail closed on Set-Location error, got: ${decodedWinStartup}`,
+    `Windows wrapped startup MUST fail closed on Set-Location error and emit per-launch OK marker, got: ${decodedWinStartup}`,
   );
   assert.equal(decodedWinStartup.includes("$(calc)"), false);
   const winStartupB64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(decodedWinStartup);
@@ -11112,24 +11168,47 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "C:\\bad\x1bdir", "C:\\Work\\App", "win32"), null);
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", 'C:\\bad"dir', "C:\\Work\\App", "win32"), null);
 
-  // R5 P1 #1: verifyWrappedIntegratedTerminalStartup surfaces cd/Set-Location failures BEFORE focusing & kills dead handle!
+  // R5 P1 #1 & R6 P1 #2: verifyWrappedIntegratedTerminalStartup requires per-launch OK marker, stays pending on slow SMB, kills on error/timeout!
   let killedBadTerm = 0;
+  let slowPollCount = 0;
   await assert.rejects(
     () =>
       actions.verifyWrappedIntegratedTerminalStartup(
         {
-          capture: async () => ({ lines: ["===FP_TERM_CD_ERR===Cannot find path 'Z:\\offline'"] }),
+          capture: async () => {
+            slowPollCount += 1;
+            // First 2 polls are silent (slow SMB Set-Location), 3rd poll fails!
+            return { lines: slowPollCount >= 3 ? ["===FP_TERM_CD_ERR===Cannot find path 'Z:\\offline'"] : [] };
+          },
           refresh: async () => ({ id: "t-bad" }),
           kill: async () => {
             killedBadTerm += 1;
           },
         },
         "Z:\\offline",
-        { probeDelaysMs: [0], captureTimeoutMs: 50 },
+        { startupToken: "slowtok1", deadlineMs: 400, pollIntervalMs: 5, captureTimeoutMs: 50 },
       ),
     /Cannot find path 'Z:\\offline'/,
   );
-  assert.equal(killedBadTerm, 1, "Failed wrapped terminal MUST be killed before throwing");
+  assert.equal(killedBadTerm, 1, "Failed slow-SMB wrapped terminal MUST be killed before throwing");
+  assert.ok(slowPollCount >= 3, "Verifier MUST NOT resolve before seeing per-launch OK marker");
+  let killedTimedOut = 0;
+  await assert.rejects(
+    () =>
+      actions.verifyWrappedIntegratedTerminalStartup(
+        {
+          capture: async () => ({ lines: ["PS C:\\Work> "] }),
+          refresh: async () => ({ id: "t-hung" }),
+          kill: async () => {
+            killedTimedOut += 1;
+          },
+        },
+        "Z:\\hung",
+        { startupToken: "hungtok1", deadlineMs: 35, pollIntervalMs: 5, captureTimeoutMs: 25 },
+      ),
+    /Timed out confirming directory change/,
+  );
+  assert.equal(killedTimedOut, 1, "Timed-out wrapped terminal without OK marker MUST be killed");
   await assert.rejects(
     () =>
       actions.verifyWrappedIntegratedTerminalStartup(
@@ -11138,18 +11217,40 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
           refresh: async () => null,
         },
         "/missing/dir",
-        { probeDelaysMs: [0], captureTimeoutMs: 50 },
+        { startupToken: "exittok1", deadlineMs: 200, pollIntervalMs: 5, captureTimeoutMs: 50 },
       ),
     /exited immediately/,
   );
   await actions.verifyWrappedIntegratedTerminalStartup(
     {
-      capture: async () => ({ lines: ["PS Z:\\repo> "] }),
+      capture: async () => ({ lines: ["===FP_TERM_CD_OK:goodtok1===", "PS Z:\\repo> "] }),
       refresh: async () => ({ id: "t-ok" }),
     },
     "Z:\\repo",
-    { probeDelaysMs: [0], captureTimeoutMs: 50 },
+    { startupToken: "goodtok1", deadlineMs: 200, pollIntervalMs: 5, captureTimeoutMs: 50 },
   );
+
+  // R6 P1 #3: createTerminalLaunchQueue exposes live isCancelled() to createFn so switching workspaces during workspaces.list() skips terminals.create()!
+  let resolveLookup!: () => void;
+  let spawnedAfterCancel = false;
+  const cancelMidLookupQ = actions.createTerminalLaunchQueue<{ id: string }>(
+    async (_cwd, isCancelled) => {
+      await new Promise<void>((r) => {
+        resolveLookup = r;
+      });
+      if (isCancelled()) {
+        throw new actions.TerminalLaunchCancelledError();
+      }
+      spawnedAfterCancel = true;
+      return { id: "should-not-spawn" };
+    },
+    () => undefined,
+  );
+  const midCancelPromise = cancelMidLookupQ.enqueue("/repo/sub");
+  cancelMidLookupQ.cancelAll();
+  resolveLookup();
+  await assert.rejects(midCancelPromise, (err: unknown) => err instanceof actions.TerminalLaunchCancelledError);
+  assert.equal(spawnedAfterCancel, false, "Cancelling while workspace lookup is pending MUST prevent terminals.create()");
 
   // P1 queue cancellation: cancelAll() aborts queued creates AND suppresses late in-flight onCreatedLatest!
   let resolveFirst!: (h: { id: string }) => void;

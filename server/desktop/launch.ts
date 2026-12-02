@@ -26,6 +26,8 @@ export interface ExecCommand {
   cwd?: string;
   /** True for interactive GUI apps launched detached without an exit-wait timeout. */
   detached?: boolean;
+  /** Optional UTF-8 stdin payload written to non-detached child processes (avoids CreateProcessW 32K arg limit). */
+  stdin?: string;
 }
 
 export type CommandExecutor = (cmd: ExecCommand) => Promise<void>;
@@ -346,6 +348,60 @@ async function defaultExec(cmd: ExecCommand): Promise<void> {
         child.unref();
         resolveLaunch();
       });
+    });
+    return;
+  }
+  if (cmd.stdin !== undefined) {
+    await new Promise<void>((resolveExec, rejectExec) => {
+      const child = spawn(cmd.command, cmd.args, {
+        cwd: cmd.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      let settled = false;
+      let errText = "";
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill();
+        } catch {
+          // Ignore kill errors on already exited process.
+        }
+        const err = new Error(`Command timed out after 10000ms: ${cmd.command}`) as Error & { killed?: boolean };
+        err.killed = true;
+        rejectExec(err);
+      }, 10_000);
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) rejectExec(err);
+        else resolveExec();
+      };
+      child.stdout?.resume();
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (errText.length < 4096) {
+          errText += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        }
+      });
+      child.once("error", (err) => finish(err));
+      child.once("close", (code, signal) => {
+        if (code === 0) {
+          finish();
+          return;
+        }
+        const err = new Error(
+          errText.trim() || `Command exited with ${code !== null ? `code ${code}` : `signal ${signal ?? "unknown"}`}`,
+        ) as Error & { code?: number | string | null; signal?: NodeJS.Signals | null };
+        err.code = code ?? signal ?? 1;
+        err.signal = signal;
+        finish(err);
+      });
+      child.stdin?.on("error", () => {
+        // Ignore EPIPE when child exits before consuming stdin.
+      });
+      child.stdin?.end(cmd.stdin, "utf8");
     });
     return;
   }
@@ -919,9 +975,11 @@ export function buildWindowsVerifiedTerminalEncodedCommand(
 }
 
 /**
- * Builds the Base64 `-EncodedCommand` PowerShell launcher used by `launchNativeSshTerminal` on Windows.
- * Starts Windows Terminal with a current-user-ACL'd duplex NamedPipe handshake and waits within a
- * single shared monotonic deadline for the child shell to authenticate `Process::Start($p)` status:
+ * Builds the fixed-size Base64 `-EncodedCommand` PowerShell launcher + UTF-8 stdin JSON payload
+ * used by `launchNativeSshTerminal` on Windows. Carrying `{ wt, px, ssh, a }` over redirected stdin
+ * keeps the outer `powershell.exe` command line strictly fixed-size (~9.8 KB, immune to Windows'
+ * 32,767-unit `CreateProcessW` limit even for maximum-length POSIX paths with quotes/apostrophes!)
+ * while authenticating child `Process::Start($p)` over a current-user-ACL'd duplex NamedPipe:
  * - `exit 0`: child confirmed `OK:<tk>` after `ssh.exe` started cleanly
  * - `exit 79`: confirmed pre-start failure or authenticated `FAIL:<tk>` (safe to fall back to direct `ssh.exe`)
  * - `exit 78`: `HANDOFF_UNCONFIRMED` after payload dispatch (NEVER fall back to avoid duplicate `ssh.exe`)
@@ -933,20 +991,23 @@ export function buildWindowsVerifiedSshTerminalEncodedCommand(opts: {
   sshPath: string;
   sshArgs: readonly string[];
   timeoutMs?: number;
-}): string {
-  const b64Wt = Buffer.from(opts.wtPath, "utf8").toString("base64");
-  const b64Shell = Buffer.from(opts.shellPath, "utf8").toString("base64");
-  const b64Ssh = Buffer.from(opts.sshPath, "utf8").toString("base64");
-  const b64Args = Buffer.from(JSON.stringify(opts.sshArgs), "utf8").toString("base64");
+}): { encodedCommand: string; stdin: string } {
   const budgetMs = Math.max(2000, Math.min(7000, Math.floor(opts.timeoutMs ?? 5500)));
+  const stdin = `${JSON.stringify({
+    wt: opts.wtPath,
+    px: opts.shellPath,
+    ssh: opts.sshPath,
+    a: Array.from(opts.sshArgs),
+  })}\n`;
   const script = [
     "$ErrorActionPreference='Stop'",
     "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'}",
-    `$wt=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Wt}'))`,
-    `$px=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Shell}'))`,
-    `$ssh=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Ssh}'))`,
-    `$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Args}'))|ConvertFrom-Json`,
-    "$a=@($raw|ForEach-Object{[string]$_})",
+    "$inRdr=[IO.StreamReader]::new([Console]::OpenStandardInput(65536),[Text.Encoding]::UTF8,$false,65536)",
+    "$cfgJson=$inRdr.ReadToEnd().Trim();$inRdr.Dispose()",
+    "if(-not $cfgJson){exit 79}",
+    "$cfg=$cfgJson|ConvertFrom-Json",
+    "$wt=[string]$cfg.wt;$px=[string]$cfg.px;$ssh=[string]$cfg.ssh",
+    "$a=@($cfg.a|ForEach-Object{[string]$_})",
     "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
     "$pn='fp-ssh-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N')",
     "$pSrv=$null;$dispatched=$false;$exitCode=79",
@@ -980,7 +1041,7 @@ export function buildWindowsVerifiedSshTerminalEncodedCommand(opts: {
     "}catch{if($dispatched -and $exitCode -ne 79 -and $exitCode -ne 77){$exitCode=78}}finally{if($pSrv){try{$pSrv.Dispose()}catch{}}}",
     "exit $exitCode",
   ].join(";");
-  return Buffer.from(script, "utf16le").toString("base64");
+  return { encodedCommand: Buffer.from(script, "utf16le").toString("base64"), stdin };
 }
 
 /**
@@ -1807,7 +1868,7 @@ export async function launchNativeSshTerminal(
       const psPath =
         (await resolveWindowsExecForEnv(env, "powershell.exe")) ?? defaultTrustedWindowsPath("powershell.exe");
       const shellPath = await resolvePreferredWindowsShellForEnv(env, preferredTerminalId, psPath);
-      const wtSshEncoded = buildWindowsVerifiedSshTerminalEncodedCommand({
+      const wtSsh = buildWindowsVerifiedSshTerminalEncodedCommand({
         wtPath,
         shellPath,
         sshPath,
@@ -1816,9 +1877,10 @@ export async function launchNativeSshTerminal(
       try {
         await env.exec({
           command: psPath,
-          args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", wtSshEncoded],
+          args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", wtSsh.encodedCommand],
           cwd: getTrustedWindowsSystemRoot(),
           detached: false,
+          stdin: wtSsh.stdin,
         });
         return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
       } catch (err) {

@@ -96,6 +96,8 @@ const VERIFIED_LAUNCH_TIMEOUT_MS = 10_000;
 const WIN_SSH_MIN_HANDOFF_BUDGET_MS = 1_500;
 const WIN_SSH_MAX_HANDOFF_BUDGET_MS = 5_500;
 const WIN_SSH_DELIVERY_RESERVE_MS = 3_000;
+const WIN_SSH_STDIN_POST_GO_RESERVE_MS = 1_500;
+const WIN_SSH_DYNAMIC_DL_MARKER = "DL=__DYNAMIC_DL__";
 const HOST_CACHE_TTL_MS = 30_000;
 const ENDPOINT_FALLBACK_TTL_MS = 60_000;
 const BRIDGE_WORKSPACE_TITLE = "FilePort Desktop Bridge";
@@ -3121,6 +3123,7 @@ export function buildWindowsSshLaunchCommand(
   terminalId?: string,
   maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
   deadlineBudgetMs = WIN_SSH_MAX_HANDOFF_BUDGET_MS,
+  dynamicStdinDeadline = false,
 ): WindowsSshLaunchCommand {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const preferPs = terminalId === "powershell" ? "$true" : "$false";
@@ -3167,7 +3170,7 @@ export function buildWindowsSshLaunchCommand(
   } else {
     lines.push("PS=1");
   }
-  lines.push(`DL=${clampedDl}`);
+  lines.push(dynamicStdinDeadline ? WIN_SSH_DYNAMIC_DL_MARKER : `DL=${clampedDl}`);
   lines.push("GO");
   return {
     mode: "stdin",
@@ -3468,7 +3471,12 @@ async function writeChunkedStdinToTerminal(
   const maxBatchBytes = useCrLf ? 1024 : 2048;
   const allLines = stdinInput.replace(/\r\n/g, "\n").split("\n").filter((l) => l.length > 0);
   const hasTrailingGo = allLines.length > 0 && allLines[allLines.length - 1].trim() === "GO";
-  const payloadLines = hasTrailingGo ? allLines.slice(0, -1) : allLines;
+  let payloadLines = hasTrailingGo ? allLines.slice(0, -1) : allLines;
+  const hasDynamicDlBeforeGo =
+    hasTrailingGo && payloadLines.length > 0 && payloadLines[payloadLines.length - 1].trim() === WIN_SSH_DYNAMIC_DL_MARKER;
+  if (hasDynamicDlBeforeGo) {
+    payloadLines = payloadLines.slice(0, -1);
+  }
 
   const checkAuth = async (): Promise<"ok" | "timeout" | "unauthorized"> => {
     const authRem = deadline - Date.now();
@@ -3520,6 +3528,17 @@ async function writeChunkedStdinToTerminal(
     if (res !== "ok") return res;
   }
   if (hasTrailingGo) {
+    if (hasDynamicDlBeforeGo) {
+      const authBeforeGo = await checkAuth();
+      if (authBeforeGo !== "ok") return authBeforeGo;
+      const remBeforeGo = deadline - Date.now();
+      const handoffBudget = remBeforeGo - WIN_SSH_STDIN_POST_GO_RESERVE_MS;
+      if (handoffBudget < WIN_SSH_MIN_HANDOFF_BUDGET_MS) {
+        return "timeout";
+      }
+      const dlVal = Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(handoffBudget));
+      return sendBounded(`DL=${dlVal}${eol}GO${eol}`, false);
+    }
     return sendBounded(`GO${eol}`, true);
   }
   return "ok";
@@ -3847,6 +3866,7 @@ async function spawnOnLocalDaemon(
             spec.terminalId,
             MAX_WIN_VERIFY_CMDLINE_CHARS,
             Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, handoffBudget),
+            true,
           );
           return {
             command: sshCmd.command,

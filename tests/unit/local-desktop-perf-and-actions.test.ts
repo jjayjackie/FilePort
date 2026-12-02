@@ -4824,14 +4824,14 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
   assert.equal(launchedWin.length, 3);
   const autoTermScript = Buffer.from(launchedWin[0].args[3] ?? "", "base64").toString("utf16le");
   const explicitPsScript = Buffer.from(launchedWin[1].args[3] ?? "", "base64").toString("utf16le");
-  const sshWtScript = Buffer.from(launchedWin[2].args[3] ?? "", "base64").toString("utf16le");
+  const sshWtCfg = JSON.parse(launchedWin[2].stdin ?? "{}") as { px?: string };
   const extractPx = (ps: string) => {
     const m = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(ps);
     return m ? Buffer.from(m[1], "base64").toString("utf8") : "";
   };
   assert.equal(extractPx(autoTermScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Auto Windows terminal MUST launch pwsh.exe when installed");
   assert.equal(extractPx(explicitPsScript), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "Explicit preferredTerminalId='powershell' MUST launch Windows PowerShell");
-  assert.equal(extractPx(sshWtScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Windows SSH terminal MUST launch inside pwsh.exe when installed");
+  assert.equal(sshWtCfg.px, "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Windows SSH terminal MUST launch inside pwsh.exe when installed");
   const sshClientPs = env.localDesktop.buildWindowsPowerShellLaunchSsh(["ssh", "-t", "dev@build.example.com"]);
   assert.ok(
     sshClientPs.includes("function FpShell(") && sshClientPs.includes("$psExe = FpShell $la $psFallback;"),
@@ -5372,6 +5372,57 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   );
   assert.equal(sshBudgetStdin.mode, "stdin");
   assert.ok(sshBudgetStdin.stdinInput.includes("\nDL=2400\nGO\n"), "Stdin Windows SSH command MUST pass shared deadline budget via DL= record");
+  // R6 P1 #5: Live stdin SSH path uses dynamic DL=__DYNAMIC_DL__ recomputed immediately before GO after final checkAuth!
+  const sshDynamicStdin = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "-t", "dev@box", `cd '/${"a".repeat(7000)}' && exec sh`],
+    "wt",
+    24_000,
+    2400,
+    true,
+  );
+  assert.equal(sshDynamicStdin.mode, "stdin");
+  assert.ok(
+    sshDynamicStdin.stdinInput.includes("\nDL=__DYNAMIC_DL__\nGO\n"),
+    "Live stdin Windows SSH command MUST defer DL= calculation until immediately before GO",
+  );
+  // R6 P1 #4: Registered server Windows SSH launcher keeps outer -EncodedCommand fixed-size (< 14K) even for 3,650-byte apostrophe POSIX path!
+  const oversizedApostropheDir = `/${Array.from({ length: 120 }, (_, i) => `seg${i}'quoted'dir'name`).join("/")}`;
+  assert.ok(oversizedApostropheDir.length >= 2500);
+  const srvOversizedExecs: ExecCommand[] = [];
+  await launchNativeSshTerminal(
+    {
+      platform: "win32",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "powershell.exe" || bin === "ssh.exe",
+      resolveExecutablePath: async (bin) => {
+        if (bin === "wt.exe") return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+        if (bin === "powershell.exe") return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        if (bin === "ssh.exe") return "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+        return null;
+      },
+      exec: async (cmd) => {
+        srvOversizedExecs.push(cmd);
+      },
+    },
+    {
+      host: "build.internal",
+      user: "dev",
+      port: 2222,
+      remoteDir: oversizedApostropheDir,
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+    },
+  );
+  assert.equal(srvOversizedExecs.length, 1);
+  assert.ok(
+    (srvOversizedExecs[0].args[3]?.length ?? 0) < 14_000,
+    `Server Windows SSH outer -EncodedCommand MUST stay fixed-size below 32K CreateProcessW limit even for 3650B apostrophe paths, got ${srvOversizedExecs[0].args[3]?.length}`,
+  );
+  const srvOversizedCfg = JSON.parse(srvOversizedExecs[0].stdin ?? "{}") as { a?: string[] };
+  assert.ok(
+    srvOversizedCfg.a?.some((tok) => tok.includes("seg119")),
+    "Server Windows SSH stdin JSON payload MUST carry full oversized apostrophe argv verbatim",
+  );
 
   // 9j. R3 P1 #4: UTF-8 BOM-prefixed Windows Terminal settings.json (strict JSON AND JSONC) preserves legacy Windows PowerShell 5.1 default!
   const bomStrictJson = `\uFEFF${JSON.stringify({

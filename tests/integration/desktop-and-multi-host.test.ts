@@ -409,11 +409,8 @@ test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH m
       const lastWinSshCmd = executedCommands.at(-1);
       assert.match(lastWinSshCmd?.command ?? "", /^[a-zA-Z]:\\.*\\powershell\.exe$/i);
       const decodedWinSshPs = Buffer.from(lastWinSshCmd?.args[3] ?? "", "base64").toString("utf16le");
-      const lastWtMatch = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedWinSshPs);
-      assert.match(
-        lastWtMatch ? Buffer.from(lastWtMatch[1], "base64").toString("utf8") : "",
-        /^[a-zA-Z]:\\.*\\wt\.exe$/i,
-      );
+      const lastCfg = JSON.parse(lastWinSshCmd?.stdin ?? "{}") as { wt?: string };
+      assert.match(lastCfg.wt ?? "", /^[a-zA-Z]:\\.*\\wt\.exe$/i);
       assert.ok(decodedWinSshPs.includes("NamedPipeServerStream"));
     } else {
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/osascript");
@@ -547,38 +544,26 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   assert.equal(sshCmd.args[0], "-NoProfile");
   assert.equal(sshCmd.args[1], "-NonInteractive");
   assert.equal(sshCmd.args[2], "-EncodedCommand");
+  assert.ok((sshCmd.args[3]?.length ?? 0) < 14_000, "Server Windows SSH outer -EncodedCommand MUST remain fixed-size well below CreateProcessW limit");
   const decodedSshWrap = Buffer.from(sshCmd.args[3] ?? "", "base64").toString("utf16le");
-  const sshWtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
-  assert.equal(
-    sshWtB64Match ? Buffer.from(sshWtB64Match[1], "base64").toString("utf8") : "",
-    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
-  );
-  const sshPxB64Match = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
-  assert.equal(
-    sshPxB64Match ? Buffer.from(sshPxB64Match[1], "base64").toString("utf8") : "",
-    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-  );
-  const sshExeB64Match = /\$ssh=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
-  assert.equal(
-    sshExeB64Match ? Buffer.from(sshExeB64Match[1], "base64").toString("utf8") : "",
-    "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
-  );
-  const sshArgsB64Match = /\$raw=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)\|ConvertFrom-Json/.exec(decodedSshWrap);
-  const parsedSshArgs = sshArgsB64Match
-    ? (JSON.parse(Buffer.from(sshArgsB64Match[1], "base64").toString("utf8")) as string[])
-    : [];
+  const sshStdinCfg = JSON.parse(sshCmd.stdin ?? "{}") as { wt?: string; px?: string; ssh?: string; a?: string[] };
+  assert.equal(sshStdinCfg.wt, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
+  assert.equal(sshStdinCfg.px, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(sshStdinCfg.ssh, "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
+  const parsedSshArgs = sshStdinCfg.a ?? [];
   assert.equal(parsedSshArgs[0], "-t");
   assert.equal(parsedSshArgs[1], "-p");
   assert.equal(parsedSshArgs[2], "2222");
   assert.ok(
     parsedSshArgs[parsedSshArgs.length - 1]?.includes("/srv/a; new-tab calc"),
-    `Expected exact unmangled semicolon path in Base64 SSH argv, got: ${JSON.stringify(parsedSshArgs)}`,
+    `Expected exact unmangled semicolon path in stdin SSH argv, got: ${JSON.stringify(parsedSshArgs)}`,
   );
   assert.ok(
-    decodedSshWrap.includes("NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut") &&
+    decodedSshWrap.includes("OpenStandardInput(65536)") &&
+      decodedSshWrap.includes("NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut") &&
       decodedSshWrap.includes("PipeSecurity") &&
       decodedSshWrap.includes("if($ackLine -eq ('OK:'+$tk)){$exitCode=0}elseif($ackLine -eq ('FAIL:'+$tk)){$exitCode=79}elseif($ackLine -eq ('EXITED:'+$tk)){$exitCode=77}"),
-    "Server Windows SSH launcher MUST authenticate child Process::Start over a current-user-ACL'd duplex NamedPipe",
+    "Server Windows SSH launcher MUST read oversized argv from stdin and authenticate child Process::Start over a current-user-ACL'd duplex NamedPipe",
   );
 
   // Preferred terminalId === "powershell" skips wt.exe and launches direct trusted ssh.exe!
