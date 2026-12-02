@@ -5522,6 +5522,7 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
       error: "Cannot change directory: /nope",
     });
     assert.equal(existsSync(prepErr.statusPath), false);
+    await svc.pollTerminalStartup(sess1.sessionId, prepErr.token, true);
 
     // c) Symlink planted at statusPath MUST be rejected and unlinked (POSIX)
     if (process.platform !== "win32") {
@@ -5533,6 +5534,7 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
       assert.equal(symRes.status, "error");
       assert.match(symRes.error ?? "", /unsafe/i);
       assert.equal(existsSync(prepSym.statusPath), false);
+      await svc.pollTerminalStartup(sess1.sessionId, prepSym.token, true);
     }
 
     // d) R8 P2 #2: Cancelled startup retains tombstone so late shell writes are swept on dispose / restart!
@@ -5544,10 +5546,15 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     assert.equal(existsSync(prepCancel.statusPath), true);
 
     // e) R8 P2 #3: Token cap (64) MUST reject excess concurrent prepares WITHOUT evicting active launches!
-    const activeBatch = await Promise.all(
-      Array.from({ length: 64 }, () => svc.prepareTerminalStartup(sess1.sessionId)),
+    const settledBatch = await Promise.allSettled(
+      Array.from({ length: 70 }, () => svc.prepareTerminalStartup(sess1.sessionId)),
     );
-    assert.equal(activeBatch.length, 64);
+    const activeBatch = settledBatch
+      .filter((r): r is PromiseFulfilledResult<{ token: string; statusPath: string }> => r.status === "fulfilled")
+      .map((r) => r.value);
+    const rejectedCount = settledBatch.filter((r) => r.status === "rejected").length;
+    assert.equal(activeBatch.length, 64, "Concurrent prepares MUST cap strictly at 64 active tokens");
+    assert.equal(rejectedCount, 6, "Excess concurrent prepares above 64 MUST reject cleanly");
     await assert.rejects(() => svc.prepareTerminalStartup(sess1.sessionId), /Too many concurrent/i);
     // The very first active token MUST still be alive (never evicted by later prepares)!
     writeFileSync(activeBatch[0].statusPath, "OK\n", "utf8");

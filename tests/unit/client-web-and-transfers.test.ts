@@ -11024,6 +11024,7 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
       "/Users/alice/dir\x15name",
       "tok12345",
     ],
+    startupStatusMode: "marker",
   });
   const posixBashOutOpts = actions.buildIntegratedTerminalCreateOptions(
     "wks-1",
@@ -11046,6 +11047,7 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
       "tok12345",
       "/bin/bash",
     ],
+    startupStatusMode: "marker",
   });
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "/bad\0dir", "/Users/alice/repo", "posix", "/bin/zsh"), null);
 
