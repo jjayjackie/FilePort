@@ -2458,11 +2458,14 @@ export function FilePortPanel({
           target.kind === "remote_bridge"
         ) {
           if (result.status === "mount_offline") {
-            toast.error(
-              result.resolvedLocalPath
-                ? t("connections.pathMissingOffline", { path: result.resolvedLocalPath })
-                : t("connections.handoffOffline"),
-            );
+            const baseMsg = result.resolvedLocalPath
+              ? t("connections.pathMissingOffline", { path: result.resolvedLocalPath })
+              : t("connections.handoffOffline");
+            const detailReason = result.reason?.trim() ?? "";
+            if (detailReason) {
+              console.warn("[FilePort Desktop] mount_offline:", result.resolvedLocalPath, detailReason);
+            }
+            toast.error(detailReason ? `${baseMsg} (${detailReason})` : baseMsg);
           }
           // Only skip Quick Bind's initial forced mount scan when mounts were genuinely scanned recently
           // (never after an SSH-only action or a registered bridge that performed no mount scan!).

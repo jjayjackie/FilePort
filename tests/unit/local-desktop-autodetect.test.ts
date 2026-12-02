@@ -4030,7 +4030,15 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
               }
               return {
                 id: `launch-win-r9-${winR9LaunchCount}`,
-                capture: async () => ({ lines: isVerifiedLaunchTerminal(opts) ? ["===FP_LAUNCH_OK==="] : [], totalLines: 1 }),
+                capture: async () => {
+                  if (winVerifyOverride) {
+                    return { lines: winVerifyOverride, totalLines: winVerifyOverride.length };
+                  }
+                  if (winVerifyMvOk === "0") {
+                    return { lines: ["===FP_LAUNCH_BLOCKED=TOPO_FAIL==="], totalLines: 1 };
+                  }
+                  return { lines: isVerifiedLaunchTerminal(opts) ? ["===FP_LAUNCH_OK==="] : [], totalLines: 1 };
+                },
                 kill: async () => {},
               };
             },
@@ -6442,7 +6450,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   assert.equal(winRes.status, "launched");
   assert.equal(winLaunches.length, 2);
   const winReq = extractVerifiedLaunchReq(winLaunches[1]);
-  assert.ok(winReq && winReq.mode === "win-stdin");
+  assert.ok(winReq && (winReq.mode === "win-inline" || winReq.mode === "win-stdin"));
   assert.equal(winReq.lexicalMountpoint, "Z:\\");
   assert.equal(winReq.expectedMountSource, "\\\\192.168.137.12\\alice", "Windows launch helper MUST receive expected UNC share source");
 
@@ -6474,13 +6482,25 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     lexicalMountpoint: "Z:",
     expectedMountSource: "\\\\192.168.137.12\\alice",
   });
-  assert.equal(sampleWinCmd.mode, "stdin", "Windows verified launch MUST use fixed-size stdin mode");
+  assert.equal(sampleWinCmd.mode, "direct", "Normal <248-char Windows launch MUST use zero-stdin direct mode (immune to ConPTY 254-char Console.In cap)");
   assert.equal(sampleWinCmd.fastPath, true, "Normal <248-char Windows launch MUST use zero-Add-Type fast path");
   assert.equal(sampleWinCmd.script.includes("Add-Type"), false, "Fast Windows launch script MUST NOT invoke Add-Type / csc.exe");
-  assert.ok(sampleWinCmd.cmdLength <= 24_000, `Fast Windows stdin launcher cmdLength must stay <= 24000, got ${sampleWinCmd.cmdLength}`);
+  assert.ok(sampleWinCmd.cmdLength <= 24_000, `Fast Windows direct launcher cmdLength must stay <= 24000, got ${sampleWinCmd.cmdLength}`);
   assert.ok(sampleWinCmd.script.includes("$ErrorActionPreference='Stop'"), "Windows launch script MUST NOT suppress PowerShell errors");
   assert.equal(sampleWinCmd.script.includes("saps") || sampleWinCmd.script.includes("Start-Process"), false, "Windows verified launcher MUST NOT use Start-Process / saps");
-  assert.ok(sampleWinCmd.script.includes("if(-not $go){FpBlk 'NO_GO'}"), "Windows stdin launcher MUST reject EOF without explicit GO");
+  const sampleWinStdinFallback = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand(
+    {
+      action: "open-native-terminal",
+      isDirectory: true,
+      lexicalTarget: "Z:\\repo",
+      lexicalPrefix: "Z:\\repo",
+      lexicalMountpoint: "Z:",
+      expectedMountSource: "\\\\192.168.137.12\\alice",
+    },
+    5_000,
+  );
+  assert.equal(sampleWinStdinFallback.mode, "stdin", "Tight budget MUST fall back cleanly to fixed-size stdin bootstrap");
+  assert.ok(sampleWinStdinFallback.script.includes("if(-not $go){FpBlk 'NO_GO'}"), "Windows stdin launcher MUST reject EOF without explicit GO");
   const sampleWinCommaCmd = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "reveal",
     isDirectory: false,
@@ -6488,7 +6508,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     lexicalPrefix: "Z:\\repo",
     lexicalMountpoint: "Z:",
   });
-  assert.equal(sampleWinCommaCmd.mode, "stdin");
+  assert.equal(sampleWinCommaCmd.mode, "direct");
   assert.equal(sampleWinCommaCmd.fastPath, true, "Short comma-containing Windows file reveal MUST use fast Reflection.Emit SHOpenFolderAndSelectItems without Add-Type");
   assert.equal(sampleWinCommaCmd.script.includes("Add-Type"), false);
   assert.ok(sampleWinCommaCmd.script.includes("SHOpenFolderAndSelectItems"));
@@ -8450,8 +8470,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   });
   const elapsedMs = Date.now() - t0;
   assert.equal(winFastLaunch.status, "launched", `Expected fast-path Windows launch to succeed, got: ${JSON.stringify(winFastLaunch)}`);
-  assert.ok(winChunkCount >= 2 && winChunkCount <= 20, `Expected fast zero-Add-Type Windows stdin transfer (2-20 chunks), got ${winChunkCount}`);
-  assert.equal(winGoSent, true);
+  assert.equal(winChunkCount, 0, `Expected zero-stdin direct fast Windows launch (0 chunks), got ${winChunkCount}`);
   assert.equal(
     managedStatusCalls,
     managedCallsBeforeLaunch,
@@ -8475,12 +8494,12 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   });
   const longElapsedMs = Date.now() - tLong0;
   assert.equal(winLongLaunch.status, "launched", `Expected long-path C# Windows launch to succeed, got: ${JSON.stringify(winLongLaunch)}`);
-  assert.ok(winChunkCount >= 4 && winChunkCount <= 20, `Expected batched C# stdin transfer (4-20 chunks) for >=248-char path, got ${winChunkCount}`);
+  assert.ok(winChunkCount >= 4 && winChunkCount <= 40, `Expected ConPTY-safe batched C# stdin transfer (4-40 chunks) for >=248-char path, got ${winChunkCount}`);
   assert.equal(winGoSent, true);
   assert.equal(managedStatusCalls, managedCallsBeforeLaunch);
   assert.ok(longElapsedMs < 3500, `Windows chunked C# launch must finish well under 6s deadline, took ${longElapsedMs}ms`);
 
-  // Now revoke registry mid-stream (before GO) -> must still abort BEFORE GO and return unavailable!
+  // Now revoke registry mid-stream (before GO) on chunked stdin path -> must still abort BEFORE GO and return unavailable!
   winChunkCount = 0;
   winGoSent = false;
   revokeOnChunk = true;
@@ -8489,8 +8508,8 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
     action: "open-native-terminal",
     remoteHostId: "srv_rem_r13",
     remoteHostName: "rem-r13",
-    remotePath: "/repo/app",
-    remoteParentDir: "/repo/app",
+    remotePath: `/repo/${"seg/".repeat(70)}app`,
+    remoteParentDir: `/repo/${"seg/".repeat(70)}app`,
     targetKind: "directory",
     remoteFlavor: "posix",
     remoteShellFlavor: "posix",

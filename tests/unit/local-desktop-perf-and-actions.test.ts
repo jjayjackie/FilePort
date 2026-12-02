@@ -155,8 +155,38 @@ function makeWinLaunchStub(
 ) {
   let buf = "";
   let chunks = 0;
-  let done = false;
   const script = decodeEncodedCommand(opts?.args);
+  const isStdinMode = script.includes("===FP_LAUNCH_READY===");
+  let done = !isStdinMode;
+  if (!isStdinMode && onFinished) {
+    const m = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(script);
+    const parsed = m
+      ? (JSON.parse(Buffer.from(m[1], "base64").toString("utf8")) as {
+          act?: string;
+          dir?: boolean;
+          tm?: string;
+          lt?: string;
+          lp?: string;
+          lm?: string;
+          es?: string;
+        })
+      : {};
+    onFinished(
+      {
+        action: parsed.act ?? "",
+        isDirectory: Boolean(parsed.dir),
+        terminalId: parsed.tm ?? "",
+        lexicalTarget: parsed.lt ?? "",
+        lexicalPrefix: parsed.lp ?? "",
+        lexicalMountpoint: parsed.lm ?? "",
+        expectedMountSource: parsed.es ?? "",
+        fastScript: script,
+        goSent: true,
+      },
+      0,
+      script,
+    );
+  }
   return {
     id,
     write: async (chunk: string) => {
@@ -449,15 +479,14 @@ test("Bug #1 (Windows): zero-install restores all 5 desktop actions, uses zero-A
   assert.equal(completedLaunches.length, 6);
   for (const launch of completedLaunches) {
     assert.equal(launch.script.includes("Add-Type"), false, `Normal <248-char launch (${launch.payload.action}) MUST NOT invoke Add-Type`);
-    assert.equal(launch.payload.fastScript.includes("Add-Type"), false, `Streamed FS+ fast verifier (${launch.payload.action}) MUST NOT invoke Add-Type`);
-    assert.ok(launch.chunks >= 2 && launch.chunks <= 20, `Fast path batched stdin must stay compact (<= 20 chunks, #16), got ${launch.chunks}`);
-    assert.equal(launch.payload.goSent, true);
+    assert.equal(launch.payload.fastScript.includes("Add-Type"), false, `Fast verifier (${launch.payload.action}) MUST NOT invoke Add-Type`);
+    assert.equal(launch.chunks, 0, `Normal <248-char Windows launch (${launch.payload.action}) MUST run ZERO-STDIN direct -EncodedCommand (immune to ConPTY 254-char Console.In cap), got ${launch.chunks} chunks`);
     assert.equal(launch.payload.expectedMountSource, "\\\\192.168.137.12\\victel");
   }
   assert.equal(completedLaunches[5].payload.terminalId, "powershell");
 
-  // 7. Short comma-containing file reveal stays on zero-Add-Type fastPath via Reflection.Emit SHOpenFolderAndSelectItems
-  //    with tiny fixed bootstrap (cmdLength << 24K); extended-length (>=248 chars) routes to C# Win32 fallback!
+  // 7. Normal <248-char Windows actions (including comma reveal!) run ZERO-STDIN direct -EncodedCommand (< 24K)
+  //    via compiler-free Reflection.Emit; tight budgets fall back to ConPTY-safe <=180B stdin; >=248-char routes to C#!
   const fastCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "reveal",
     isDirectory: false,
@@ -466,8 +495,31 @@ test("Bug #1 (Windows): zero-install restores all 5 desktop actions, uses zero-A
     lexicalMountpoint: "Z:",
   });
   assert.equal(fastCmd.fastPath, true);
+  assert.equal(fastCmd.mode, "direct", "Normal Windows reveal MUST run zero-stdin direct -EncodedCommand");
+  assert.equal(fastCmd.stdinInput, "");
   assert.equal(fastCmd.script.includes("Add-Type"), false);
-  assert.ok(fastCmd.cmdLength <= 5_000, `Fast bootstrap command length ${fastCmd.cmdLength} should stay well under 5000 (budget 24000)`);
+  assert.ok(fastCmd.cmdLength <= 24_000, `Fast direct command length ${fastCmd.cmdLength} must stay under budget 24000`);
+
+  const fastStdinFallback = env.localDesktop.buildWindowsVerifiedLaunchCommand(
+    {
+      action: "reveal",
+      isDirectory: false,
+      lexicalTarget: "Z:\\Downloads\\File\\README.md",
+      lexicalPrefix: "Z:\\",
+      lexicalMountpoint: "Z:",
+    },
+    5_000,
+  );
+  assert.equal(fastStdinFallback.fastPath, true);
+  assert.equal(fastStdinFallback.mode, "stdin");
+  assert.ok(fastStdinFallback.cmdLength <= 5_000, `Fast stdin fallback command length ${fastStdinFallback.cmdLength} must stay <= 5000`);
+  assert.ok(
+    fastStdinFallback.stdinInput
+      .split("\n")
+      .every((ln) => ln.length <= 200),
+    "Every Windows stdin chunk line MUST stay strictly < 254 bytes for Win32 ConPTY Console.In safety",
+  );
+  assert.ok(fastStdinFallback.script.includes("OpenStandardInput(16384)"), "Windows stdin bootstrap MUST expand Console.In buffer to 16KB");
 
   const commaCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "reveal",
@@ -476,9 +528,10 @@ test("Bug #1 (Windows): zero-install restores all 5 desktop actions, uses zero-A
     lexicalPrefix: "Z:\\",
     lexicalMountpoint: "Z:",
   });
-  assert.equal(commaCmd.fastPath, true, "Short comma filename reveal MUST use zero-Add-Type fast Reflection.Emit SHOpenFolderAndSelectItems");
+  assert.equal(commaCmd.fastPath, true, "Short comma-containing filename reveal MUST use zero-Add-Type fast Reflection.Emit");
+  assert.equal(commaCmd.mode, "direct");
   assert.equal(commaCmd.script.includes("Add-Type"), false, "Short comma reveal MUST NOT invoke Add-Type / csc.exe");
-  assert.ok(commaCmd.script.includes("SHOpenFolderAndSelectItems"), "Fast script MUST invoke SHOpenFolderAndSelectItems");
+  assert.ok(commaCmd.script.includes("SHOpenFolderAndSelectItems") && commaCmd.script.includes("'/select,'+"), "Fast reveal script MUST dispatch /select, for non-comma files and SHOpenFolderAndSelectItems for comma files");
 
   const longCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "reveal",
@@ -916,16 +969,17 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
   assert.ok(
     fastSrc.includes("DefineDynamicAssembly") &&
       fastSrc.includes("CreateFileW") &&
-      fastSrc.includes("CreateFileW((FpE $c),0x00100080") &&
+      fastSrc.includes("CreateFileW((FpE $op),0x00100080,7") &&
       fastSrc.includes("GetFileInformationByHandle") &&
       fastSrc.includes("GetFinalPathNameByHandleW") &&
-      fastSrc.includes("GetLastWin32Error() -eq 5") &&
       fastSrc.includes("FpG $h $sb 8") &&
+      fastSrc.includes("GetVolumePathNameW") &&
       fastSrc.includes("QueryDosDeviceW") &&
       fastSrc.includes("WNetGetConnectionW") &&
       fastSrc.includes("SHOpenFolderAndSelectItems") &&
+      fastSrc.includes("'/select,'+") &&
       fastSrc.includes("CloseHandle"),
-    "Windows fast launcher MUST use in-memory Reflection.Emit P/Invoke with UNC handle-attr fallback, deny-delete handle pinning, SMB FILE_NAME_OPENED fallback, and SHOpenFolderAndSelectItems",
+    "Windows fast launcher MUST use in-memory Reflection.Emit P/Invoke with open-file-safe share=7, SMB FILE_NAME_OPENED fallback, non-admin GetVolumePathNameW fallback, /select, and SHOpenFolderAndSelectItems",
   );
   assert.ok(fastSrc.includes("(\\\\\\\\[^\\r\\n]+)"), "Windows fast launcher MUST parse net.exe use UNC paths locale-independently");
   assert.ok(
@@ -950,7 +1004,10 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
     fastSrc.includes("$a -band 1024") && fastSrc.includes("$ha -band 1024") && fastSrc.includes("REPARSE_POINT"),
     "Windows fast launcher MUST reject NTFS reparse points / junctions / symlinks on both path walk and open handle",
   );
-  assert.ok(fastSrc.includes("mountvol.exe"), "Windows fast launcher MUST verify mountvol.exe nested mount topology");
+  assert.ok(
+    fastSrc.includes("mountvol.exe") && fastSrc.includes("GetVolumePathNameW"),
+    "Windows fast launcher MUST verify nested mount topology via mountvol.exe with unprivileged GetVolumePathNameW fallback for non-admin users",
+  );
   const sampleFastBuilt = env.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "reveal",
     isDirectory: false,
@@ -958,9 +1015,20 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
     lexicalPrefix: "C:\\Users\\alice",
     lexicalMountpoint: null,
   });
+  assert.equal(sampleFastBuilt.mode, "direct", "Normal Windows fast launch MUST use zero-stdin direct mode");
+  const sampleFastStdinBuilt = env.localDesktop.buildWindowsVerifiedLaunchCommand(
+    {
+      action: "reveal",
+      isDirectory: false,
+      lexicalTarget: "C:\\Users\\alice\\demo.txt",
+      lexicalPrefix: "C:\\Users\\alice",
+      lexicalMountpoint: null,
+    },
+    5_000,
+  );
   assert.ok(
-    sampleFastBuilt.script.includes("if(-not $go){FpBlk 'NO_GO'}"),
-    "Windows fast launcher bootstrap MUST require explicit GO on stdin",
+    sampleFastStdinBuilt.script.includes("if(-not $go){FpBlk 'NO_GO'}"),
+    "Windows fast launcher stdin fallback bootstrap MUST require explicit GO on stdin",
   );
 
   if (process.platform === "win32") {
@@ -995,19 +1063,24 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
         return { out, elapsedMs: Date.now() - t0 };
       };
 
-      // 1. EOF without GO -> NO_GO
-      const builtNoGo = env.localDesktop.buildWindowsVerifiedLaunchCommand({
-        action: "reveal",
-        isDirectory: false,
-        lexicalTarget: realFile,
-        lexicalPrefix: mntDir,
-        lexicalMountpoint: "",
-      });
-      const rNoGo = runFast(
-        { action: "reveal", isDirectory: false, lexicalTarget: realFile, lexicalPrefix: mntDir, lexicalMountpoint: "" },
-        builtNoGo.stdinInput.replace(/\r?\nGO\r?\n$/, "\n"),
+      // 1. Stdin fallback EOF without GO -> NO_GO
+      const builtNoGo = env.localDesktop.buildWindowsVerifiedLaunchCommand(
+        {
+          action: "reveal",
+          isDirectory: false,
+          lexicalTarget: realFile,
+          lexicalPrefix: mntDir,
+          lexicalMountpoint: "",
+        },
+        5_000,
       );
-      assert.ok(rNoGo.out.includes("===FP_LAUNCH_BLOCKED=NO_GO==="), `Expected NO_GO, got: ${rNoGo.out}`);
+      assert.equal(builtNoGo.mode, "stdin");
+      const rNoGoOut = execFileSync(psExe, builtNoGo.args, {
+        encoding: "utf8",
+        input: builtNoGo.stdinInput.replace(/\r?\nGO\r?\n$/, "\n"),
+        timeout: 10_000,
+      });
+      assert.ok(rNoGoOut.includes("===FP_LAUNCH_BLOCKED=NO_GO==="), `Expected NO_GO, got: ${rNoGoOut}`);
 
       // 2. Missing target -> TARGET_MISSING
       const rMissing = runFast({
@@ -1180,7 +1253,8 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
           lexicalMountpoint: `${substDrive}\\`,
         });
         assert.equal(builtSubstTerm.fastPath, true);
-        assert.ok(builtSubstTerm.cmdLength <= 5_000, `Fast bootstrap cmdLength must stay small, got ${builtSubstTerm.cmdLength}`);
+        assert.equal(builtSubstTerm.mode, "direct");
+        assert.ok(builtSubstTerm.cmdLength <= 24_000, `Fast direct terminal cmdLength must stay <= 24000, got ${builtSubstTerm.cmdLength}`);
         // a) Healthy subst + curly apostrophe + comma + Unicode: child verifies `.` handle ID and sends OK:<tok> over ACL'd pipe!
         const substTermOut = execFileSync(psExe, builtSubstTerm.args, {
           encoding: "utf8",
@@ -3148,8 +3222,24 @@ test("Round 3 Fixes (#1–#21): Win Base64/Pipe/Alias/LazySh, Linux re-walk/port
     lexicalMountpoint: null,
   });
   assert.equal(winFastCmd.fastPath, true);
-  assert.ok(winFastCmd.cmdLength <= 4_000, `Streamed Windows fast bootstrap must stay tiny, got ${winFastCmd.cmdLength}`);
+  assert.equal(winFastCmd.mode, "direct", "Normal Windows terminal launch MUST run zero-stdin direct -EncodedCommand");
+  assert.ok(winFastCmd.cmdLength <= 24_000, `Direct Windows fast terminal launcher must stay <= 24000, got ${winFastCmd.cmdLength}`);
   assert.equal(winFastCmd.script.includes("Add-Type"), false);
+  const panelDiagSrc = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(
+    panelDiagSrc.includes("detailReason ? `${baseMsg} (${detailReason})` : baseMsg"),
+    "panel.tsx mount_offline toast MUST surface result.reason diagnostics instead of swallowing them",
+  );
+  const localDesktopRawSrc = readFileSync(join(repoRoot, "client/local-desktop.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(
+    localDesktopRawSrc.includes("[IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -ne [IO.DriveType]::Network }"),
+    "winProbe MUST fall back from non-admin mountvol.exe Access Denied to unprivileged non-network DriveInfo",
+  );
+  const win32MountRawSrc = readFileSync(join(repoRoot, "server/desktop/mounts/win32.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(
+    win32MountRawSrc.includes("GetVolumePathNameW"),
+    "verifySingleWindowsMountLive MUST fall back from non-admin mountvol.exe to unprivileged GetVolumePathNameW",
+  );
   const fastSrc = env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT;
   assert.ok(fastSrc.includes("GetShortPathNameW") && fastSrc.includes("function FpAlias("), "Windows fast launcher MUST resolve verified short/drive aliases (#5)");
   assert.ok(fastSrc.includes("NamedPipeServerStream") && fastSrc.includes("PipeSecurity") && fastSrc.includes("function FpChildB64("), "Windows fast launcher MUST use current-user ACL'd NamedPipe + Base64 child ack (#1/#2)");

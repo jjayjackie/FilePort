@@ -208,21 +208,32 @@ export async function verifySingleWindowsMountLive(
   const psExe = join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const needsMountVol = Boolean(localTargetPath || originalDrivePath);
 
+  const b64CheckPaths = needsMountVol
+    ? Buffer.from(
+        JSON.stringify([originalDrivePath, localTargetPath].filter((p): p is string => Boolean(p && p.trim()))),
+        "utf8",
+      ).toString("base64")
+    : "";
+
   // Single combined UTF-8 PowerShell call:
   // 1. In-memory Reflection.Emit `WNetGetConnectionW` (lossless UTF-16->UTF-8 UNC + definitive connected/1201 status).
   // 2. ONLY if WNet is inconclusive (`$c -ne 0 -and $c -ne 1201`): falls back to `Get-PSDrive` + code-page-aware `net.exe use X:`
   //    (PowerShell automatically decodes OEM console output into UTF-16 before emitting UTF-8 JSON!).
-  // 3. When target paths are supplied, runs `mountvol.exe` inside the same invocation (1 process instead of 3, zero CIM!).
+  // 3. When target paths are supplied, runs `mountvol.exe` inside the same invocation; if `mountvol.exe` is denied
+  //    for a standard non-admin Windows user, falls back to unprivileged `GetVolumePathNameW` (1 process, zero CIM!).
   const utf8UncPs =
     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
     "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};" +
-    "$r=$null;$c=-1;$nu=$null;" +
+    "$r=$null;$c=-1;$nu=$null;$nt=$null;" +
     "try{" +
     "$da=[Runtime.InteropServices.DllImportAttribute];" +
     "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpWNet',1).DefineDynamicModule('M').DefineType('FpMpr',0x100181);" +
     "$m=$tb.DefineMethod('WNetGetConnectionW',0x2016,[uint32],[type[]]@([string],[Text.StringBuilder],[uint32].MakeByRefType()));" +
     "$m.SetImplementationFlags(128);" +
     "$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($da.GetConstructor([type[]]@([string])),[object[]]@('mpr'),[Reflection.FieldInfo[]]@($da.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
+    "$mvFn=$tb.DefineMethod('GetVolumePathNameW',0x2016,[bool],[type[]]@([string],[Text.StringBuilder],[uint32]));" +
+    "$mvFn.SetImplementationFlags(128);" +
+    "$mvFn.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($da.GetConstructor([type[]]@([string])),[object[]]@('kernel32'),[Reflection.FieldInfo[]]@($da.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
     "$nt=$tb.CreateType();" +
     "$sb=[Text.StringBuilder]::new(1024);[uint32]$ln=1024;" +
     `$c=$nt::WNetGetConnectionW('${driveColon}',$sb,[ref]$ln);` +
@@ -234,7 +245,7 @@ export async function verifySingleWindowsMountLive(
     `if(-not $r){$d=Get-PSDrive -Name '${driveLetter}' -PSProvider FileSystem -ErrorAction SilentlyContinue;if($d -and $d.DisplayRoot){$r=[string]$d.DisplayRoot}}` +
     "};" +
     (needsMountVol
-      ? "$mvOk=$false;$mvLines=@();try{$global:LASTEXITCODE=0;$rawMv=& \"$sr\\System32\\mountvol.exe\" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvOk=$true;$mvLines=@($rawMv|ForEach-Object{[string]$_}|Where-Object{$_.Trim() -match '^[A-Za-z]:\\\\'})}}catch{};"
+      ? `$mvOk=$false;$mvLines=@();try{$global:LASTEXITCODE=0;$rawMv=& "$sr\\System32\\mountvol.exe" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvOk=$true;$mvLines=@($rawMv|ForEach-Object{[string]$_}|Where-Object{$_.Trim() -match '^[A-Za-z]:\\\\'})}}catch{};if(-not $mvOk -and $nt){try{$cps=@([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64CheckPaths}'))|ConvertFrom-Json);foreach($cp in $cps){$vsb=[Text.StringBuilder]::new(1024);if($cp -and $nt::GetVolumePathNameW(([string]$cp).Replace('/','\\'),$vsb,1024)){$vp=$vsb.ToString().Trim();if($vp -match '^[A-Za-z]:\\\\'){$mvLines+=$vp}}};$mvOk=$true}catch{}};`
       : "$mvOk=$true;$mvLines=@();") +
     `@{LocalPath='${driveColon}';RemotePath=$r;WNetCode=$c;NetUse=$nu;MountVolOk=$mvOk;MountVol=$mvLines} | ConvertTo-Json -Compress`;
 

@@ -787,6 +787,7 @@ async function runLocalHostProbe(
     'Write-Output "===FP_NET==="; if ($netOut) { Write-Output $netOut }; ' +
     "$mvOk = 0; $mvOut = ''; " +
     "try { $global:LASTEXITCODE = 0; $mvLines = & \"$env:SystemRoot\\System32\\mountvol.exe\" 2>$null; if ($? -and $LASTEXITCODE -eq 0) { $mvOk = 1; $mvOut = ($mvLines -join \"`n\") } } catch { $mvOk = 0 }; " +
+    "if (-not $mvOk) { try { $ld = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -ne [IO.DriveType]::Network } | ForEach-Object { $_.Name }); $mvOk = 1; $mvOut = ($ld -join \"`n\") } catch { $mvOk = 0 } }; " +
     'Write-Output ("===FP_VOL_OK=" + $mvOk + "==="); Write-Output "===FP_VOL==="; if ($mvOut) { Write-Output $mvOut }; ' +
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
     'Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
@@ -2211,6 +2212,7 @@ export const WIN_FP_CSHARP_SOURCE = [
   "[StructLayout(LayoutKind.Sequential)]struct PI{public P hp,ht;public int pid,tid;}",
   '[DllImport("mpr",CharSet=C)]static extern U WNetGetConnectionW(S l,SB r,ref U n);',
   '[DllImport("kernel32",SetLastError=true,CharSet=C)]static extern U GetShortPathNameW(S l,SB s,U c);',
+  '[DllImport("kernel32",SetLastError=true,CharSet=C)]static extern B GetVolumePathNameW(S p,SB v,U c);',
   '[DllImport("kernel32",SetLastError=true,CharSet=C)]static extern B CreateProcessW(S a,SB c,P pa,P ta,B inh,U fl,P env,S cd,ref SI si,out PI pi);',
   '[DllImport("kernel32",SetLastError=true)]static extern U WaitForSingleObject(P h,U ms);',
   '[DllImport("kernel32",SetLastError=true)]static extern B GetExitCodeProcess(P h,out U ec);',
@@ -2242,6 +2244,7 @@ export const WIN_FP_CSHARP_SOURCE = [
   'public static S WT(P vh,S ld,S w,S wt,S px,S sr){if(!Ok(vh)||N(ld)||N(w)||N(wt)||N(px)||w.Length>247)return "WT_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "TARGET_CHANGED";if((b.a&1024)!=0||(b.a&16)==0)return "TARGET_CHANGED";var cbz=Bld();if(N(cbz))return "WT_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "WT_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var cd64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(w));var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ChildPs(b,ep64,cbz,en,eg,cd64)));var pw=SO(w,@"\\\\")?sr:w;System.Diagnostics.Process pr=null;try{var psi=new System.Diagnostics.ProcessStartInfo(wt,"new-tab -d "+QWt(pw.Replace(";","\\\\;"))+" -- "+QWt(px)+" -NoProfile -NoExit -EncodedCommand "+cb);psi.UseShellExecute=false;psi.WorkingDirectory=sr;pr=System.Diagnostics.Process.Start(psi);}catch{return "WT_FAIL";}if(pr==null)return "WT_FAIL";for(int i=0;i<64;i++){if(ev.WaitOne(50)){if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";gv.Set();return "OK";}if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";}return "HANDOFF_UNCONFIRMED";}}',
   'public static B RevParOk(S lt,S cf,S lp,S lm,S es){var cp=PD(cf);var lpp=PD(lt);return !N(cp)&&!N(lpp)&&In(lp,lpp)&&(N(lm)||In(lm,lpp))&&(N(es)||In(es,cp))&&CR(cp)==null;}',
   'public static B NM(S[] l,S et,S ep,S em){int b=Math.Max(Clean(ep).Length,Clean(em).Length);if(l!=null)foreach(var s in l){var t=(s??"").Trim();if(t.Length>2&&char.IsLetter(t[0])&&t[1]==\':\'&&t[2]==\'\\\\\'&&In(t,et)&&Clean(t).Length>b)return true;}return false;}',
+  'public static B NMV(S et,S ep,S em){if(N(et))return false;var sb=new SB(1024);if(!GetVolumePathNameW(EX(et),sb,1024))return false;var vc=Clean(St(sb.ToString()));int b=Math.Max(Clean(ep).Length,Clean(em).Length);return !N(vc)&&In(vc,et)&&vc.Length>b;}',
   "public static void CloseVerified(P h){if(Ok(h))Ops.Close(h);}",
   "}",
 ].join("");
@@ -2264,7 +2267,7 @@ const WIN_SNAPSHOT_COLLECT_LINES = [
   "$mvOk='0';$mvOut='';try{$global:LASTEXITCODE=0;$mvL=& \"$env:SystemRoot\\System32\\mountvol.exe\" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvOk='1';$mvOut=$mvL-join\"`n\"}}catch{$mvOk='0';$mvOut=''};",
 ];
 
-function encodeStdinChunkLines(tag: string, value: string, chunkSize = 360): string[] {
+function encodeStdinChunkLines(tag: string, value: string, chunkSize = 180): string[] {
   if (!value) return [];
   const b64 = encodeUtf8Base64(value);
   const lines: string[] = [];
@@ -2459,7 +2462,7 @@ const WIN_FAST_CHILD_VERIFY_TEMPLATE = [
   "foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};",
   "$cn=$tb.CreateType();",
   "function FpExtC([string]$x){$r=if($x.Length -eq 2 -and $x[1] -eq ':'){$x+'\\'}else{$x};if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}};",
-  "function FpChk([string]$p){$h=$cn::CreateFileW($p,0x00100081,3,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);if($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)){return $false};try{$q=[byte[]]::new(52);if(-not $cn::GetFileInformationByHandle($h,$q)){return $false};$a=[BitConverter]::ToUInt32($q,0);$v=[int64][BitConverter]::ToUInt32($q,28);$hi=[int64][BitConverter]::ToUInt32($q,44);$lo=[int64][BitConverter]::ToUInt32($q,48);return (($a -band 1024) -eq 0 -and ($a -band 16) -ne 0 -and $v -eq [int64]$c.v -and $hi -eq [int64]$c.h -and $lo -eq [int64]$c.l)}finally{[void]$cn::CloseHandle($h)}};",
+  "function FpChk([string]$p){$h=$cn::CreateFileW($p,0x00100080,7,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);if($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)){return $false};try{$q=[byte[]]::new(52);if(-not $cn::GetFileInformationByHandle($h,$q)){return $false};$a=[BitConverter]::ToUInt32($q,0);$v=[int64][BitConverter]::ToUInt32($q,28);$hi=[int64][BitConverter]::ToUInt32($q,44);$lo=[int64][BitConverter]::ToUInt32($q,48);return (($a -band 1024) -eq 0 -and ($a -band 16) -ne 0 -and $v -eq [int64]$c.v -and $hi -eq [int64]$c.h -and $lo -eq [int64]$c.l)}finally{[void]$cn::CloseHandle($h)}};",
   "if((FpChk '.') -and (FpChk (FpExtC $gp))){$ok=$true}",
   "}",
   "}catch{$ok=$false};",
@@ -2486,6 +2489,7 @@ const WIN_FAST_CHILD_VERIFY_TEMPLATE_B64 = encodeUtf8Base64(WIN_FAST_CHILD_VERIF
  */
 const WIN_FAST_BOOTSTRAP_SCRIPT = [
   "$ErrorActionPreference='Stop';",
+  "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
   "function FpO($s){Write-Output $s}",
   "function FpD($b){if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''}}",
   "function FpBlk($c){FpO('===FP_LAUNCH_BLOCKED='+$c+'===');[Threading.Thread]::Sleep(300);exit 0}",
@@ -2495,28 +2499,7 @@ const WIN_FAST_BOOTSTRAP_SCRIPT = [
   "$fs=FpD $b['FS'];if(-not $fs){FpBlk 'NO_FS'};. ([scriptblock]::Create($fs))",
 ].join("\n");
 
-/**
- * Fast single-pass pure-.NET Windows verify-and-launch script:
- * - ZERO `Add-Type` / `csc.exe` compilation on the normal hot path (<248-char lexical paths, including commas)!
- * - Uses in-memory `System.Reflection.Emit` dynamic P/Invoke (~3ms, zero temp files, zero compiler) to:
- *   1. Open and HOLD a deny-delete `CreateFileW` handle (`0x00100081u`, share=`3`, `BACKUP_SEMANTICS | OPEN_REPARSE_POINT`)
- *      through dispatch, closing it in `finally`.
- *   2. Verify non-reparse (`GetFileAttributesW` on every component + `GetFileInformationByHandle` handle attributes &
- *      `(volSerial, idxHi, idxLo)`), `GetFinalPathNameByHandleW` canonical match (lazily resolving SMB share via
- *      `WNetGetConnectionW`/`Get-PSDrive`/`net.exe` ONLY when configured or canonical UNC requires it, and DOS `subst`
- *      via `QueryDosDeviceW`), and zero nested mounts via `mountvol.exe`.
- *   3. Check actual handoff path length (`FpAlias`): when canonical UNC expansion exceeds `MAX_PATH` (259 / 247),
- *      resolve and handle-verify a short path (`GetShortPathNameW`) or live mapped-drive alias matching exact
- *      `(volSerial, idxHi, idxLo)` and live share/subst binding, failing closed with `PATH_TOO_LONG` if none fits.
- *   4. Dispatch ALL 4 local Windows actions while holding the verified handle:
- *      - `reveal` (file): `CoInitializeEx` + `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` + `ILFree` + `CoUninitialize`.
- *      - `reveal` (dir) / `open-containing-folder`: `explorer.exe` with root-drive-safe quoting (`FpQE`).
- *      - `open-default`: `ProcessStartInfo { UseShellExecute = $true }`.
- *      - `open-native-terminal`: Base64-JSON data-only fixed child bootstrap + current-user-ACL'd `NamedPipeServerStream`
- *        requiring explicit child `OK:<tok>` ack verifying `.`'s `(volSerial, idxHi, idxLo)` before emitting `===FP_LAUNCH_OK===`!
- * - ALL helper functions use collision-free `Fp*` names (never colliding with PowerShell 5.1 aliases like `R`/`MI`!).
- */
-export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
+const WIN_FAST_CORE_HEAD_LINES = [
   "$ErrorActionPreference='Stop';$O=[StringComparison]5;$Z=[IntPtr]::Zero;$H1=[IntPtr](-1);$UM=[uint32]::MaxValue;$K=4096;$OK='===FP_LAUNCH_OK===';$TC='TARGET_CHANGED';$TE='TARGET_ESCAPE';$RP='REPARSE_POINT';$LF='LAUNCH_FAIL';$TMsg='TARGET_MISSING';$MO='MOUNT_OFFLINE';$MS='MOUNT_SHARE';",
   "function FpC($x){if([string]::IsNullOrWhiteSpace($x)){return ''};$p=$x.Replace('/','\\').TrimEnd('\\');if(!$p -or $p -match '^\\\\\\\\[.?]\\\\|^\\\\\\?\\?\\\\'){return ''};$u=FpU $p;$b=if($u){$p.Substring(2)}else{$p};$b=$b -replace '\\\\+','\\';$r=if($u){'\\\\'+$b}else{$b};if(($r+'\\') -match '\\\\\\.\\.?\\\\'){return ''};$r}",
   "function FpU($s){$s.StartsWith('\\\\')}",
@@ -2530,7 +2513,7 @@ export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
   "function FpSB($cap){[Text.StringBuilder]::new($cap)}",
   "function FpS($f,$a,$u,$w){$p=[Diagnostics.ProcessStartInfo]::new($f,$a);$p.UseShellExecute=$u;$p.WorkingDirectory=$w;[Diagnostics.Process]::Start($p)}",
   "function FpX($f,$a,$u,$w){try{if(!(FpS $f $a $u $w)){FpBlk $LF}}catch{FpBlk $LF}}",
-  "function FpNat{if('FpW' -as [type]){return [FpW]};$tMap=@{S=[string];U=[uint32];P=[IntPtr];B=[bool];I=[int];Q=[Text.StringBuilder];Y=[byte[]];R=[uint32].MakeByRefType();V=[void]};$lMap=@{K='kernel32';S='shell32';M='mpr';O='ole32'};$dAttr=[Runtime.InteropServices.DllImportAttribute];$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpA',1).DefineDynamicModule('FpM').DefineType('FpW',0x100181);$ca=$dAttr.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($dAttr.GetField('CharSet'),$dAttr.GetField('SetLastError'));foreach($sp in 'K,CreateFileW,P,SUUPUUP,1;K,CloseHandle,B,P;K,GetFileAttributesW,U,S,1;K,GetFileInformationByHandle,B,PY,1;K,GetFinalPathNameByHandleW,U,PQUU,1;K,GetShortPathNameW,U,SQU,1;K,QueryDosDeviceW,U,SQU,1;M,WNetGetConnectionW,U,SQR;O,CoInitializeEx,I,PU;O,CoUninitialize,V,;S,ILCreateFromPathW,P,S;S,ILFree,V,P;S,SHOpenFolderAndSelectItems,I,PUPU'.Split(';')){$kp=$sp.Split(',');$pt=[Collections.Generic.List[type]]::new();if($kp[3]){foreach($pc in $kp[3].ToCharArray()){[void]$pt.Add($tMap[[string]$pc])}};$mb=$tb.DefineMethod($kp[1],0x2016,$tMap[$kp[2]],$pt.ToArray());$mb.SetImplementationFlags(128);$mb.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($lMap[$kp[0]]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$kp[4])))};$tb.CreateType()}",
+  "function FpNat{if('FpW' -as [type]){return [FpW]};$tMap=@{S=[string];U=[uint32];P=[IntPtr];B=[bool];I=[int];Q=[Text.StringBuilder];Y=[byte[]];R=[uint32].MakeByRefType();V=[void]};$lMap=@{K='kernel32';S='shell32';M='mpr';O='ole32'};$dAttr=[Runtime.InteropServices.DllImportAttribute];$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpA',1).DefineDynamicModule('FpM').DefineType('FpW',0x100181);$ca=$dAttr.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($dAttr.GetField('CharSet'),$dAttr.GetField('SetLastError'));foreach($sp in 'K,CreateFileW,P,SUUPUUP,1;K,CloseHandle,B,P;K,GetFileAttributesW,U,S,1;K,GetFileInformationByHandle,B,PY,1;K,GetFinalPathNameByHandleW,U,PQUU,1;K,GetShortPathNameW,U,SQU,1;K,QueryDosDeviceW,U,SQU,1;K,GetVolumePathNameW,B,SQU,1;M,WNetGetConnectionW,U,SQR;O,CoInitializeEx,I,PU;O,CoUninitialize,V,;S,ILCreateFromPathW,P,S;S,ILFree,V,P;S,SHOpenFolderAndSelectItems,I,PUPU'.Split(';')){$kp=$sp.Split(',');$pt=[Collections.Generic.List[type]]::new();if($kp[3]){foreach($pc in $kp[3].ToCharArray()){[void]$pt.Add($tMap[[string]$pc])}};$mb=$tb.DefineMethod($kp[1],0x2016,$tMap[$kp[2]],$pt.ToArray());$mb.SetImplementationFlags(128);$mb.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($lMap[$kp[0]]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$kp[4])))};$tb.CreateType()}",
   "function FpHI($h){$q=[byte[]]::new(52);if($N::GetFileInformationByHandle($h,$q)){@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28),[BitConverter]::ToUInt32($q,44),[BitConverter]::ToUInt32($q,48))}else{$null}}",
   "function FpH($h){$i=FpHI $h;if($i){$i[0]}else{$UM}}",
   "function FpA($c){$a=$N::GetFileAttributesW((FpE $c));if($a -eq $UM -and (FpU $c)){$h=$N::CreateFileW((FpE $c),0x00100080,7,$Z,3,0x02200000,$Z);if($h -ne $Z -and $h -ne $H1){try{$a=FpH $h}finally{[void]$N::CloseHandle($h)}}};$a}",
@@ -2539,13 +2522,19 @@ export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
   "function FpSh($dl){[uint32]$cap=$K;$sb=FpSB $K;$wc=$N::WNetGetConnectionW($dl,$sb,[ref]$cap);if($wc -eq 0 -and $sb.Length -gt 0){return FpC $sb.ToString()};if($wc -eq 1201){return ''};try{$pd=Get-PSDrive $dl[0] -PSProvider FileSystem -EA 0;if($pd.DisplayRoot){return FpC([string]$pd.DisplayRoot)}}catch{};try{$global:LASTEXITCODE=0;$nu=& \"$sr\\System32\\net.exe\" use $dl 2>$null;if($? -and !$LASTEXITCODE){foreach($nl in @($nu)){if($nl -match '(\\\\\\\\[^\\r\\n]+)'){return FpC $Matches[1].Trim()}}}}catch{};''}",
   "function FpSubst($dl){$dsb=FpSB $K;if($N::QueryDosDeviceW($dl,$dsb,$K) -gt 0){$subRaw=$dsb.ToString();if($subRaw.StartsWith('\\??\\')){return FpC $subRaw.Substring(4)}};''}",
   "function FpG($h,$s,$f){$N::GetFinalPathNameByHandleW($h,$s,$s.Capacity,$f)}",
-  "function FpF($h){$f=0;$sb=FpSB $K;$ln=FpG $h $sb 0;if(!$ln -and [Runtime.InteropServices.Marshal]::GetLastWin32Error() -eq 5){$f=8;$ln=FpG $h $sb 8};if(!$ln){return ''};if($ln -ge $K){$sb=FpSB([int]$ln+4);$ln=FpG $h $sb $f;if(!$ln){return ''}};$s=$sb.ToString();if($f -eq 8 -and !$s.StartsWith('\\\\?\\UNC\\',$O)){return ''};if($s.StartsWith('\\\\?\\UNC\\',$O)){$s='\\\\'+$s.Substring(8)}elseif($s.StartsWith('\\\\?\\')){$s=$s.Substring(4)};FpC $s}",
-  "function FpSameObj($cand,$vVol,$vHi,$vLo,$wantDir){$ch=$N::CreateFileW((FpE $cand),0x00100081,3,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci){return $false};if($ci[0] -band 1024){return $false};$cd=($ci[0] -band 16) -ne 0;if($cd -ne $wantDir){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$N::CloseHandle($ch)}}",
-  "function FpAlias($canon,$orig,$maxLen,$vVol,$vHi,$vLo,$wantDir){$rc=FpR $canon;if($rc.Length -le $maxLen){return $rc};if($orig -and $drv){$ro=FpR $orig;if($ro.Length -le $maxLen){$drvOk=$false;if($ls){$lsNow=FpSh $drv;$drvOk=$lsNow -and $lsNow.Equals($ls,$O)}elseif($subT){$stNow=FpSubst $drv;$drvOk=$stNow -and $stNow.Equals($subT,$O)};if($drvOk -and (FpSameObj $orig $vVol $vHi $vLo $wantDir)){return $ro}}};$sb=FpSB $K;$sl=$N::GetShortPathNameW((FpE $canon),$sb,$K);if($sl -gt 0 -and $sl -lt $K){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$sc=FpC $ss;$rs=if($sc){FpR $sc}else{''};if($rs -and $rs.Length -le $maxLen -and (FpNoRep $sc) -and (FpSameObj $sc $vVol $vHi $vLo $wantDir)){return $rs}};''}",
+  "function FpF($h){$f=0;$sb=FpSB $K;$ln=FpG $h $sb 0;if(!$ln){$f=8;$ln=FpG $h $sb 8};if(!$ln){return ''};if($ln -ge $K){$sb=FpSB([int]$ln+4);$ln=FpG $h $sb $f;if(!$ln){return ''}};$s=$sb.ToString();if($f -eq 8 -and !$s.StartsWith('\\\\?\\UNC\\',$O)){return ''};if($s.StartsWith('\\\\?\\UNC\\',$O)){$s='\\\\'+$s.Substring(8)}elseif($s.StartsWith('\\\\?\\')){$s=$s.Substring(4)};FpC $s}",
+  "function FpSameObj($cand,$vVol,$vHi,$vLo,$wantDir){$ch=$N::CreateFileW((FpE $cand),0x00100080,7,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci){return $false};if($ci[0] -band 1024){return $false};$cd=($ci[0] -band 16) -ne 0;if($cd -ne $wantDir){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$N::CloseHandle($ch)}}",
+  "function FpAlias($canon,$orig,$maxLen,$vVol,$vHi,$vLo,$wantDir){if($orig -and $drv){$ro=FpR $orig;if($ro.Length -le $maxLen){$drvOk=$false;if($ls){$lsNow=FpSh $drv;$drvOk=$lsNow -and $lsNow.Equals($ls,$O)}elseif($subT){$stNow=FpSubst $drv;$drvOk=$stNow -and $stNow.Equals($subT,$O)};if($drvOk -and (FpSameObj $orig $vVol $vHi $vLo $wantDir)){return $ro}}};$rc=FpR $canon;if($rc.Length -le $maxLen){return $rc};$sb=FpSB $K;$sl=$N::GetShortPathNameW((FpE $canon),$sb,$K);if($sl -gt 0 -and $sl -lt $K){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$sc=FpC $ss;$rs=if($sc){FpR $sc}else{''};if($rs -and $rs.Length -le $maxLen -and (FpNoRep $sc) -and (FpSameObj $sc $vVol $vHi $vLo $wantDir)){return $rs}};''}",
+];
+
+const WIN_FAST_TERM_HELPER_LINES = [
   "function FpPipeSrv($pn){$psSec=New-Object IO.Pipes.PipeSecurity;$psSec.SetAccessRuleProtection($true,$false);$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$psSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($sid,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)));New-Object IO.Pipes.NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,1024,1024,$psSec)}",
   `function FpChildB64($dir,$vol,$hi,$lo,$pn,$tk){$jb=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{d=$dir;v=[int64]$vol;h=[int64]$hi;l=[int64]$lo;p=$pn;t=$tk}|ConvertTo-Json -Compress)));$ct=FpD '${WIN_FAST_CHILD_VERIFY_TEMPLATE_B64}';[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ct.Replace('__CFG__',$jb)))}`,
   "function FpReadP($srv,$remMs){$buf=[byte[]]::new(128);$got=FpSB 128;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt $remMs){$ar=$srv.BeginRead($buf,0,$buf.Length,$null,$null);$w=[Math]::Max(1,$remMs-[int]$sw.ElapsedMilliseconds);if(!$ar.AsyncWaitHandle.WaitOne($w)){return $null};$nr=$srv.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};$got.ToString().Trim()}",
   "function FpWaitAck($srv,$ar,$proc,$tok,$waitMs,$isWt){$sw=[Diagnostics.Stopwatch]::StartNew();$conn=$false;while($sw.ElapsedMilliseconds -lt $waitMs){if($ar.AsyncWaitHandle.WaitOne(40)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};if($isWt -and $proc -and $proc.HasExited -and $proc.ExitCode -ne 0){return 'WT_FAIL'};if(!$isWt -and $proc -and $proc.HasExited){if($ar.AsyncWaitHandle.WaitOne(120)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};return 'EXITED'}};if(!$conn){return 'TIMEOUT'};$rem=[Math]::Max(50,$waitMs-[int]$sw.ElapsedMilliseconds);$line=FpReadP $srv $rem;if($null -eq $line){return 'TIMEOUT'};if($line -eq ('OK:'+$tok)){try{$gb=[Text.Encoding]::UTF8.GetBytes('GO:'+$tok+\"`n\");$srv.Write($gb,0,$gb.Length);$srv.Flush();return 'OK'}catch{return 'BAD'}};try{$nb=[Text.Encoding]::UTF8.GetBytes(\"NO`n\");$srv.Write($nb,0,$nb.Length);$srv.Flush()}catch{};return 'BAD'}",
+];
+
+const WIN_FAST_VERIFY_BODY_LINES = [
   "$lt=FpC(FpD $b['LT']);$lp=FpC(FpD $b['LP']);$lm=FpC(FpD $b['LM']);$es=FpC(FpD $b['ES']);",
   "if(!(FpI $lp $lt) -or ($lm -and (!(FpI $lm $lp) -or !(FpI $lm $lt)))){FpBlk $TE}",
   "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};$N=FpNat;",
@@ -2558,22 +2547,48 @@ export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
   "$dc=if($isD){$lt}else{FpP $lt};$nd=$act -eq 'open-native-terminal' -or $act -eq 'open-containing-folder';$needPar=$nd -or ($act -eq 'reveal' -and !$isD);",
   "if($needPar -and (!(FpI $lp $dc) -or ($lm -and !(FpI $lm $dc)))){FpBlk $TE}",
   "$op=if($nd){$dc}else{$lt};$wantD=$nd -or $isD;",
-  "$vh=$N::CreateFileW((FpE $op),0x00100081,3,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){FpBlk $TC}",
+  "$vh=$N::CreateFileW((FpE $op),0x00100080,7,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){FpBlk $TC}",
   "try{",
   "$vi=FpHI $vh;if(!$vi){FpBlk $TC};$ha=$vi[0];$vVol=$vi[1];$vHi=$vi[2];$vLo=$vi[3];if($ha -band 1024){FpBlk $RP};if(($wantD -and !($ha -band 16)) -or (!$wantD -and ($ha -band 16))){FpBlk $TC}",
-  "$fp=FpF $vh;if(!$fp){FpBlk $TC};$fpOk=$fp.Equals($op,$O);",
-  "if(!$fpOk -and $drv -and $ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)}",
-  "if(!$fpOk -and $drv){$subCand=FpSubst $drv;if($subCand -and $fp.Equals(($subCand+$op.Substring(2)),$O)){$subT=$subCand;$fpOk=$true}}",
-  "if(!$fpOk -and $drv -and !$ls){$ls=FpSh $drv;if($ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)}}",
-  "if(!$fpOk){FpBlk $TC}",
-  "$mvl=$null;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if(!$? -or $LASTEXITCODE){FpBlk 'TOPO_FAIL'}}catch{FpBlk 'TOPO_FAIL'}",
-  "$bl=[Math]::Max($lp.Length,$lm.Length);foreach($ml in @($mvl)){$mt=([string]$ml).Trim();if($mt -match '^[A-Za-z]:\\\\'){$mc=FpC $mt;if((FpI $mc $lt) -and $mc.Length -gt $bl){FpBlk 'NESTED_MOUNT'}}}",
+  "$fp=FpF $vh;$fpOk=$false;",
+  "if($fp){$fpOk=$fp.Equals($op,$O);if(!$fpOk -and $drv -and $ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)};if(!$fpOk -and $drv){$subCand=FpSubst $drv;if($subCand -and $fp.Equals(($subCand+$op.Substring(2)),$O)){$subT=$subCand;$fpOk=$true}};if(!$fpOk -and $drv -and !$ls){$ls=FpSh $drv;if($ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)}}}elseif($drv){if(!$ls){$ls=FpSh $drv};if($ls -and (!$es -or $ls.Equals($es,$O))){$fp=$ls+$op.Substring(2);$fpOk=$true}}",
+  "if(!$fp -or !$fpOk){FpBlk $TC}",
+  "$bl=[Math]::Max($lp.Length,$lm.Length);$mvDone=$false;",
+  "try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if($? -and !$LASTEXITCODE){$mvDone=$true;foreach($ml in @($mvl)){$mt=([string]$ml).Trim();if($mt -match '^[A-Za-z]:\\\\'){$mc=FpC $mt;if((FpI $mc $lt) -and $mc.Length -gt $bl){FpBlk 'NESTED_MOUNT'}}}}}catch{}",
+  "if(!$mvDone){$vsb=FpSB $K;if($N::GetVolumePathNameW((FpR $lt),$vsb,$K)){$vc=FpC $vsb.ToString();if((FpI $vc $lt) -and $vc.Length -gt $bl){FpBlk 'NESTED_MOUNT'}}}",
   "if($es -and $drv){$ls2=FpSh $drv;if(!$ls2 -or !$ls2.Equals($es,$O)){FpBlk $MS}}",
   "$dT=$fp;$dD=if($nd -or $isD){$fp}else{FpP $fp};$ex=\"$sr\\explorer.exe\";$px=\"$sr\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\";",
-  "if($act -eq 'reveal'){if(!$isD){if(!$dD -or ($es -and !(FpI $es $dD)) -or !(FpNoRep $dD)){FpBlk $TE};$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $false;if(!$hT){FpBlk 'PATH_TOO_LONG'};$co=$N::CoInitializeEx($Z,2);try{$pidl=$N::ILCreateFromPathW($hT);if($pidl -eq $Z){FpBlk $LF};try{if($N::SHOpenFolderAndSelectItems($pidl,0,$Z,0) -lt 0){FpBlk $LF}}finally{$N::ILFree($pidl)}}finally{if($co -ge 0){$N::CoUninitialize()}}}else{$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $true;if(!$hT){FpBlk 'PATH_TOO_LONG'};FpX $ex (FpQE $hT) $false $sr};FpO $OK}",
+];
+
+const WIN_FAST_FILE_DISPATCH_LINES = [
+  "if($act -eq 'reveal'){if(!$isD){if(!$dD -or ($es -and !(FpI $es $dD)) -or !(FpNoRep $dD)){FpBlk $TE};$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $false;if(!$hT){FpBlk 'PATH_TOO_LONG'};if(!$hT.Contains(',')){FpX $ex ('/select,'+(FpQW $hT)) $false $sr}else{$selOk=$false;$co=$N::CoInitializeEx($Z,2);try{$pidl=$N::ILCreateFromPathW($hT);if($pidl -ne $Z){try{if($N::SHOpenFolderAndSelectItems($pidl,0,$Z,0) -ge 0){$selOk=$true}}finally{$N::ILFree($pidl)}}}finally{if($co -ge 0){$N::CoUninitialize()}};if(!$selOk){$hPar=FpR $dD;if($dc -and $drv -and (FpR $dc).Length -le 259){$hPar=FpR $dc};if($hPar.Length -le 259){FpX $ex (FpQE $hPar) $false $sr}else{FpBlk $LF}}}}else{$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $true;if(!$hT){FpBlk 'PATH_TOO_LONG'};FpX $ex (FpQE $hT) $false $sr};FpO $OK}",
   "elseif($act -eq 'open-containing-folder'){$hD=FpAlias $dD $op 259 $vVol $vHi $vLo $true;if(!$hD){FpBlk 'PATH_TOO_LONG'};FpX $ex (FpQE $hD) $false $sr;FpO $OK}",
-  "elseif($act -eq 'open-default'){$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $isD;if(!$hT){FpBlk 'PATH_TOO_LONG'};$w=if($dD -and !(FpU $dD) -and (FpR $dD).Length -le 258){FpR $dD}else{$sr};try{[void](FpS $hT '' $true $w)}catch{FpBlk $LF};FpO $OK}",
-  "elseif($act -eq 'open-native-terminal'){$w=FpAlias $dD $op 247 $vVol $vHi $vLo $true;if(!$w){FpBlk 'PATH_TOO_LONG'};$la=$env:LOCALAPPDATA;$wt=if($la){\"$la\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$pw=if(FpU $w){$sr}else{$w};$launched='';if($tm -ne 'powershell' -and $wt -and [IO.File]::Exists($wt)){$pn='fp-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N');$ic=FpChildB64 $w $vVol $vHi $vLo $pn $tk;$srv=$null;try{$srv=FpPipeSrv $pn;$ar=$srv.BeginWaitForConnection($null,$null);$wp=$null;try{$wp=FpS $wt ('new-tab -d '+(FpQW($pw.Replace(';','\\;')))+' -- '+(FpQW $px)+' -NoExit -EncodedCommand '+$ic) $false $sr}catch{$wp=$null};if($wp){$arRes=FpWaitAck $srv $ar $wp $tk 4200 $true;if($arRes -eq 'OK'){$launched='WT'}elseif($arRes -eq 'BAD'){FpBlk $TC}elseif($arRes -eq 'TIMEOUT'){FpBlk 'HANDOFF_UNCONFIRMED'}}}finally{if($srv){try{$srv.Dispose()}catch{}}}};if(!$launched){$pn2='fp-'+[Guid]::NewGuid().ToString('N');$tk2=[Guid]::NewGuid().ToString('N');$ic2=FpChildB64 $w $vVol $vHi $vLo $pn2 $tk2;$srv2=$null;$pp=$null;try{$srv2=FpPipeSrv $pn2;$ar2=$srv2.BeginWaitForConnection($null,$null);try{$pp=FpS $px ('-NoExit -EncodedCommand '+$ic2) $true $pw}catch{$pp=$null};if(!$pp){FpBlk $LF};$arRes2=FpWaitAck $srv2 $ar2 $pp $tk2 4200 $false;if($arRes2 -eq 'OK'){$launched='PS'}elseif($arRes2 -eq 'BAD'){FpBlk $TC}else{try{if(!$pp.HasExited){$pp.Kill()}}catch{};FpBlk 'HANDOFF_UNCONFIRMED'}}finally{if($srv2){try{$srv2.Dispose()}catch{}}}};FpO('===FP_LAUNCH_TERM='+$launched+'===');FpO $OK}",
+  "elseif($act -eq 'open-default'){$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $isD;if(!$hT){FpBlk 'PATH_TOO_LONG'};$w=if($dD -and !(FpU $dD) -and (FpR $dD).Length -le 258){FpR $dD}elseif($dc -and !(FpU $dc) -and (FpR $dc).Length -le 258){FpR $dc}else{$sr};try{[void](FpS $hT '' $true $w)}catch{FpBlk $LF};FpO $OK}",
+];
+
+const WIN_FAST_TERM_DISPATCH_LINES = [
+  "if($act -eq 'open-native-terminal'){$w=FpAlias $dD $op 247 $vVol $vHi $vLo $true;if(!$w){FpBlk 'PATH_TOO_LONG'};$la=$env:LOCALAPPDATA;$wt=if($la){\"$la\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$pw=if(FpU $w){$sr}else{$w};$launched='';if($tm -ne 'powershell' -and $wt -and [IO.File]::Exists($wt)){$pn='fp-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N');$ic=FpChildB64 $w $vVol $vHi $vLo $pn $tk;$srv=$null;try{$srv=FpPipeSrv $pn;$ar=$srv.BeginWaitForConnection($null,$null);$wp=$null;try{$wp=FpS $wt ('new-tab -d '+(FpQW($pw.Replace(';','\\;')))+' -- '+(FpQW $px)+' -NoExit -EncodedCommand '+$ic) $false $sr}catch{$wp=$null};if($wp){$arRes=FpWaitAck $srv $ar $wp $tk 4200 $true;if($arRes -eq 'OK'){$launched='WT'}elseif($arRes -eq 'BAD'){FpBlk $TC}elseif($arRes -eq 'TIMEOUT'){FpBlk 'HANDOFF_UNCONFIRMED'}}}finally{if($srv){try{$srv.Dispose()}catch{}}}};if(!$launched){$pn2='fp-'+[Guid]::NewGuid().ToString('N');$tk2=[Guid]::NewGuid().ToString('N');$ic2=FpChildB64 $w $vVol $vHi $vLo $pn2 $tk2;$srv2=$null;$pp=$null;try{$srv2=FpPipeSrv $pn2;$ar2=$srv2.BeginWaitForConnection($null,$null);try{$pp=FpS $px ('-NoExit -EncodedCommand '+$ic2) $true $pw}catch{$pp=$null};if(!$pp){FpBlk $LF};$arRes2=FpWaitAck $srv2 $ar2 $pp $tk2 4200 $false;if($arRes2 -eq 'OK'){$launched='PS'}elseif($arRes2 -eq 'BAD'){FpBlk $TC}else{try{if(!$pp.HasExited){$pp.Kill()}}catch{};FpBlk 'HANDOFF_UNCONFIRMED'}}finally{if($srv2){try{$srv2.Dispose()}catch{}}}};FpO('===FP_LAUNCH_TERM='+$launched+'===');FpO $OK}",
+];
+
+/**
+ * Fast single-pass pure-.NET Windows verify-and-launch script:
+ * - ZERO `Add-Type` / `csc.exe` compilation on the normal hot path (<248-char lexical paths, including commas)!
+ * - Runs ZERO-STDIN direct `-EncodedCommand` by default (immune to Windows ConPTY 254-char Console.In truncation!).
+ * - Uses in-memory `System.Reflection.Emit` dynamic P/Invoke (~3ms, zero temp files, zero compiler) with:
+ *   1. Open-file-safe `CreateFileW` (`0x00100080`, share=`7`) holding a verified handle through dispatch.
+ *   2. Non-admin-safe nested mount detection (`mountvol.exe` when elevated, unprivileged `GetVolumePathNameW` fallback
+ *      on standard Windows users + `FILE_ATTRIBUTE_REPARSE_POINT` ancestor walk).
+ *   3. Generalized `GetFinalPathNameByHandleW` fallback (`FILE_NAME_OPENED` + live-verified mapped share fallback).
+ *   4. Verified drive-letter display preference (`Z:\...`), direct `explorer.exe /select,` for non-comma Reveal,
+ *      PIDL `SHOpenFolderAndSelectItems` (with Explorer parent fallback) for comma Reveal, and duplex
+ *      `NamedPipeServerStream` child handle ack for `open-native-terminal`.
+ */
+export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
+  ...WIN_FAST_CORE_HEAD_LINES,
+  ...WIN_FAST_TERM_HELPER_LINES,
+  ...WIN_FAST_VERIFY_BODY_LINES,
+  ...WIN_FAST_FILE_DISPATCH_LINES,
+  `else${WIN_FAST_TERM_DISPATCH_LINES[0]}`,
   "else{FpBlk 'UNSUPPORTED_ACTION'}",
   "}finally{[void]$N::CloseHandle($vh)};[Threading.Thread]::Sleep(300)",
 ].join("\n");
@@ -2585,8 +2600,7 @@ const WIN_VERIFIED_LAUNCH_EXEC_LINES = [
   "$drv=if($q.lm.Length -ge 2 -and $q.lm[1] -eq ':'){$q.lm.Substring(0,2)}elseif($q.lt.Length -ge 2 -and $q.lt[1] -eq ':'){$q.lt.Substring(0,2)}else{''};",
   "$op=if($nd -and -not $d){$T::Parent($q.lt)}else{$q.lt};$cf=$T::CanonHandle($vh,$op);if(-not $cf){FpBlk 'TARGET_CHANGED'}",
   "$epE=if($q.ep){$q.ep}else{$q.lp};$emE=if($q.em){$q.em}else{$q.lm};",
-  "$mvl=$null;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if(-not $? -or $LASTEXITCODE -ne 0){FpBlk 'TOPO_FAIL'}}catch{FpBlk 'TOPO_FAIL'}",
-  "if($T::NM([string[]]@($mvl),$q.lt,$q.lp,$q.lm) -or $T::NM([string[]]@($mvl),$cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}",
+  "$mvDone=$false;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvDone=$true;if($T::NM([string[]]@($mvl),$q.lt,$q.lp,$q.lm) -or $T::NM([string[]]@($mvl),$cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}}catch{};if(-not $mvDone){if($T::NMV($q.lt,$q.lp,$q.lm) -or $T::NMV($cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}",
   "if($q.es -and $drv -and -not $T::LiveShare($drv).Equals($T::Clean($q.es),5)){FpBlk 'MOUNT_SHARE'}",
   "if($nt){$wk=0;$wt=if($env:LOCALAPPDATA){\"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$wa=$T::Alias($vh,$ld,$op,$drv,$q.es,258,$true);if(-not $q.ps -and $wt -and [IO.File]::Exists($wt) -and $wa -and $wa.Length -le 247){$wr=$T::WT($vh,$ld,$wa,$wt,$px,$sr);if($wr -eq 'OK'){$wk=1;Write-Output '===FP_LAUNCH_TERM=WT==='}elseif($wr -ne 'WT_FAIL'){FpBlk $wr}};if(-not $wk){$lr=$T::LT($vh,$ld,$px,$wa);if($lr -ne 'OK'){FpBlk $lr};Write-Output '===FP_LAUNCH_TERM=PS==='};Write-Output '===FP_LAUNCH_OK==='}",
   "elseif($q.act -eq 'reveal'){if(-not $d){if(-not $T::RevParOk($q.lt,$cf,$q.lp,$q.lm,$q.es)){FpBlk 'DIR_ESCAPE'};$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$false);if(-not $hT){FpBlk 'PATH_TOO_LONG'};if(-not $T::Rv($hT)){FpBlk 'LAUNCH_FAIL'}}else{$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$true);if(-not $hT){FpBlk 'PATH_TOO_LONG'};if(-not $T::Sp($ex,($T::QE($hT)),$false,$sr)){FpBlk 'LAUNCH_FAIL'}};Write-Output '===FP_LAUNCH_OK==='}",
@@ -2597,6 +2611,7 @@ const WIN_VERIFIED_LAUNCH_EXEC_LINES = [
 
 const WIN_VERIFIED_LAUNCH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';",
+  "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
   "function FpDec($b){if(-not $b){return ''};[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}",
   "function FpBlk($c){Write-Output ('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
   "$b=@{};$go=$false;$q=@{act='';ev=[uint32]0;dir=$false;ps=$false;lt='';et='';lp='';ep='';lm='';em='';eg='';es=''};Write-Output '===FP_LAUNCH_READY===';",
@@ -2608,7 +2623,7 @@ const WIN_VERIFIED_LAUNCH_STDIN_SCRIPT = [
 ].join("\n");
 
 export interface WindowsVerifiedLaunchCommand {
-  mode: "stdin";
+  mode: "direct" | "stdin";
   fastPath: boolean;
   command: string;
   args: string[];
@@ -2645,12 +2660,53 @@ export function buildWindowsVerifiedLaunchCommand(
   const es = input.expectedMountSource ? input.expectedMountSource.replaceAll("/", "\\") : "";
   const safeTermId = input.terminalId === "wt" || input.terminalId === "powershell" ? input.terminalId : "";
   const preferPs = safeTermId === "powershell";
-  // Normal <248-char paths (INCLUDING comma file reveals!) run on WIN_FAST_VERIFY_LAUNCH_SCRIPT
-  // via non-compiling Reflection.Emit dynamic P/Invoke (~3ms, zero Add-Type/csc.exe)!
+  // Normal <248-char paths run ZERO-STDIN direct `-EncodedCommand` on the compiler-free Reflection.Emit
+  // fast verifier (zero Add-Type/csc.exe, zero ConPTY stdin round-trips/truncation, ~150-300ms!).
   // Only >=248-char paths route to WIN_FP_CSHARP_SOURCE for extended-length child verification.
   const needsWin32LongPath = lt.length >= 248 || lp.length >= 248 || lm.length >= 248;
 
   if (!needsWin32LongPath) {
+    const isTermAct = input.action === "open-native-terminal";
+    const safeAct =
+      input.action === "reveal" ||
+      input.action === "open-containing-folder" ||
+      input.action === "open-default" ||
+      input.action === "open-native-terminal"
+        ? input.action
+        : "";
+    const cfgB64 = encodeUtf8Base64(
+      JSON.stringify({ act: safeAct, dir: input.isDirectory, tm: safeTermId, lt, lp, lm, es }),
+    );
+    const directPreamble = [
+      "function FpO($s){Write-Output $s}",
+      "function FpD($b){if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''}}",
+      "function FpBlk($c){FpO('===FP_LAUNCH_BLOCKED='+$c+'===');[Threading.Thread]::Sleep(300);exit 0}",
+      `$j=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}'))|ConvertFrom-Json;`,
+      `$act=[string]$j.act;$wd0=if($j.dir){1}else{0};$tm=[string]$j.tm;$b=@{LT='${encodeUtf8Base64(lt)}';LP='${encodeUtf8Base64(lp)}';LM='${encodeUtf8Base64(lm)}';ES='${encodeUtf8Base64(es)}'};`,
+    ];
+    const directScript = [
+      ...directPreamble,
+      ...WIN_FAST_CORE_HEAD_LINES,
+      ...(isTermAct ? WIN_FAST_TERM_HELPER_LINES : []),
+      ...WIN_FAST_VERIFY_BODY_LINES,
+      ...(isTermAct ? WIN_FAST_TERM_DISPATCH_LINES : WIN_FAST_FILE_DISPATCH_LINES),
+      "else{FpBlk 'UNSUPPORTED_ACTION'}",
+      "}finally{[void]$N::CloseHandle($vh)};[Threading.Thread]::Sleep(300)",
+    ].join("\n");
+    const directEncoded = encodePowerShellEncodedCommand(directScript);
+    const directCmdLength = WIN_PS_CMD_OVERHEAD + directEncoded.length;
+    if (maxCmdChars <= 0 || directCmdLength <= maxCmdChars) {
+      return {
+        mode: "direct",
+        fastPath: true,
+        command: WIN_PS_EXE,
+        args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", directEncoded],
+        script: directScript,
+        cmdLength: directCmdLength,
+        stdinInput: "",
+      };
+    }
+
     const fastEncoded = encodePowerShellEncodedCommand(WIN_FAST_BOOTSTRAP_SCRIPT);
     const cmdLength = WIN_PS_CMD_OVERHEAD + fastEncoded.length;
     if (maxCmdChars > 0 && cmdLength > maxCmdChars) {
@@ -3015,10 +3071,21 @@ function resolveTerminalSender(
     write?: (data: string) => Promise<void> | void;
     send?: (data: string) => Promise<void> | void;
     sendInput?: (data: string) => Promise<void> | void;
+    sendKeys?: (keys: string[]) => Promise<void> | void;
   };
   if (typeof dyn.write === "function") return (d: string) => Promise.resolve(dyn.write!(d));
   if (typeof dyn.sendInput === "function") return (d: string) => Promise.resolve(dyn.sendInput!(d));
   if (typeof dyn.send === "function") return (d: string) => Promise.resolve(dyn.send!(d));
+  if (typeof dyn.sendKeys === "function") {
+    return async (d: string) => {
+      const parts = d.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+      for (let i = 0; i < parts.length; i += 1) {
+        const line = parts[i];
+        if (line.length > 0) await Promise.resolve(dyn.sendKeys!([line]));
+        if (i < parts.length - 1) await Promise.resolve(dyn.sendKeys!(["Enter"]));
+      }
+    };
+  }
   return null;
 }
 
@@ -3029,7 +3096,9 @@ async function writeChunkedStdinToTerminal(
   deadline: number,
   authorize?: () => Promise<boolean>,
 ): Promise<"ok" | "timeout" | "unauthorized" | "failed"> {
+  // Keep every stdin line <= 180 chars (<254 Win32 console cap) and batch up to 1024B on Windows / 2048B on POSIX.
   const eol = useCrLf ? "\r\n" : "\n";
+  const maxBatchBytes = useCrLf ? 1024 : 2048;
   const allLines = stdinInput.replace(/\r\n/g, "\n").split("\n").filter((l) => l.length > 0);
   const hasTrailingGo = allLines.length > 0 && allLines[allLines.length - 1].trim() === "GO";
   const payloadLines = hasTrailingGo ? allLines.slice(0, -1) : allLines;
@@ -3063,8 +3132,7 @@ async function writeChunkedStdinToTerminal(
     return writeRes;
   };
 
-  // Authorize ONCE before streaming payload batches, batch up to 2048 bytes per write (#16),
-  // and ALWAYS run a fresh authorization + deadline check immediately before sending `GO`!
+  // Authorize ONCE before streaming payload batches, and ALWAYS run a fresh authorization + deadline check immediately before sending `GO`!
   if (payloadLines.length > 0) {
     const initialAuth = await checkAuth();
     if (initialAuth !== "ok") return initialAuth;
@@ -3073,7 +3141,7 @@ async function writeChunkedStdinToTerminal(
   let buf = "";
   for (const line of payloadLines) {
     const next = `${line}${eol}`;
-    if (buf.length > 0 && buf.length + next.length > 2048) {
+    if (buf.length > 0 && buf.length + next.length > maxBatchBytes) {
       const res = await sendBounded(buf, false);
       if (res !== "ok") return res;
       buf = "";
@@ -3529,7 +3597,7 @@ async function spawnOnLocalDaemon(
       termName,
       launchCmd.command,
       launchCmd.args,
-      launchCmd.stdinInput,
+      launchCmd.stdinInput || undefined,
       spec.authorize,
     );
     if (runRes.status === "pending") {
@@ -6999,6 +7067,7 @@ function stripMdnsSuffix(host: string): string {
 
 const WIN_AUTOMAP_STDIN_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue';",
+  "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
   "Write-Output '===FP_AM_READY===';",
   "$b='';$i=0;",
   "while($null -ne ($ln=[Console]::In.ReadLine())){",
@@ -7018,9 +7087,9 @@ const WIN_AUTOMAP_STDIN_SCRIPT = [
 
 /**
  * Probes ALL candidate local paths across one or more unknown-export mounts in a SINGLE bounded
- * authorized daemon terminal (`FilePort AutoMap`), streaming candidate data over stdin on Windows
- * (fixed-size command line immune to `CreateProcess` length caps) and emitting bounded per-hit
- * frames (`===FP_HIT=<i>===`) immediately so earlier hits are preserved even if a later mount stalls.
+ * authorized daemon terminal (`FilePort AutoMap`), using a zero-stdin direct `-EncodedCommand`
+ * when candidates fit under the Windows command-line budget (zero ConPTY stdin overhead!) and
+ * falling back to ConPTY-safe 180-char stdin frames only for huge candidate batches.
  */
 async function probeExistingPrefixesBatchOnDaemon(
   state: ZeroInstallLocalState,

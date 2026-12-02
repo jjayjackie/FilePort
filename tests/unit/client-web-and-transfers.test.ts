@@ -4408,11 +4408,6 @@ test("zero-install discovery validates GUI sessions, probe completion, OS-guarde
             launches.push(`${d.action}:${d.lexicalTarget}`);
           });
         }
-        if (isMockWindowsStdinLaunch(opts)) {
-          return makeMockVerifiedLaunchHandle(opts, `run_${id}`, (d) => {
-            launches.push(`${d.action}:${d.lexicalTarget}`);
-          });
-        }
         const launchDetails = extractVerifiedLaunchDetails(opts);
         launches.push(launchDetails ? `${launchDetails.action}:${launchDetails.lexicalTarget}` : (opts.args ?? []).join(" "));
         return makeMockVerifiedLaunchHandle(opts, `run_${id}`);
