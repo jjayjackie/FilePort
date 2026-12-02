@@ -2112,6 +2112,31 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
           },
         },
       ],
+      [
+        "reg-perf-other",
+        {
+          key: "reg-perf-other",
+          hostId: "srv_win_other",
+          label: "DESKTOP-OTHER",
+          cachedInfo: { capabilities: capsWin, selfServerId: "srv_win_other", connectedHosts: [] },
+          cachedInfoRefreshedAt: Date.now(),
+          refreshInfo: async () => ({ capabilities: capsWin, selfServerId: "srv_win_other", connectedHosts: [] }),
+          executeDesktop: async () => ({
+            status: "unbound",
+            effectiveAction: null,
+            targetLabel: null,
+            resolvedLocalPath: null,
+            detail: null,
+            reason: null,
+            candidates: [],
+          }),
+          discoverMounts: async () => ({ mounts: [], scannedAt: new Date().toISOString(), capabilities: capsWin }),
+          listMappingsReadOnly: async () => ({ revision: "rev-o-0", mappings: [] }),
+          listMappings: async () => ({ revision: "rev-o-0", mappings: [] }),
+          saveMapping: async () => ({ status: "saved", revision: "rev-o-1", mappings: [] }),
+          removeMapping: async () => ({ status: "saved", revision: "rev-o-2", mappings: [] }),
+        },
+      ],
     ]),
   };
   const SettingsScreenReg = regHarness.mod.SettingsScreen as (p: Record<string, unknown>) => unknown;
