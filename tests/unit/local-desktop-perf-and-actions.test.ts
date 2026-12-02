@@ -1205,9 +1205,22 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
           "            }",
           "          }",
           "        }",
+          "        if ((mode == \"ssh-stub\" || mode == \"ssh-noack\") && i > sep + 2 && string.Equals(args[i - 1], \"-EncodedCommand\", StringComparison.OrdinalIgnoreCase)) {",
+          "          string rawScript = Encoding.Unicode.GetString(Convert.FromBase64String(args[i]));",
+          "          string modScript = rawScript;",
+          "          if (mode == \"ssh-stub\") {",
+          "            string stubExe = Environment.GetEnvironmentVariable(\"FP_SSH_STUB_EXE\") ?? \"\";",
+          "            string stubB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(stubExe));",
+          "            modScript = rawScript.Replace(\"$p.FileName=[string]$j.s;\", \"$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('\" + stubB64 + \"'));\");",
+          "          } else {",
+          "            modScript = rawScript.Replace(\"try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};\", \"exit 0;\");",
+          "          }",
+          "          childArgs.Add(Convert.ToBase64String(Encoding.Unicode.GetBytes(modScript)));",
+          "          continue;",
+          "        }",
           "        childArgs.Add(args[i]);",
           "      }",
-          "      if (mode == \"run\" || mode == \"tamper\") {",
+          "      if (mode == \"run\" || mode == \"tamper\" || mode == \"ssh-stub\" || mode == \"ssh-noack\") {",
           "        var psi = new ProcessStartInfo(childExe, string.Join(\" \", childArgs.ConvertAll(Q)));",
           "        psi.UseShellExecute = false; psi.CreateNoWindow = true;",
           "        using (var pr = Process.Start(psi)) { pr.WaitForExit(5000); }",
@@ -1315,8 +1328,10 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
           `NTFS junction beneath subst drive ${substDrive} MUST block with REPARSE_POINT, got: ${rSubstJunc.out}`,
         );
 
-        // e) #22: Real Windows SSH via wt.exe -> decode inner script, point it at argv-recording `ssh-stub.exe`,
-        //    EXECUTE IT FOR REAL, and assert the ACTUAL argv delivered to ssh.exe preserves quotes/semicolons/Unicode verbatim!
+        // e) #22 & R4 P1 #3/#4: Real Windows SSH via wt.exe -> live end-to-end duplex NamedPipe ack through `wt-stub.exe`
+        //    pointing at argv-recording `ssh-stub.exe`, asserting:
+        //    1. Authenticated child-start `OK:<tk>` ack emits `===FP_LAUNCH_TERM=WT===` + `===FP_LAUNCH_OK===` AND delivers exact argv!
+        //    2. Missing ack after dispatch (`ssh-noack`) emits `===FP_LAUNCH_BLOCKED=HANDOFF_UNCONFIRMED===` and NEVER opens a duplicate ssh.exe!
         const expectedSshRemoteCmd = `cd '/srv/my "quoted";dir/中文' && exec "\${SHELL:-/bin/sh}" -l`;
         const sshCmdScript = env.localDesktop.buildWindowsPowerShellLaunchSsh(
           ["ssh", "-p", "2222", "alice@devbox", "-t", expectedSshRemoteCmd],
@@ -1325,33 +1340,38 @@ test("Bug #1 & #2 (Real Windows CI): WIN_FAST_VERIFY_LAUNCH_SCRIPT runs with ZER
         const sshEncoded = Buffer.from(sshCmdScript, "utf16le").toString("base64");
         const sshOut = execFileSync(psExe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", sshEncoded], {
           encoding: "utf8",
-          env: { ...process.env, LOCALAPPDATA: fakeLocalAppData, FP_WT_MODE: "noack" },
-          timeout: 10_000,
+          env: {
+            ...process.env,
+            LOCALAPPDATA: fakeLocalAppData,
+            FP_WT_MODE: "ssh-stub",
+            FP_SSH_STUB_EXE: sshStubExePath,
+          },
+          timeout: 15_000,
         });
         assert.ok(
           sshOut.includes("===FP_LAUNCH_TERM=WT===") && sshOut.includes("===FP_LAUNCH_OK==="),
-          `Windows SSH wt.exe launch MUST succeed with markers, got: ${sshOut}`,
+          `Windows SSH wt.exe launch MUST succeed after child NamedPipe OK ack, got: ${sshOut}`,
         );
         const sshWtLog = readFileSync(wtLogFile, "utf8");
-        const sshEcMatch = /-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(sshWtLog);
-        assert.ok(sshEcMatch, `Windows SSH wt.exe dispatch MUST pass -EncodedCommand, got:\n${sshWtLog}`);
-        const decodedSshInner = Buffer.from(sshEcMatch[1], "base64").toString("utf16le");
-        const stubExeB64 = Buffer.from(sshStubExePath, "utf8").toString("base64");
-        const patchedSshInner = decodedSshInner.replace(
-          /\$p\.FileName=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('[^']+'\)\)/,
-          `$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${stubExeB64}'))`,
-        );
-        assert.notEqual(patchedSshInner, decodedSshInner, "Expected Base64 ssh executable assignment in decoded inner SSH script");
-        execFileSync(
-          psExe,
-          ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(patchedSshInner, "utf16le").toString("base64")],
-          { encoding: "utf8", timeout: 10_000 },
-        );
+        assert.ok(/-EncodedCommand\s+[A-Za-z0-9+/=]+/.test(sshWtLog), `Windows SSH wt.exe dispatch MUST pass -EncodedCommand, got:\n${sshWtLog}`);
         const deliveredArgv = readFileSync(sshArgvLogFile, "utf8").split("\u0000");
         assertDeepEqualPlain(
           deliveredArgv,
           ["-p", "2222", "alice@devbox", "-t", expectedSshRemoteCmd],
           `Real argv delivered to ssh.exe MUST preserve quotes, semicolons, spaces & Unicode verbatim, got: ${JSON.stringify(deliveredArgv)}`,
+        );
+        const sshNoAckOut = execFileSync(psExe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", sshEncoded], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LOCALAPPDATA: fakeLocalAppData,
+            FP_WT_MODE: "ssh-noack",
+          },
+          timeout: 15_000,
+        });
+        assert.ok(
+          sshNoAckOut.includes("===FP_LAUNCH_BLOCKED=HANDOFF_UNCONFIRMED===") && !sshNoAckOut.includes("===FP_LAUNCH_OK==="),
+          `Missing ack after NamedPipe dispatch MUST emit HANDOFF_UNCONFIRMED without duplicate ssh fallback, got: ${sshNoAckOut}`,
         );
 
         // f) #22, #5 & Round 4 #23: Real mapped SMB share (`net share` + `net use` loopback) + canonical >247-char expansion alias!
@@ -2657,7 +2677,7 @@ test("Round 1 Fixes (#3, #6, #8, #9, #11, #13, #14, #16, #17): panel menu + i18n
     winSshScript.includes("-NoProfile -EncodedCommand") && winSshScript.includes("function FpA([string]$s)"),
     "Windows SSH wt.exe launch MUST tunnel exact argv via Base64 -EncodedCommand + ProcessStartInfo without quote loss",
   );
-  assert.ok(winSshScript.includes("function FpWinArg") && winSshScript.includes("WaitForExit(400)"));
+  assert.ok(winSshScript.includes("function FpWinArg") && winSshScript.includes("WaitForExit(150)") && winSshScript.includes("HANDOFF_UNCONFIRMED"));
   assert.ok(winSshScript.includes("NO_SSH") && winSshScript.includes("SPAWN_FAIL") && winSshScript.includes("===FP_LAUNCH_OK==="));
 
   const injectedCmd = envBase.localDesktop.buildWindowsVerifiedLaunchCommand({
@@ -5284,11 +5304,24 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   );
   assert.equal(uncLexicalEscape.live, false, "Direct UNC verifier MUST reject lexical path outside share root");
 
-  // 9i. R3 P1 #3: Integrated terminal starts host shell directly at cwd (no /bin/sh wrapper) and scopes useTerminals by workspaceId!
+  // 9i. R3/R4 P1 #1/#2/#3/#4:
+  //     - Out-of-workspace integrated terminal keeps workspace cwd + zsh -f -c preserving ZDOTDIR (zero -l!)
+  //     - Direct UNC integrated terminal on Windows uses UNC-capable PowerShell (never cmd.exe!)
+  //     - ALL Windows Terminal SSH launches (short AND oversized) use unified duplex NamedPipe ack and
+  //       emit HANDOFF_UNCONFIRMED (no duplicate ssh.exe!) on missing/late ack after dispatch!
   assert.ok(
-    !actionsR2Src.includes('command: "/bin/sh"') &&
-      actionsR2Src.includes("terminal.workspace.id === workspaceId"),
-    "Integrated terminal MUST start configured shell directly at cwd and scope terminal updates by workspaceId",
+    actionsR2Src.includes('"-f", "-c", \'builtin cd -- "$1" && exec "$0"\'') &&
+      !actionsR2Src.includes('exec "${SHELL:-/bin/sh}" -l') &&
+      actionsR2Src.includes("terminal.workspace.id === workspaceId") &&
+      actionsR2Src.includes('normTarget.startsWith("\\\\\\\\")'),
+    "Integrated terminal MUST keep workspace cwd for out-of-tree launches (zsh -f preserving ZDOTDIR, zero -l), scope by workspaceId, and use UNC-capable PowerShell for Windows UNC targets",
+  );
+  assert.ok(
+    !sshBodySrc.includes("WaitForExit(400)") &&
+      sshBodySrc.includes("$dispatched = $true;") &&
+      sshBodySrc.includes("elseif ($ackLine -eq ('FAIL:' + $tk)) { $childNotStarted = $true }") &&
+      sshBodySrc.includes("if (-not $launched -and $dispatched -and -not $childNotStarted) { FpBlk 'HANDOFF_UNCONFIRMED' }"),
+    "ALL Windows Terminal SSH launches MUST verify child start over duplex NamedPipe and allow fallback ONLY before dispatch or on authenticated FAIL ack",
   );
 
   // 9j. R3 P1 #4: UTF-8 BOM-prefixed Windows Terminal settings.json (strict JSON AND JSONC) preserves legacy Windows PowerShell 5.1 default!

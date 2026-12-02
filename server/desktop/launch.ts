@@ -1602,6 +1602,30 @@ async function resolvePreferredWindowsShellForEnv(
 }
 
 /**
+ * Resolves the host's configured interactive shell for Paseo integrated terminal launches:
+ * - On Windows: resolves the trusted UNC-capable PowerShell executable (`pwsh.exe` or `powershell.exe`,
+ *   respecting Windows Terminal's defaultProfile) so direct UNC and out-of-workspace launches never fall
+ *   back to `cmd.exe` rejecting UNC working directories.
+ * - On POSIX: mirrors Paseo's `resolveDefaultTerminalShell()` (`$SHELL || /bin/sh`) so out-of-workspace
+ *   launches preserve `basename(command) === "zsh"` and Paseo's `ZDOTDIR` zsh shell integration.
+ */
+export async function resolveHostIntegratedTerminalShell(
+  env: DesktopLaunchEnvironment,
+  envVars: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  if (env.platform === "win32") {
+    const fallbackPsPath =
+      (await resolveWindowsExecForEnv(env, "powershell.exe")) ?? defaultTrustedWindowsPath("powershell.exe");
+    return resolvePreferredWindowsShellForEnv(env, undefined, fallbackPsPath, undefined, envVars);
+  }
+  const rawShell = envVars.SHELL?.trim();
+  if (rawShell && rawShell.startsWith("/") && !/[\0\r\n]/.test(rawShell)) {
+    return rawShell;
+  }
+  return "/bin/sh";
+}
+
+/**
  * Opens an allowlisted native OS terminal at the verified local directory,
  * always executing the exact verified absolute executable path outside `localDir`.
  */

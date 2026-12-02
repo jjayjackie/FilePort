@@ -25,6 +25,7 @@ import {
   wireEcho,
 } from "../shared/contracts";
 import {
+  encodeUtf16LeBase64,
   encodeUtf8Base64,
   formatByteSize,
   matchRemotePrefix,
@@ -308,29 +309,103 @@ export interface IntegratedTerminalCreateOptions {
   args?: string[];
 }
 
+const DEFAULT_WIN_POWERSHELL_EXE = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+function sanitizePosixShellPath(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || !trimmed.startsWith("/") || trimmed.includes("\0") || TERMINAL_CONTROL_CHAR_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isZshShellPath(shellPath: string): boolean {
+  const base = shellPath.replace(/\/+$/, "").split("/").pop() ?? "";
+  return base === "zsh";
+}
+
+function resolveSafeWindowsPowerShell(raw: string | null | undefined): string {
+  const trimmed = raw?.trim().replace(/\//g, "\\") ?? "";
+  if (
+    trimmed &&
+    /^[a-zA-Z]:\\/.test(trimmed) &&
+    !trimmed.includes("\0") &&
+    !trimmed.includes('"') &&
+    !TERMINAL_CONTROL_CHAR_RE.test(trimmed) &&
+    !/\\\.{1,2}(?:\\|$)/.test(trimmed) &&
+    /\\(pwsh|pwsh-preview|powershell)\.exe$/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return DEFAULT_WIN_POWERSHELL_EXE;
+}
+
 /**
  * Builds startup options for `paseo.terminals.create`:
- * Passes the validated target directory directly as `cwd` while retaining `workspaceId` so Paseo
- * launches the host's configured shell (preserving macOS zsh integration, avoiding `.zprofile` login
- * `cd` overrides, and starting Windows `pwsh`/configured shell directly at `cwd` with ZERO wrapper
- * commands or PTY keystroke writes).
+ * - Inside workspace (POSIX or Windows drive-letter path): passes `{ workspaceId, cwd: normTarget }`
+ *   directly so Paseo launches the host's configured shell natively with zero wrapper commands.
+ * - Outside workspace on POSIX (Paseo v0.18.1 workspace tab subscriptions filter by workspace directory):
+ *   keeps `cwd: normWs` so the tab never disappears from the workspace tab bar, and starts a shell-aware
+ *   command: for `zsh`, invokes `command: hostShell` (`basename === "zsh"`, preserving Paseo's `ZDOTDIR`
+ *   zsh integration!) with `-f -c 'builtin cd -- "$1" && exec "$0"'` (keeping `ZDOTDIR` intact for the
+ *   inner interactive `zsh` and avoiding `-l` / `.zprofile` `cd` overrides); for other POSIX shells, runs
+ *   non-login `exec` without `-l`.
+ * - Windows direct UNC (`\\server\share\...`) OR out-of-workspace targets: launches a trusted UNC-capable
+ *   PowerShell (`pwsh.exe` or `powershell.exe`, never `cmd.exe` which rejects UNC working directories) with
+ *   Base64-encoded `Set-Location -LiteralPath` while keeping `cwd` within the workspace when out-of-tree.
  */
 export function buildIntegratedTerminalCreateOptions(
   workspaceId: string,
   targetCwd: string,
-  _workspaceDir: string | null | undefined,
+  workspaceDir: string | null | undefined,
   flavor: PlatformFlavor = "posix",
+  defaultShell?: string | null,
 ): IntegratedTerminalCreateOptions | null {
   if (!targetCwd || targetCwd.includes("\0")) return null;
   if (flavor === "win32") {
     if (TERMINAL_CONTROL_CHAR_RE.test(targetCwd)) return null;
     const normTarget = normalizePrefixPath(targetCwd, "win32");
     if (!normTarget || normTarget.includes('"')) return null;
-    return { workspaceId, cwd: normTarget };
+    const isUncTarget = normTarget.startsWith("\\\\");
+    const normWs = workspaceDir ? normalizePrefixPath(workspaceDir, "win32") : null;
+    const withinWorkspace = !normWs || isDirWithinWorkspaceRoot(normWs, normTarget, "win32");
+    if (!isUncTarget && withinWorkspace) {
+      return { workspaceId, cwd: normTarget };
+    }
+    const recordedCwd = withinWorkspace ? normTarget : normWs!;
+    const winPsExe = resolveSafeWindowsPowerShell(defaultShell);
+    const targetB64 = encodeUtf8Base64(normTarget);
+    const psStartup = `$fpEap=$ErrorActionPreference;$ErrorActionPreference='Continue';$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'));Set-Location -LiteralPath $d;$ErrorActionPreference=$fpEap`;
+    return {
+      workspaceId,
+      cwd: recordedCwd,
+      command: winPsExe,
+      args: ["-NoExit", "-EncodedCommand", encodeUtf16LeBase64(psStartup)],
+    };
   }
   const normTarget = normalizePrefixPath(targetCwd, "posix");
   if (!normTarget) return null;
-  return { workspaceId, cwd: normTarget };
+  const normWs = workspaceDir ? normalizePrefixPath(workspaceDir, "posix") : null;
+  if (!normWs || isDirWithinWorkspaceRoot(normWs, normTarget, "posix")) {
+    return { workspaceId, cwd: normTarget };
+  }
+  const shellPath = sanitizePosixShellPath(defaultShell);
+  if (shellPath && isZshShellPath(shellPath)) {
+    return {
+      workspaceId,
+      cwd: normWs,
+      command: shellPath,
+      args: ["-f", "-c", 'builtin cd -- "$1" && exec "$0"', shellPath, normTarget],
+    };
+  }
+  return {
+    workspaceId,
+    cwd: normWs,
+    command: "/bin/sh",
+    args: shellPath
+      ? ["-c", 'cd -- "$1" && exec "$2"', "fp-cd", normTarget, shellPath]
+      : ["-c", 'cd -- "$1" && exec "${SHELL:-/bin/sh}"', "fp-cd", normTarget],
+  };
 }
 
 const INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS = [140, 380] as const;
@@ -402,7 +477,7 @@ export function installFocusRetryCancelGuard(
 export function useOpenPaseoTerminalAtDir(
   hostId: string,
   workspaceId: string,
-  options?: { workspaceDir?: string | null; pathFlavor?: PlatformFlavor },
+  options?: { workspaceDir?: string | null; pathFlavor?: PlatformFlavor; defaultShell?: string | null },
 ) {
   const paseo = usePaseo();
   const toast = useToast();
@@ -416,6 +491,8 @@ export function useOpenPaseoTerminalAtDir(
   workspaceDirRef.current = options?.workspaceDir ?? null;
   const pathFlavorRef = useRef<PlatformFlavor>(options?.pathFlavor ?? "posix");
   pathFlavorRef.current = options?.pathFlavor ?? "posix";
+  const defaultShellRef = useRef<string | null>(options?.defaultShell ?? null);
+  defaultShellRef.current = options?.defaultShell ?? null;
   const scopeKey = `${hostId}::${workspaceId}`;
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
@@ -519,7 +596,8 @@ export function useOpenPaseoTerminalAtDir(
         async (targetCwd) => {
           const wsDir = workspaceDirRef.current;
           const flavor = pathFlavorRef.current;
-          const createOpts = buildIntegratedTerminalCreateOptions(workspaceId, targetCwd, wsDir, flavor);
+          const hostShell = defaultShellRef.current;
+          const createOpts = buildIntegratedTerminalCreateOptions(workspaceId, targetCwd, wsDir, flavor, hostShell);
           if (!createOpts) {
             throw new Error("Cannot open integrated terminal at a directory containing unsupported control characters");
           }

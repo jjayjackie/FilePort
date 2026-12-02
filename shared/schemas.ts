@@ -132,6 +132,7 @@ export const HostCapabilitiesSchema = z.strictObject({
   supportsNativeDesktopOpen: z.boolean(),
   desktopOpenUnavailableReason: z.string().nullable(),
   availableTerminals: z.array(z.string().min(1).max(64)),
+  defaultShell: z.string().min(1).max(512).optional(),
   fileManagerLabel: z.enum(["finder", "explorer", "files", "folder"]),
   supportedDesktopActions: z.array(DesktopActionKindSchema).optional(),
 });

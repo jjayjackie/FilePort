@@ -15,6 +15,7 @@ import {
   createDefaultLaunchEnv,
   type DesktopLaunchEnvironment,
   detectAvailableTerminals,
+  resolveHostIntegratedTerminalShell,
 } from "./desktop/launch";
 import { MountMappingStore } from "./desktop/mappings";
 import {
@@ -160,7 +161,10 @@ export class FilePortService {
     const platform = this.launchEnv.platform;
     const os: HostOs = platform === "darwin" || platform === "linux" || platform === "win32" ? platform : "other";
     const hasGui = this.launchEnv.hasGuiSession();
-    const availableTerminals = await detectAvailableTerminals(this.launchEnv);
+    const [availableTerminals, defaultShell] = await Promise.all([
+      detectAvailableTerminals(this.launchEnv),
+      resolveHostIntegratedTerminalShell(this.launchEnv),
+    ]);
     const fileManagerLabel: HostCapabilities["fileManagerLabel"] =
       os === "darwin" ? "finder" : os === "win32" ? "explorer" : os === "linux" ? "files" : "folder";
     return {
@@ -175,6 +179,7 @@ export class FilePortService {
         ? null
         : "No interactive desktop GUI session is available on this host",
       availableTerminals,
+      defaultShell,
       fileManagerLabel,
       supportedDesktopActions: hasGui
         ? ["reveal", "open-default", "open-containing-folder", "open-native-terminal", "open-ssh-terminal"]

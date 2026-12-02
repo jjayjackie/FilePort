@@ -758,6 +758,7 @@ export function FilePortPanel({
   const openPaseoTerminal = useOpenPaseoTerminalAtDir(host.id, workspaceId, {
     workspaceDir,
     pathFlavor: capabilities?.pathFlavor ?? "posix",
+    defaultShell: capabilities?.defaultShell ?? null,
   });
   const [currentDir, setCurrentDir] = useState<DirectoryContext | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
