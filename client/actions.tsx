@@ -405,7 +405,7 @@ export async function verifyWrappedIntegratedTerminalStartup(
   };
   for (const delay of probeDelays) {
     if (delay > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), delay));
     }
     const cap = await safeCapture();
     const errMsg = extractErr(cap?.lines);
