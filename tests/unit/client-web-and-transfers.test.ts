@@ -8835,7 +8835,20 @@ test("Round 5 client hardening: live locality revalidation before provisioning, 
                   kill: async () => {},
                 };
               }
-              return { id: "term-r5-ssh", capture: async () => ({ lines: ["===FP_LAUNCH_OK==="], totalLines: 1 }), kill: async () => {} };
+              let sshBuf = "";
+              let sshDone = false;
+              return {
+                id: "term-r5-ssh",
+                write: async (chunk: string) => {
+                  sshBuf += chunk;
+                  if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sshBuf)) sshDone = true;
+                },
+                capture: async () => ({
+                  lines: sshDone ? ["===FP_LAUNCH_OK==="] : ["===FP_LAUNCH_READY==="],
+                  totalLines: 1,
+                }),
+                kill: async () => {},
+              };
             },
           },
         },
