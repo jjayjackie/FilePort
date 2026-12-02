@@ -4886,19 +4886,28 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   );
   assert.equal(uncQueryFailed.live, false, "Failed unprivileged query on direct UNC share MUST fail closed");
 
-  // 2. P1 #3: Windows SSH wrapper stays within CreateProcessW budget even for 3,000+ char POSIX paths via fixed-size stdin fallback!
+  // 2. P1 #3: Windows SSH wrapper stays within CreateProcessW budget for BOTH 3,000-char (zero-stdin BMP14 direct)
+  //    AND oversized 6,500+ char POSIX paths (fixed-size ConPTY-safe stdin fallback)!
   const shortSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "-t", "dev@box", "cd '/srv/app' && exec sh"]);
   assert.equal(shortSshCmd.mode, "direct");
   assert.equal(shortSshCmd.stdinInput, "");
-  assert.ok(shortSshCmd.cmdLength <= 24_000);
+  assert.ok(shortSshCmd.cmdLength <= 24_000, `Short Windows SSH direct cmdLength must be <= 24000, got ${shortSshCmd.cmdLength}`);
 
   const longPosixDir = `/${Array.from({ length: 280 }, (_, idx) => `seg_${idx}_12345`).join("/")}`;
   assert.ok(longPosixDir.length > 3000);
-  const longSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(
+  const long3kSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(
     ["ssh", "-p", "22", "dev@box", "-t", `cd '${longPosixDir}' && exec "\${SHELL:-/bin/sh}" -l`],
     "wt",
   );
-  assert.equal(longSshCmd.mode, "stdin", "3,000-char remote path MUST automatically switch to fixed-size Windows SSH stdin bootstrap");
+  assert.ok(long3kSshCmd.cmdLength <= 24_000, `3,000-char Windows SSH cmdLength must stay <= 24000, got ${long3kSshCmd.cmdLength}`);
+
+  const hugePosixDir = `/${Array.from({ length: 620 }, (_, idx) => `seg_${idx}_12345`).join("/")}`;
+  assert.ok(hugePosixDir.length > 6500);
+  const longSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "-p", "22", "dev@box", "-t", `cd '${hugePosixDir}' && exec "\${SHELL:-/bin/sh}" -l`],
+    "wt",
+  );
+  assert.equal(longSshCmd.mode, "stdin", "Oversized 6,500-char remote path MUST automatically switch to fixed-size Windows SSH stdin bootstrap");
   assert.ok(longSshCmd.cmdLength <= 24_000, `Windows SSH stdin cmdLength must be <= 24000, got ${longSshCmd.cmdLength}`);
   assert.ok(longSshCmd.stdinInput.includes("A+") && longSshCmd.stdinInput.includes("S+") && longSshCmd.stdinInput.endsWith("\nGO\n"));
   for (const line of longSshCmd.stdinInput.trimEnd().split("\n")) {

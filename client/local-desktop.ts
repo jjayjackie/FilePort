@@ -3086,20 +3086,42 @@ export interface WindowsSshLaunchCommand {
   stdinInput: string;
 }
 
+const WIN_SSH_DIRECT_BODY = [WIN_PS_SHELL_RESOLVER_FN, ...WIN_SSH_LAUNCH_BODY_LINES].join("\n");
+
+let cachedDeflatedWinSsh: { packed: string; len: number } | null = null;
+function getDeflatedWinSshBodyPacked(): { packed: string; len: number } {
+  if (!cachedDeflatedWinSsh) {
+    const deflated = deflateRawFixedHuffman(encodeUtf8Bytes(WIN_SSH_DIRECT_BODY));
+    cachedDeflatedWinSsh = { packed: encodeBmp14(deflated), len: deflated.length };
+  }
+  return cachedDeflatedWinSsh;
+}
+
 export function buildWindowsSshLaunchCommand(
   argv: string[],
   terminalId?: string,
   maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
 ): WindowsSshLaunchCommand {
-  const directScript = buildWindowsPowerShellLaunchSsh(argv, terminalId);
-  const directEncoded = encodePowerShellEncodedCommand(directScript);
+  const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
+  const preferPs = terminalId === "powershell" ? "$true" : "$false";
+  const deflatedBody = getDeflatedWinSshBodyPacked();
+  const directOuter = [
+    "$ErrorActionPreference='Stop';",
+    `$ab='${argsJsonB64}';$preferPs=${preferPs};`,
+    `$zb=[Collections.Generic.List[byte]]::new();$zv=0;$zn=0;foreach($zc in '${deflatedBody.packed}'.ToCharArray()){$zv=$zv -bor (([int]$zc - 19968) -shl $zn);$zn+=14;while($zn -ge 8){$zb.Add([byte]($zv -band 255));$zv=$zv -shr 8;$zn-=8}};`,
+    `$zm=[IO.MemoryStream]::new($zb.ToArray(),0,${deflatedBody.len});`,
+    "$zd=[IO.Compression.DeflateStream]::new($zm,[IO.Compression.CompressionMode]::Decompress);",
+    "$zr=[IO.StreamReader]::new($zd,[Text.Encoding]::UTF8);$zs=$zr.ReadToEnd();$zr.Dispose();$zd.Dispose();$zm.Dispose();",
+    ". ([scriptblock]::Create($zs))",
+  ].join("\n");
+  const directEncoded = encodePowerShellEncodedCommand(directOuter);
   const directCmdLength = WIN_PS_CMD_OVERHEAD + directEncoded.length;
   if (maxCmdChars <= 0 || directCmdLength <= maxCmdChars) {
     return {
       mode: "direct",
       command: WIN_PS_EXE,
       args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", directEncoded],
-      script: directScript,
+      script: `${directOuter}\n${WIN_SSH_DIRECT_BODY}`,
       cmdLength: directCmdLength,
       stdinInput: "",
     };
@@ -3109,7 +3131,6 @@ export function buildWindowsSshLaunchCommand(
   if (maxCmdChars > 0 && stdinCmdLength > maxCmdChars) {
     throw new Error(`Windows SSH stdin launch command length ${stdinCmdLength} exceeds budget ${maxCmdChars}`);
   }
-  const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const lines: string[] = [];
   for (let i = 0; i < argsJsonB64.length; i += 180) {
     lines.push(`A+${argsJsonB64.slice(i, i + 180)}`);
