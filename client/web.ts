@@ -207,6 +207,8 @@ export interface RegisteredDesktopHostBridge {
       isStillValid?: () => boolean;
       authorize?: () => Promise<boolean>;
       replaceMappingIds?: readonly string[];
+      /** Optional caller-scoped tag forwarded to `notifyDesktopMappingsChanged` so surfaces ignore only their own self-originated updates. */
+      originTag?: string;
     },
   ): Promise<{
     status: "saved" | "conflict";
@@ -221,6 +223,7 @@ export interface RegisteredDesktopHostBridge {
       isStillValid?: () => boolean;
       authorize?: () => Promise<boolean>;
       suppressAutoMount?: boolean;
+      originTag?: string;
     },
   ): Promise<{
     status: "saved" | "conflict";
@@ -1949,7 +1952,7 @@ export async function openDownloadWriter(input: {
 interface DesktopBridgeRegistry {
   bridges: Map<string, RegisteredDesktopHostBridge>;
   mappingSyncQueues: Map<string, Promise<unknown>>;
-  mappingListeners: Set<() => void>;
+  mappingListeners: Set<(originTag?: string) => void>;
   clipboardListeners: Set<() => void>;
   fsMutatedListeners: Set<(hostId: string) => void>;
   clipboard: SharedFileClipboardState | null;
@@ -2099,18 +2102,18 @@ export function findDesktopHostBridgeById(hostId: string): RegisteredDesktopHost
   return null;
 }
 
-export function notifyDesktopMappingsChanged(): void {
+export function notifyDesktopMappingsChanged(originTag?: string): void {
   const listeners = [...getDesktopBridgeRegistry().mappingListeners];
   for (const listener of listeners) {
     try {
-      listener();
+      listener(originTag);
     } catch {
       // Ignore individual subscriber errors so all surfaces stay updated.
     }
   }
 }
 
-export function subscribeDesktopMappingsChanged(listener: () => void): () => void {
+export function subscribeDesktopMappingsChanged(listener: (originTag?: string) => void): () => void {
   const registry = getDesktopBridgeRegistry();
   registry.mappingListeners.add(listener);
   return () => {
@@ -2529,6 +2532,7 @@ export function saveClientMappingLocal(
   markUnsynced = true,
   scopeDesktopHostId?: string,
   replaceMappingIds?: readonly string[],
+  originTag?: string,
 ): {
   status: "saved" | "conflict";
   revision: string;
@@ -2709,7 +2713,7 @@ export function saveClientMappingLocal(
     unsuppressedLegacyKeys: store.unsuppressedLegacyKeys ?? [],
   };
   writeRawClientMappingsBlob(nextStore);
-  notifyDesktopMappingsChanged();
+  notifyDesktopMappingsChanged(originTag);
   return {
     status: "saved",
     revision: `rev-local-${nextStore.version}`,
@@ -2722,6 +2726,7 @@ export function removeClientMappingLocal(
   mappingId: string,
   scopeDesktopHostId?: string,
   suppressAutoMount = true,
+  originTag?: string,
 ): {
   status: "saved" | "conflict";
   revision: string;
@@ -2825,7 +2830,7 @@ export function removeClientMappingLocal(
     unsuppressedLegacyKeys: store.unsuppressedLegacyKeys ?? [],
   };
   writeRawClientMappingsBlob(nextStore);
-  notifyDesktopMappingsChanged();
+  notifyDesktopMappingsChanged(originTag);
   return {
     status: "saved",
     revision: `rev-local-${nextStore.version}`,

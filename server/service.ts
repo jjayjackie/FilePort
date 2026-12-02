@@ -17,7 +17,12 @@ import {
   detectAvailableTerminals,
 } from "./desktop/launch";
 import { MountMappingStore } from "./desktop/mappings";
-import { MountDiscoveryService, type MountDiscoveryFn, type OsTopologyFn } from "./desktop/mounts/index";
+import {
+  MountDiscoveryService,
+  type MountDiscoveryFn,
+  type OsTopologyFn,
+  type TargetedMountVerifyFn,
+} from "./desktop/mounts/index";
 import { DesktopActionResolver } from "./desktop/resolve";
 import { FilesystemService, statOptional } from "./filesystem";
 import { JobManager } from "./jobs";
@@ -40,6 +45,7 @@ export interface FilePortServiceOptions {
   resolveWorkspaceDirectory: (workspaceId: string) => Promise<string>;
   mountDiscover?: MountDiscoveryFn;
   mountTopology?: OsTopologyFn;
+  mountTargetedVerify?: TargetedMountVerifyFn;
   launchEnv?: DesktopLaunchEnvironment;
   clipboardReader?: OsClipboardReaderFn;
   /** Soft RPC deadline (ms) before long mutations hand off to background + `op.status` polling (default 20s < Paseo 30s). */
@@ -84,7 +90,11 @@ export class FilePortService {
     this.transfers = new TransferManager(this.dataDir, this.roots, this.fs, this.journal, this.getHostSettings);
     this.jobs = new JobManager(this.roots, this.fs, this.transfers, this.getHostSettings, this.journal);
     this.mappings = new MountMappingStore(this.dataDir, this.launchEnv.platform);
-    this.mountDiscovery = new MountDiscoveryService(options.mountDiscover, options.mountTopology);
+    this.mountDiscovery = new MountDiscoveryService(
+      options.mountDiscover,
+      options.mountTopology,
+      options.mountTargetedVerify,
+    );
     this.desktopResolver = new DesktopActionResolver(
       this.mountDiscovery,
       this.mappings,

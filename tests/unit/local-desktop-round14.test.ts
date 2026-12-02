@@ -84,7 +84,9 @@ function makeVerifyLines(
 
 function extractPosixLaunchReq(opts: { command?: string; args?: string[] }): {
   action: string;
+  lexicalTarget: string;
   expectedCanonicalTarget: string;
+  lexicalMountpoint: string;
   expectedCanonicalMountpoint: string;
   expectedGvfsUri: string;
 } | null {
@@ -92,7 +94,9 @@ function extractPosixLaunchReq(opts: { command?: string; args?: string[] }): {
   if (opts.command !== "/bin/sh" || args[2] !== "fp-launch") return null;
   return {
     action: args[4] ?? "",
+    lexicalTarget: args[7] ?? "",
     expectedCanonicalTarget: args[8] ?? "",
+    lexicalMountpoint: args[11] ?? "",
     expectedCanonicalMountpoint: args[12] ?? "",
     expectedGvfsUri: args[18] ?? "",
   };
@@ -476,8 +480,8 @@ test("Round 14 #2: GVFS mount-root URI is used consistently across parseGioMount
   assert.equal(launchOpts.length, 1);
   const req = extractPosixLaunchReq(launchOpts[0]);
   assert.ok(req);
-  assert.equal(req.expectedCanonicalTarget, `${shareDir}/home/alice/project`);
-  assert.equal(req.expectedCanonicalMountpoint, shareDir);
+  assert.equal(req.lexicalTarget, `${shareDir}/home/alice/project`);
+  assert.equal(req.lexicalMountpoint, shareDir);
   assert.equal(req.expectedGvfsUri, "sftp://alice@prod.internal/");
 });
 

@@ -21,10 +21,10 @@ import {
   isSafeSshUser,
   isUnsafeWindowsNamespace,
   matchRemotePrefix,
-  normalizePrefixPath,
   quotePosixSingleArg,
 } from "../shared/frames";
 import {
+  doesDiscoveredMountMatchIdentity,
   expandCandidateSshHosts,
   extractWindowsShareTargets,
   inferMountRemotePrefixes,
@@ -38,7 +38,6 @@ import {
   parseGioMountList,
   parseLinuxMountInfo,
   parseSshConfigAliases,
-  parseSshfsWinUnc,
   parseSshTargetHint,
   parseWindowsNetUseOutput,
   parseWindowsSmbMappingsJson,
@@ -67,6 +66,8 @@ import {
   hasPaseoDaemonRegistry,
   isAutoMountSuppressed,
   listDesktopHostBridges,
+  listPendingClientDeletesForDesktop,
+  listUnsyncedClientMappingOpsForDesktop,
   readClientMappingsForDesktop,
   readClientMappingsStore,
   readHostCapabilitiesMeta,
@@ -85,12 +86,13 @@ import {
 
 const PROBE_TTL_MS = 45_000;
 const PROBE_STALE_REFRESH_MS = 20_000;
-const PROBE_POLL_INTERVAL_MS = 30;
-const PROBE_TIMEOUT_MS = 2_000;
-const PROBE_KILL_TIMEOUT_MS = 500;
-const PATH_VERIFY_POLL_MS = 20;
-const PATH_VERIFY_TIMEOUT_MS = 2_500;
-const VERIFIED_LAUNCH_TIMEOUT_MS = 6_000;
+const EXECUTE_PROBE_FRESH_MS = 15_000;
+const POLL_BACKOFF_MS = [25, 40, 75, 125, 200] as const;
+const PROBE_TIMEOUT_POSIX_MS = 3_000;
+const PROBE_TIMEOUT_WIN_MS = 6_000;
+const PROBE_KILL_TIMEOUT_MS = 150;
+const PREFIX_PROBE_TIMEOUT_MS = 2_500;
+const VERIFIED_LAUNCH_TIMEOUT_MS = 8_000;
 const HOST_CACHE_TTL_MS = 30_000;
 const ENDPOINT_FALLBACK_TTL_MS = 60_000;
 const BRIDGE_WORKSPACE_TITLE = "FilePort Desktop Bridge";
@@ -122,6 +124,7 @@ interface ZeroInstallLocalState {
   topologyScanStatus: LocalTopologyScanStatus;
   sshAliases: SshConfigAliasEntry[];
   scannedAtMs: number;
+  probeSeq: number;
   /** Immutable bridge view permanently bound to local-transport authorization (Auto resolution). */
   autoBridge: RegisteredDesktopHostBridge;
   /** Immutable bridge view permanently bound to explicit user preference resolution. */
@@ -147,6 +150,7 @@ interface CachedHostInspect {
 }
 
 let cacheEpoch = 0;
+let probeCommitSeq = 0;
 let lastVerifiedManagedLocalServerId: string | null = null;
 const stateByLocalServerId = new Map<string, ZeroInstallLocalState>();
 const zeroInstallBridgeAuthMode = new WeakMap<RegisteredDesktopHostBridge, boolean>();
@@ -518,17 +522,8 @@ function getZeroInstallSupportedDesktopActions(
   if (!state.supportsNativeDesktopOpen) {
     return [];
   }
-  if (state.os === "darwin") {
+  if (state.os === "darwin" || state.os === "win32" || state.os === "linux") {
     return ["reveal", "open-default", "open-containing-folder", "open-native-terminal", "open-ssh-terminal"];
-  }
-  if (state.os === "win32") {
-    return ["open-native-terminal", "open-ssh-terminal"];
-  }
-  if (state.os === "linux") {
-    const hasUriOnlyGvfs = state.mounts.some((m) => !m.localMountpoint && Boolean(m.remoteUri));
-    return hasUriOnlyGvfs
-      ? ["reveal", "open-containing-folder", "open-native-terminal", "open-ssh-terminal"]
-      : ["open-native-terminal", "open-ssh-terminal"];
   }
   return [];
 }
@@ -548,9 +543,22 @@ function buildCapabilitiesFromState(
     state.os === "darwin"
       ? ["Terminal", "iTerm"]
       : state.os === "win32"
-        ? ["powershell"]
+        ? ["wt", "powershell"]
         : state.os === "linux"
-          ? ["alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "st", "x-terminal-emulator"]
+          ? [
+              "gnome-terminal",
+              "konsole",
+              "kitty",
+              "alacritty",
+              "wezterm",
+              "foot",
+              "xterm",
+              "uxterm",
+              "urxvt",
+              "rxvt",
+              "st",
+              "x-terminal-emulator",
+            ]
           : [];
   return {
     hostInstanceId: `zero-install-${state.localServerId}`,
@@ -744,27 +752,46 @@ async function runLocalHostProbe(
     'fi; ' +
     'echo "===FP_GIO==="; if command -v gio >/dev/null 2>&1; then LC_ALL=C LANG=C gio mount -li 2>/dev/null; fi; ' +
     'echo "===FP_GVFS==="; for d in /run/user/*/gvfs/sftp:* "$HOME/.gvfs"/sftp:*; do [ -d "$d" ] && printf "%s\\n" "$d"; done 2>/dev/null; ' +
-    'echo "===FP_SSH==="; cat "$HOME/.ssh/config" 2>/dev/null; echo "===FP_END==="; sleep 2';
+    'echo "===FP_SSH==="; cat "$HOME/.ssh/config" 2>/dev/null; echo "===FP_END==="; sleep 0.3 2>/dev/null || sleep 1';
 
   const winProbe =
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
     'Write-Output "WIN32"; Write-Output ("HOME=" + $HOME); ' +
     "$sn = ([string]$env:SESSIONNAME).Trim().ToLower(); " +
     "$sid = try { [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { 0 }; " +
     "$ui = try { [Environment]::UserInteractive } catch { $false }; " +
     "$gui = if ($sn -eq 'services') { 0 } elseif ($sn -eq 'console' -or $sn.StartsWith('rdp-tcp#')) { 1 } elseif (-not $sn -and $sid -gt 0 -and $ui) { 1 } else { 0 }; " +
-    'Write-Output ("GUI=" + $gui); Write-Output "===FP_SMB==="; ' +
+    'Write-Output ("GUI=" + $gui); ' +
     "$items = @(); " +
-    "try { $items += @(Get-SmbMapping | Select-Object LocalPath,RemotePath,Status) } catch {}; " +
-    "try { $items += @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.DisplayRoot } | Select-Object @{N='LocalPath';E={$_.Name + ':'}},@{N='RemotePath';E={$_.DisplayRoot}},@{N='Status';E={'OK'}}) } catch {}; " +
-    "if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress }; " +
-    'Write-Output "===FP_NET==="; try { & "$env:SystemRoot\\System32\\net.exe" use } catch {}; ' +
+    "try { $items += @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.DisplayRoot } | Select-Object @{N='LocalPath';E={$_.Name + ':'}},@{N='RemotePath';E={$_.DisplayRoot}},@{N='Status';E={'OK'}}) } catch {}; " +
+    '$netOut = try { (& "$env:SystemRoot\\System32\\net.exe" use 2>$null) -join "`n" } catch { "" }; ' +
+    "$covered = @{}; foreach ($it in $items) { $covered[$it.LocalPath.ToUpper()] = $true }; " +
+    "$netOk = 0; $uncoveredSmb = $false; " +
+    "$provRe = '^(.*?)\\s{2,}(Microsoft Windows Network|Web Client Network|WinFsp(?:\\.Np)?|Dokan\\S*|SSHFS-Win[^\\r\\n]*|VirtualBox Shared Folders|VMware Shared Folders|Plan 9 Network Provider)$'; " +
+    "foreach ($nl in ($netOut -split \"`r?`n\")) { " +
+    "$t = $nl.Trim(); if (-not $t) { continue }; " +
+    "$parsedOk = $false; $dl = ''; $rem = ''; " +
+    "if ($t -match '^(?:OK|确定)\\s+(?:([A-Za-z]:)\\s+)?(\\\\\\\\.*)$') { $dl = if ($Matches[1]) { $Matches[1].ToUpper() } else { '' }; $rem = $Matches[2] } " +
+    "elseif ($t -match '^(?:([A-Za-z]:)\\s+)?(\\\\\\\\.*)$') { $dl = if ($Matches[1]) { $Matches[1].ToUpper() } else { '' }; $rem = $Matches[2] }; " +
+    "if ($rem) { " +
+    "$cand = if ($rem -match $provRe) { $Matches[1] } elseif (($rem -split '\\s{2,}').Count -eq 1 -and $rem -notmatch '\\s+(Microsoft Windows Network|WinFsp(?:\\.Np)?|Web Client Network)$') { $rem } else { '' }; " +
+    "if ($cand -match '^\\\\\\\\[^\\\\]+\\\\[^\\\\]+') { $parsedOk = $true } " +
+    "}; " +
+    "if ($parsedOk) { $netOk++; if ($dl) { $covered[$dl] = $true } } " +
+    "elseif ($t -match '(?:^|\\s)([A-Za-z]:)\\s+(\\\\\\\\[^\\s]+)') { " +
+    "$udl = $Matches[1].ToUpper(); $urp = $Matches[2]; " +
+    "if (-not $covered.ContainsKey($udl) -and $urp -notmatch '^\\\\\\\\sshfs(?:\\.[a-z0-9]+)?\\\\') { $uncoveredSmb = $true } " +
+    "} }; " +
+    "if (($items.Count -eq 0 -and $netOk -eq 0) -or $uncoveredSmb) { try { $items += @(Get-SmbMapping -ErrorAction SilentlyContinue | Select-Object LocalPath,RemotePath,Status) } catch {} }; " +
+    'Write-Output "===FP_SMB==="; if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress }; ' +
+    'Write-Output "===FP_NET==="; if ($netOut) { Write-Output $netOut }; ' +
     "$mvOk = 0; $mvOut = ''; " +
     "try { $global:LASTEXITCODE = 0; $mvLines = & \"$env:SystemRoot\\System32\\mountvol.exe\" 2>$null; if ($? -and $LASTEXITCODE -eq 0) { $mvOk = 1; $mvOut = ($mvLines -join \"`n\") } } catch { $mvOk = 0 }; " +
     'Write-Output ("===FP_VOL_OK=" + $mvOk + "==="); Write-Output "===FP_VOL==="; if ($mvOut) { Write-Output $mvOut }; ' +
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
-    'Write-Output "===FP_END==="; Start-Sleep -Seconds 2';
+    'Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
 
-  const deadline = Date.now() + PROBE_TIMEOUT_MS;
+  const deadline = Date.now() + (isWinHost ? PROBE_TIMEOUT_WIN_MS : PROBE_TIMEOUT_POSIX_MS);
   const handle = await createBoundedTerminal(
     api,
     {
@@ -782,6 +809,8 @@ async function runLocalHostProbe(
   }
 
   let capturedText = "";
+  let lastSig = "";
+  let unchangedPolls = 0;
   try {
     while (true) {
       const remaining = deadline - Date.now();
@@ -796,10 +825,20 @@ async function runLocalHostProbe(
         if (capturedText.includes("===FP_END===")) {
           break;
         }
+        const sig = `${capturedText.length}:${capturedText.slice(-128)}`;
+        if (sig !== lastSig) {
+          lastSig = sig;
+          unchangedPolls = 0;
+        } else {
+          unchangedPolls += 1;
+        }
+      } else {
+        unchangedPolls += 1;
       }
       const afterWait = deadline - Date.now();
       if (afterWait <= 0) break;
-      await delayMs(Math.min(PROBE_POLL_INTERVAL_MS, afterWait));
+      const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
+      await delayMs(Math.min(stepDelay, afterWait));
     }
   } finally {
     await withTimeout(handle.kill().catch(() => undefined), PROBE_KILL_TIMEOUT_MS, undefined);
@@ -926,31 +965,8 @@ async function runLocalHostProbe(
 }
 
 export const MAX_WIN_VERIFY_CMDLINE_CHARS = 24_000;
-const MAX_POSIX_VERIFY_BATCH_COUNT = 32;
-const MAX_POSIX_VERIFY_BATCH_BYTES = 12_000;
 const WIN_PS_EXE = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WIN_PS_CMD_OVERHEAD = WIN_PS_EXE.length + " -NoProfile -NonInteractive -EncodedCommand ".length;
-
-type CanonicalTargetVerifyResult =
-  | {
-      status: "ok";
-      canonicalTarget: string;
-      canonicalPrefix: string;
-      canonicalMountpoint: string | null;
-      canonicalTargetDev: string | null;
-      canonicalTargetVolSerial: number | null;
-      canonicalTargetVolGuid: string | null;
-      canonicalMap: Map<string, string>;
-      symlinkedMountpoints: Set<string>;
-      unresolvedAncestorMap: Map<string, string | null>;
-      liveMounts: DiscoveredMount[] | null;
-      liveTopology: LocalOsTopologyEntry[] | null;
-      liveWindowsShareTargets: Map<string, string> | null;
-      liveTopologyScanStatus: LocalTopologyScanStatus;
-      liveTopologyScanError: string | null;
-      hasLiveMountSnapshot: boolean;
-    }
-  | { status: "missing" | "mount_symlink" | "unauthorized" | "failed"; reason: string };
 
 const POSIX_RP_HELPER_LINES = [
   "cd / || exit 1",
@@ -974,7 +990,7 @@ const POSIX_RP_HELPER_LINES = [
   '_b64_bin=$(_find_sys_bin base64) || _b64_bin=""',
   '_tr_bin=$(_find_sys_bin tr) || _tr_bin=""',
   '_sl_bin=$(_find_sys_bin sleep) || _sl_bin=""',
-  '_sleep1() { [ -n "$_sl_bin" ] && "$_sl_bin" 1 || true; }',
+  '_sleep1() { [ -n "$_sl_bin" ] && { "$_sl_bin" 0.3 2>/dev/null || "$_sl_bin" 1 2>/dev/null || true; }; }',
   "_dn_x() {",
   '  _s="$1"',
   '  while [ "$_s" != "/" ]; do',
@@ -1112,19 +1128,21 @@ export const POSIX_CANONICAL_VERIFY_BATCH_SCRIPT = [
 ].join("\n");
 
 /**
- * Daemon-side verified POSIX launch script (macOS + Linux):
- * - Revalidates lexical/canonical target, prefix, mountpoint, and mount identity (device, instance ID,
- *   source spec, fsType, GVFS share identity, no overmount/nested mount) directly against an
- *   `O_NOFOLLOW | O_NONBLOCK`-opened kernel object (requiring strict regular file or directory)!
- * - Uses object-identity-preserving handoffs ONLY:
- *   - macOS: kernel volfs `NSURL.fileReferenceURL` derived directly from `/.vol/<st_dev>/<st_ino>`
- *     of the pinned `fd` (zero second pathname lookup!) and handed to `NSWorkspace` (fails closed
- *     with `NO_OBJECT_HANDOFF` if unsupported by volume!).
- *   - Linux: verified open `fd` checked via `/proc/self/fd` + `/proc/self/fdinfo` (`mnt_id`) +
- *     `/proc/self/mountinfo` (+ live `gio mount -li` for GVFS shares) and handed via `fchdir(fd)` +
- *     trusted absolute standalone terminal resolved from absolute-only `PATH` before `fchdir`!
- *     GUI file/folder actions fail closed (`NO_OBJECT_HANDOFF`) because Linux desktop handoffs
- *     convert descriptors back to pathname URIs before the recipient opens them.
+ * Single-pass daemon-side verified POSIX launch script (macOS + Linux):
+ * - Revalidates lexical/canonical target, prefix, mountpoint, symlink containment, and live OS mount
+ *   identity (device, instance ID, source spec, fsType, GVFS share identity, no overmount/nested mount)
+ *   directly against an `O_NOFOLLOW | O_NONBLOCK`-opened kernel object in ONE round-trip!
+ * - macOS: pins `/.vol/<st_dev>/<st_ino>` `NSURL.fileReferenceURL` and dispatches Finder (`reveal` /
+ *   `open-containing-folder`), Default App (`open-default`), or Terminal/iTerm (`open-native-terminal`)
+ *   via `NSWorkspace`.
+ * - Linux: verifies open `fd` via `/proc/self/fd` + `/proc/self/fdinfo` (`mnt_id`) + `/proc/self/mountinfo`
+ *   (+ live `gio mount -li` for GVFS shares) and dispatches ALL 4 local actions:
+ *   - `reveal`: trusted absolute `gdbus` `org.freedesktop.FileManager1.ShowItems`, falling back to `xdg-open`/`gio open` on verified containing directory.
+ *   - `open-containing-folder`: trusted absolute `xdg-open` (fallback `gio open`) on verified directory/parent.
+ *   - `open-default`: trusted absolute `xdg-open` (fallback `gio open`) on verified target.
+ *   - `open-native-terminal`: trusted absolute Linux terminals (`gnome-terminal`, `konsole`, `kitty`,
+ *     `alacritty`, `wezterm`, `foot`, `xterm`, `uxterm`, `urxvt`, `rxvt`, `st`, `x-terminal-emulator`)
+ *     resolved from absolute-only `PATH` with `fchdir(fd)` + verified child `.` identity handshake.
  * - Emits `===FP_LAUNCH_OK===` ONLY after the platform launcher explicitly accepts the request.
  */
 export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
@@ -1138,12 +1156,33 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '  [ "$_c" = "$_r" ] && return 0',
   '  case "$_c" in "$_r"/*) return 0 ;; *) return 1 ;; esac',
   "}",
+  "_strip_sl_x() {",
+  '  _s="$1"',
+  '  while [ "$_s" != "/" ]; do',
+  '    case "$_s" in */) _s=${_s%/} ;; *) break ;; esac',
+  "  done",
+  '  printf \'%sx\' "$_s"',
+  "}",
   '_fail() { printf "===FP_LAUNCH_BLOCKED=%s===\\n" "$1"; _sleep1; exit 0; }',
   'if [ -n "$_lm" ] && [ -L "$_lm" ]; then _fail "MOUNT_SYMLINK"; fi',
+  '_lt_n=$(_strip_sl_x "$_lt"); _lt_n=${_lt_n%x}',
+  '_lp_n=$(_strip_sl_x "$_lp"); _lp_n=${_lp_n%x}',
+  'if [ -z "$_lt_n" ] || [ -z "$_lp_n" ] || ! _in_root "$_lp_n" "$_lt_n"; then _fail "TARGET_SYMLINK_OR_ESCAPE"; fi',
+  '_chk="$_lt_n"',
+  "while :; do",
+  '  if [ -L "$_chk" ]; then _fail "TARGET_SYMLINK_OR_ESCAPE"; fi',
+  '  [ "$_chk" = "$_lp_n" ] && break',
+  '  _par=$(_dn_x "$_chk"); _par=${_par%x}',
+  '  if [ -z "$_par" ] || [ "$_par" = "$_chk" ]; then break; fi',
+  '  _chk="$_par"',
+  "done",
   '_rt=$(_rp_x "$_lt") || _fail "TARGET_MISSING"; _rt=${_rt%x}',
   '_rpv=$(_rp_x "$_lp") || _fail "PREFIX_MISSING"; _rpv=${_rpv%x}',
-  'if [ "$_rt" != "$_et" ] || [ "$_rpv" != "$_ep" ]; then _fail "TARGET_CHANGED"; fi',
-  'if [ -n "$_lm" ]; then _rm=$(_rp_x "$_lm") || _fail "MOUNT_MISSING"; _rm=${_rm%x}; if [ "$_rm" != "$_em" ]; then _fail "MOUNT_CHANGED"; fi; fi',
+  'if [ -n "$_et" ] && [ "$_rt" != "$_et" ]; then _fail "TARGET_CHANGED"; fi',
+  'if [ -n "$_ep" ] && [ "$_rpv" != "$_ep" ]; then _fail "TARGET_CHANGED"; fi',
+  '_et="$_rt"; _ep="$_rpv"',
+  'if [ -n "$_lm" ]; then _rm=$(_rp_x "$_lm") || _fail "MOUNT_MISSING"; _rm=${_rm%x}; if [ -n "$_em" ] && [ "$_rm" != "$_em" ]; then _fail "MOUNT_CHANGED"; fi; _em="$_rm"; fi',
+  'if [ -n "$_km" ]; then _rkm=$(_rp_x "$_km" 2>/dev/null) && _km=${_rkm%x} || true; fi',
   'if [ -L "$_et" ] || ! _in_root "$_ep" "$_et"; then _fail "TARGET_SYMLINK_OR_ESCAPE"; fi',
   'if [ -n "$_em" ] && ! _in_root "$_em" "$_et"; then _fail "MOUNT_ESCAPE"; fi',
   'if [ "$_act" = "open-native-terminal" ]; then',
@@ -1154,7 +1193,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "else",
   '  _obj="$_et"; _obj_dir="$_is_dir"',
   "fi",
-  'export FP_ACT="$_act" FP_OBJ="$_obj" FP_IS_DIR="$_obj_dir" FP_TERM="$_term" FP_EM="$_em" FP_KM="$_km" FP_GVFS_URI="$_gvfs_uri" FP_MINST="$_m_inst" FP_MSRC="$_m_src" FP_MFS="$_m_fs" FP_MDEV="$_m_dev"',
+  'export FP_ACT="$_act" FP_OBJ="$_obj" FP_IS_DIR="$_obj_dir" FP_TERM="$_term" FP_EP="$_ep" FP_EM="$_em" FP_KM="$_km" FP_GVFS_URI="$_gvfs_uri" FP_MINST="$_m_inst" FP_MSRC="$_m_src" FP_MFS="$_m_fs" FP_MDEV="$_m_dev"',
   'if [ "$_os_kind" = "darwin" ]; then',
   '  if [ ! -x /usr/bin/osascript ]; then _fail "NO_OBJECT_HANDOFF"; fi',
   "  /usr/bin/osascript -l JavaScript <<'__FP_JXA__' 2>&1 || _fail \"SPAWN_FAIL\"",
@@ -1162,9 +1201,9 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   'ObjC.bindFunction("open", ["int", ["string", "int"]]);',
   'ObjC.bindFunction("openat", ["int", ["int", "string", "int"]]);',
   'ObjC.bindFunction("close", ["int", ["int"]]);',
-  "var env = $.NSProcessInfo.processInfo.environment; var fd = -1;",
+  "var env = $.NSProcessInfo.processInfo.environment; var fd = -1, pfd = -1;",
   'function gv(k){ var v = env.objectForKey(k); return v ? ObjC.unwrap(v) : ""; }',
-  'function blk(c){ if (fd >= 0) { $.close(fd); fd = -1; } console.log("===FP_LAUNCH_BLOCKED=" + c + "==="); $.exit(0); }',
+  'function blk(c){ if (pfd >= 0) { $.close(pfd); pfd = -1; } if (fd >= 0) { $.close(fd); fd = -1; } console.log("===FP_LAUNCH_BLOCKED=" + c + "==="); $.exit(0); }',
   "function runTask(bin, args, stdinFd){",
   "  var t = $.NSTask.alloc.init; t.launchPath = bin; t.arguments = $(args);",
   "  if (stdinFd >= 0) t.standardInput = $.NSFileHandle.alloc.initWithFileDescriptorCloseOnDealloc(stdinFd, false);",
@@ -1174,6 +1213,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '  return { st: Number(t.terminationStatus), out: s || "" };',
   "}",
   'function inRoot(r, c){ if (r === "/") return c.indexOf("/") === 0; return c === r || c.indexOf(r + "/") === 0; }',
+  "function canonMp(p){ try { var u = $.NSURL.fileURLWithPath(p).URLByResolvingSymlinksInPath; if (u && u.path) return ObjC.unwrap(u.path); } catch (e) {} return p; }",
   "var O_RDONLY = 0, O_NONBLOCK = 0x4, O_NOFOLLOW = 0x100, O_DIRECTORY = 0x100000;",
   "function openNoFollow(full, wantDir){",
   '  var segs = full.split("/").filter(function(s){ return s.length > 0; });',
@@ -1188,7 +1228,8 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "  return dfd;",
   "}",
   'var act = gv("FP_ACT"), obj = gv("FP_OBJ"), wantDir = gv("FP_IS_DIR") === "1", term = gv("FP_TERM");',
-  'var em = gv("FP_EM"), msrc = gv("FP_MSRC"), mfs = gv("FP_MFS"), mdev = gv("FP_MDEV");',
+  'var ep = gv("FP_EP"), em = gv("FP_EM"), msrc = gv("FP_MSRC"), mfs = gv("FP_MFS"), mdev = gv("FP_MDEV");',
+  'function parentDir(p){ if (!p || p === "/") return "/"; var t = p.replace(/\\/+$/, ""); var i = t.lastIndexOf("/"); return i <= 0 ? "/" : t.slice(0, i); }',
   "fd = openNoFollow(obj, wantDir);",
   'if (fd < 0) blk("TARGET_CHANGED");',
   "try {",
@@ -1229,9 +1270,10 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "  for (var j = 0; j < lines.length; j++){",
   "    var mm = re.exec(lines[j].trim()); if (!mm) continue;",
   "    var src = mm[1].trim(), mp = mm[2].trim(), fst = mm[3].trim().toLowerCase();",
+  "    var cmp = canonMp(mp);",
   "    if (em) {",
-  "      if (mp === em) exactMatches.push({ src: src, fst: fst });",
-  '      else if (inRoot(mp, obj) && mp.length > em.length) blk("NESTED_MOUNT");',
+  "      if (mp === em || cmp === em) exactMatches.push({ src: src, fst: fst });",
+  '      else if ((inRoot(mp, obj) && mp.length > em.length) || (inRoot(cmp, obj) && cmp.length > em.length)) blk("NESTED_MOUNT");',
   "    }",
   "  }",
   "  if (em) {",
@@ -1242,21 +1284,56 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "  var v2 = refUrl.resourceValuesForKeysError($([$.NSURLCanonicalPathKey, $.NSURLIsSymbolicLinkKey]), null);",
   '  if (!v2 || ObjC.unwrap(v2.objectForKey($.NSURLCanonicalPathKey)) !== obj || ObjC.unwrap(v2.objectForKey($.NSURLIsSymbolicLinkKey)) !== false) blk("TARGET_CHANGED");',
   "  var ws = $.NSWorkspace.sharedWorkspace;",
+  "  var parentObj = parentDir(obj);",
+  "  var parentInScope = parentObj !== obj && (!ep || inRoot(ep, parentObj)) && (!em || inRoot(em, parentObj));",
   '  if (act === "open-native-terminal") {',
   '    var bid = term === "iTerm" ? "com.googlecode.iterm2" : "com.apple.Terminal";',
   '    if (!ws.openURLsWithAppBundleIdentifierOptionsAdditionalEventParamDescriptorLaunchIdentifiers($([refUrl]), bid, 0, null, null)) blk("SPAWN_FAIL");',
   '  } else if (act === "open-default") {',
   '    if (!ws.openURL(refUrl)) blk("SPAWN_FAIL");',
-  '  } else if (act === "open-containing-folder" && wantDir) {',
-  '    if (!ws.openURLsWithAppBundleIdentifierOptionsAdditionalEventParamDescriptorLaunchIdentifiers($([refUrl]), "com.apple.finder", 0, null, null)) blk("SPAWN_FAIL");',
+  '  } else if (act === "open-containing-folder") {',
+  "    var openDirUrl = refUrl;",
+  "    if (!wantDir) {",
+  '      if (!parentInScope) blk("DIR_MOUNT_ESCAPE");',
+  "      pfd = openNoFollow(parentObj, true);",
+  '      if (pfd < 0) blk("DIR_INVALID");',
+  '      var pst = runTask("/usr/bin/stat", ["-f", "%d:%i:%HT"], pfd);',
+  '      if (pst.st !== 0) blk("STAT_FAIL");',
+  '      var pp = pst.out.trim().split(":");',
+  '      if (pp.length < 3 || pp.slice(2).join(":") !== "Directory") blk("DIR_INVALID");',
+  '      if (pp[0] !== fdDev) blk("MOUNT_CHANGED");',
+  '      var pVolRef = "/.vol/" + pp[0] + "/" + pp[1];',
+  "      var pRefUrl = $.NSURL.fileURLWithPath(pVolRef).fileReferenceURL;",
+  '      var pRefAbs = pRefUrl ? ObjC.unwrap(pRefUrl.absoluteString) : "";',
+  '      if (!pRefUrl || pRefAbs.indexOf("file:///.file/id=") !== 0) blk("NO_OBJECT_HANDOFF");',
+  "      var pAttr = $.NSFileManager.defaultManager.attributesOfItemAtPathError(pVolRef, null);",
+  '      if (!pAttr || String(ObjC.unwrap(pAttr.objectForKey($.NSFileSystemNumber))) !== pp[0] || String(ObjC.unwrap(pAttr.objectForKey($.NSFileSystemFileNumber))) !== pp[1]) blk("TARGET_CHANGED");',
+  "      var pVals = pRefUrl.resourceValuesForKeysError(keys, null);",
+  '      if (!pVals) blk("TARGET_CHANGED");',
+  "      var pCanon = pVals.objectForKey($.NSURLCanonicalPathKey);",
+  "      var pSym = pVals.objectForKey($.NSURLIsSymbolicLinkKey);",
+  "      var pIsDir = pVals.objectForKey($.NSURLIsDirectoryKey);",
+  "      var pVolUrl = pVals.objectForKey($.NSURLVolumeURLKey);",
+  '      if (!pCanon || ObjC.unwrap(pCanon) !== parentObj) blk("TARGET_CHANGED");',
+  '      if (ObjC.unwrap(pSym) !== false || Boolean(ObjC.unwrap(pIsDir)) !== true) blk("DIR_INVALID");',
+  '      if (em && (pVolUrl ? ObjC.unwrap(pVolUrl.path) : "") !== em) blk("MOUNT_CHANGED");',
+  '      if (pRefAbs.replace(/\\/+$/, "").split(".").pop() !== pp[1] || ObjC.unwrap(pRefUrl.path) !== parentObj) blk("TARGET_CHANGED");',
+  "      openDirUrl = pRefUrl;",
+  "    }",
+  '    if (!ws.openURLsWithAppBundleIdentifierOptionsAdditionalEventParamDescriptorLaunchIdentifiers($([openDirUrl]), "com.apple.finder", 0, null, null)) blk("SPAWN_FAIL");',
   "  } else {",
-  '    if (!ws.URLForApplicationWithBundleIdentifier("com.apple.finder")) blk("NO_FILE_MANAGER");',
-  "    ws.activateFileViewerSelectingURLs($([refUrl]));",
+  "    if (!parentInScope) {",
+  '      if (!wantDir) blk("DIR_MOUNT_ESCAPE");',
+  '      if (!ws.openURLsWithAppBundleIdentifierOptionsAdditionalEventParamDescriptorLaunchIdentifiers($([refUrl]), "com.apple.finder", 0, null, null)) blk("SPAWN_FAIL");',
+  "    } else {",
+  '      if (!ws.URLForApplicationWithBundleIdentifier("com.apple.finder")) blk("NO_FILE_MANAGER");',
+  "      ws.activateFileViewerSelectingURLs($([refUrl]));",
+  "    }",
   "  }",
   '  console.log("===FP_LAUNCH_OK===");',
   "} catch (e) {",
   '  console.log("===FP_LAUNCH_BLOCKED=SPAWN_FAIL===");',
-  "} finally { if (fd >= 0) $.close(fd); }",
+  "} finally { if (pfd >= 0) $.close(pfd); if (fd >= 0) $.close(fd); }",
   "__FP_JXA__",
   "  _sleep1; exit 0",
   "fi",
@@ -1286,7 +1363,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   'if [ -z "$_py" ]; then _fail "NO_OBJECT_HANDOFF"; fi',
   'export FP_PY_BIN="$_py"',
   '( cd / && "$_py" -I - ) <<\'__FP_PY__\' 2>&1 || _fail "SPAWN_FAIL"',
-  "import base64, os, posixpath, re, shutil, signal, socket, stat, subprocess, sys, time, urllib.parse",
+  "import base64, json, os, posixpath, re, select, shutil, signal, socket, stat, subprocess, sys, time, urllib.parse",
   "def blk(code):",
   '    print(f"===FP_LAUNCH_BLOCKED={code}===")',
   "    sys.exit(0)",
@@ -1301,6 +1378,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   'obj = os.environ.get("FP_OBJ", "")',
   'want_dir = os.environ.get("FP_IS_DIR", "0") == "1"',
   'term = os.environ.get("FP_TERM", "")',
+  'ep = os.environ.get("FP_EP", "")',
   'em = os.environ.get("FP_EM", "")',
   'km = os.environ.get("FP_KM", "") or em',
   'gvfs_uri = os.environ.get("FP_GVFS_URI", "")',
@@ -1422,15 +1500,19 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "        if not resolved_local: continue",
   "        if resolved_local == norm_share: return True",
   '    blk("GVFS_SHARE_OFFLINE")',
-  "def resolve_linux_terminal(pref, child_argv):",
-  '    allowed = {"alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "rxvt-unicode", "st"}',
-  '    order = ["alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "st", "x-terminal-emulator"]',
+  "def resolve_linux_terminal(pref, target_dir, child_argv):",
+  '    allowed = {"gnome-terminal", "gnome-terminal.real", "gnome-terminal.wrapper", "konsole", "kitty", "alacritty", "wezterm", "wezterm-gui", "foot", "xterm", "uxterm", "urxvt", "rxvt", "rxvt-unicode", "st"}',
+  '    order = ["gnome-terminal", "konsole", "kitty", "alacritty", "wezterm", "foot", "xterm", "uxterm", "urxvt", "rxvt", "rxvt-unicode", "st", "x-terminal-emulator"]',
   "    if pref in order: order = [pref] + [x for x in order if x != pref]",
   "    for cand in order:",
   "        rp = find_abs_bin(cand)",
   "        if not rp: continue",
   "        bn = os.path.basename(rp)",
   "        if bn not in allowed: continue",
+  '        if bn in ("gnome-terminal", "gnome-terminal.real", "gnome-terminal.wrapper"): return [rp, f"--working-directory={target_dir}", "--"] + child_argv',
+  '        if bn == "konsole": return [rp, "--workdir", target_dir, "-e"] + child_argv',
+  '        if bn == "kitty": return [rp, "--directory", target_dir] + child_argv',
+  '        if bn in ("wezterm", "wezterm-gui"): return [rp, "start", "--cwd", target_dir, "--"] + child_argv',
   '        if bn == "foot": return [rp] + child_argv',
   '        return [rp, "-e"] + child_argv',
   "    return None",
@@ -1439,6 +1521,334 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "        rp = resolve_safe_abs_exe(sh_cand)",
   "        if rp: return rp",
   "    return None",
+  "def safe_gui_env():",
+  "    env = dict(os.environ)",
+  '    abs_p = []',
+  '    for d in env.get("PATH", "").split(":"):',
+  '        if not d or not d.startswith("/"): continue',
+  '        rd = os.path.realpath(d) if os.path.exists(d) else d',
+  '        if km and km != "/" and (in_root(km, d) or in_root(km, rd)): continue',
+  '        if em and em != "/" and (in_root(em, d) or in_root(em, rd)): continue',
+  "        if d not in abs_p: abs_p.append(d)",
+  '    for std in ("/usr/local/bin", "/usr/bin", "/bin"):',
+  "        if std not in abs_p: abs_p.append(std)",
+  '    env["PATH"] = ":".join(abs_p)',
+  "    return env",
+  "PORTAL_DETACHED_HELPER = (",
+  '    "import os,sys,time\\n"',
+  '    "tfd=[int(sys.argv[1])];odm=sys.argv[2]==\'1\';stw=int(sys.argv[3]);fw=max(200,int(sys.argv[4]))\\n"',
+  '    "sent=[False]\\n"',
+  '    "def rep(tag):\\n"',
+  '    " if sent[0]: return\\n"',
+  '    " sent[0]=True\\n"',
+  '    " try: os.write(stw,(tag+\'\\\\n\').encode(\'ascii\'))\\n"',
+  '    " except OSError: pass\\n"',
+  '    " try: os.close(stw)\\n"',
+  '    " except OSError: pass\\n"',
+  '    "def cl_tfd():\\n"',
+  '    " if tfd[0]>=0:\\n"',
+  '    "  try: os.close(tfd[0])\\n"',
+  '    "  except OSError: pass\\n"',
+  '    "  tfd[0]=-1\\n"',
+  '    "def main():\\n"',
+  '    " try:\\n"',
+  '    "  import gi\\n"',
+  '    "  gi.require_version(\'Gio\',\'2.0\');gi.require_version(\'GLib\',\'2.0\')\\n"',
+  '    "  from gi.repository import Gio,GLib\\n"',
+  '    " except Exception:\\n"',
+  '    "  cl_tfd();rep(\'UNAVAIL\');return\\n"',
+  '    " try:\\n"',
+  '    "  bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)\\n"',
+  '    "  if not bus: cl_tfd();rep(\'UNAVAIL\');return\\n"',
+  '    "  tok=f\'fp_{os.urandom(8).hex()}\'\\n"',
+  '    "  snd=(bus.get_unique_name() or \'\').lstrip(\':\').replace(\'.\',\'_\')\\n"',
+  '    "  if not snd: cl_tfd();rep(\'UNAVAIL\');return\\n"',
+  '    "  rp=f\'/org/freedesktop/portal/desktop/request/{snd}/{tok}\'\\n"',
+  '    "  st={\'done\':False,\'code\':-1}\\n"',
+  '    "  def on_r(_c,_s,_p,_i,_g,pr):\\n"',
+  '    "   try: st[\'code\']=int(pr.unpack()[0])\\n"',
+  '    "   except Exception: st[\'code\']=2\\n"',
+  '    "   st[\'done\']=True\\n"',
+  '    "  sids=[bus.signal_subscribe(\'org.freedesktop.portal.Desktop\',\'org.freedesktop.portal.Request\',\'Response\',rp,None,Gio.DBusSignalFlags.NONE,on_r)]\\n"',
+  '    "  try:\\n"',
+  '    "   fdl=Gio.UnixFDList.new();fi=fdl.append(tfd[0]);cl_tfd()\\n"',
+  '    "   mtd=\'OpenDirectory\' if odm else \'OpenFile\'\\n"',
+  '    "   prm=GLib.Variant(\'(sha{sv})\',(\'\',fi,{\'handle_token\':GLib.Variant(\'s\',tok)}))\\n"',
+  '    "   try:\\n"',
+  '    "    cret=bus.call_with_unix_fd_list_sync(\'org.freedesktop.portal.Desktop\',\'/org/freedesktop/portal/desktop\',\'org.freedesktop.portal.OpenURI\',mtd,prm,None,Gio.DBusCallFlags.NONE,min(2000,fw),fdl,None)\\n"',
+  '    "   except GLib.Error as ge:\\n"',
+  '    "    re_err=\'\'\\n"',
+  '    "    try: re_err=Gio.DBusError.get_remote_error(ge) or \'\'\\n"',
+  '    "    except Exception: pass\\n"',
+  '    "    et=f\'{re_err} {ge}\'\\n"',
+  '    "    definite_unavail=any(k in et for k in (\'ServiceUnknown\',\'NameHasNoOwner\',\'UnknownMethod\',\'UnknownObject\',\'UnknownInterface\',\'NotSupported\',\'Spawn.ChildExited\',\'Spawn.ExecFailed\',\'NoServer\'))\\n"',
+  '    "    if definite_unavail:\\n"',
+  '    "     rep(\'UNAVAIL\');return\\n"',
+  '    "    rep(\'PENDING\')\\n"',
+  '    "    ctx=GLib.MainContext.default();kend=time.monotonic()+120.0\\n"',
+  '    "    while not st[\'done\'] and time.monotonic()<kend:\\n"',
+  '    "     ctx.iteration(False)\\n"',
+  '    "     if not st[\'done\']: time.sleep(0.05)\\n"',
+  '    "    return\\n"',
+  '    "   except Exception:\\n"',
+  '    "    rep(\'PENDING\');return\\n"',
+  '    "   try:\\n"',
+  '    "    rv=cret[0] if isinstance(cret,tuple) else cret\\n"',
+  '    "    up=rv.unpack() if rv is not None else ()\\n"',
+  '    "    if up and isinstance(up[0],str) and up[0].startswith(\'/\') and up[0]!=rp:\\n"',
+  '    "     sids.append(bus.signal_subscribe(\'org.freedesktop.portal.Desktop\',\'org.freedesktop.portal.Request\',\'Response\',up[0],None,Gio.DBusSignalFlags.NONE,on_r))\\n"',
+  '    "   except Exception: pass\\n"',
+  '    "   ctx=GLib.MainContext.default();fend=time.monotonic()+(fw/1000.0)\\n"',
+  '    "   while not st[\'done\'] and time.monotonic()<fend:\\n"',
+  '    "    ctx.iteration(False)\\n"',
+  '    "    if not st[\'done\']: time.sleep(min(0.02,max(0.0,fend-time.monotonic())))\\n"',
+  '    "   if st[\'done\']:\\n"',
+  '    "    rep(\'OK\' if st[\'code\']==0 else \'FAIL\');return\\n"',
+  '    "   rep(\'PENDING\')\\n"',
+  '    "   kend=time.monotonic()+120.0\\n"',
+  '    "   while not st[\'done\'] and time.monotonic()<kend:\\n"',
+  '    "    ctx.iteration(False)\\n"',
+  '    "    if not st[\'done\']: time.sleep(0.05)\\n"',
+  '    "  finally:\\n"',
+  '    "   for sid in sids:\\n"',
+  '    "    try: bus.signal_unsubscribe(sid)\\n"',
+  '    "    except Exception: pass\\n"',
+  '    " except Exception:\\n"',
+  '    "  cl_tfd();rep(\'UNAVAIL\')\\n"',
+  '    "main()\\n"',
+  ")",
+  "FALLBACK_PREEXEC_HELPER = (",
+  '    "import base64,json,os,re,stat,sys\\n"',
+  '    "cfg=json.loads(base64.b64decode(sys.argv[1]).decode(\'utf-8\'));argv=sys.argv[2:]\\n"',
+  '    "def unesc(v): return re.sub(r\'\\\\\\\\([0-7]{3})\',lambda m:chr(int(m.group(1),8)),v)\\n"',
+  '    "def in_r(r,c): return c.startswith(\'/\') if r==\'/\' else (c==r or c.startswith(r+\'/\'))\\n"',
+  '    "def rmid(d):\\n"',
+  '    " with open(f\'/proc/self/fdinfo/{d}\',\'r\',encoding=\'utf-8\') as f:\\n"',
+  '    "  for ln in f:\\n"',
+  '    "   if ln.startswith(\'mnt_id:\'): return ln.split(\':\',1)[1].strip()\\n"',
+  '    " return None\\n"',
+  '    "def vfd(d,p,ev,ei,em,nd):\\n"',
+  '    " if os.readlink(f\'/proc/self/fd/{d}\')!=p: sys.exit(77)\\n"',
+  '    " s=os.fstat(d)\\n"',
+  '    " if (not stat.S_ISDIR(s.st_mode)) if nd else (not stat.S_ISREG(s.st_mode)): sys.exit(77)\\n"',
+  '    " if s.st_dev!=ev or s.st_ino!=ei or rmid(d)!=em: sys.exit(77)\\n"',
+  '    "def read_mnts():\\n"',
+  '    " out=[]\\n"',
+  '    " with open(\'/proc/self/mountinfo\',\'r\',encoding=\'utf-8\') as mi:\\n"',
+  '    "  for ln in mi.read().splitlines():\\n"',
+  '    "   tk=ln.split(\' \')\\n"',
+  '    "   if \'-\' not in tk: continue\\n"',
+  '    "   si=tk.index(\'-\')\\n"',
+  '    "   if si<6 or si+2>=len(tk): continue\\n"',
+  '    "   out.append((tk[0],unesc(tk[4])))\\n"',
+  '    " return out\\n"',
+  '    "def vpath(p,ev,ei,em,nd,mnts):\\n"',
+  '    " pts=[x for x in p.split(\'/\') if x]\\n"',
+  '    " dfd=os.open(\'/\',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NONBLOCK)\\n"',
+  '    " try:\\n"',
+  '    "  for i,sg in enumerate(pts):\\n"',
+  '    "   lst=i==len(pts)-1\\n"',
+  '    "   fl=(os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC|(os.O_DIRECTORY if nd else 0)) if (lst and hasattr(os,\'O_PATH\')) else (os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK|(os.O_DIRECTORY if (not lst or nd) else 0))\\n"',
+  '    "   nfd=os.open(sg,fl,dir_fd=dfd);os.close(dfd);dfd=nfd\\n"',
+  '    "  vfd(dfd,p,ev,ei,em,nd)\\n"',
+  '    " finally:\\n"',
+  '    "  if dfd>=0:\\n"',
+  '    "   try: os.close(dfd)\\n"',
+  '    "   except OSError: pass\\n"',
+  '    " cov=[x for x in mnts if in_r(x[1],p)]\\n"',
+  '    " if not cov: sys.exit(77)\\n"',
+  '    " bl=max(len(x[1]) for x in cov);bs=[x for x in cov if len(x[1])==bl]\\n"',
+  '    " if bs[-1][0]!=em or (bs[0][1]!=\'/\' and len(bs)!=1): sys.exit(77)\\n"',
+  '    "try:\\n"',
+  '    " vfd(cfg[\'tfd\'],cfg[\'tp\'],cfg[\'td\'],cfg[\'ti\'],cfg[\'m\'],cfg[\'wd\'])\\n"',
+  '    " if cfg[\'pfd\']!=cfg[\'tfd\']: vfd(cfg[\'pfd\'],cfg[\'pp\'],cfg[\'pd\'],cfg[\'pi\'],cfg[\'m\'],True)\\n"',
+  '    " mnts=read_mnts()\\n"',
+  '    " vpath(cfg[\'tp\'],cfg[\'td\'],cfg[\'ti\'],cfg[\'m\'],cfg[\'wd\'],mnts)\\n"',
+  '    " if cfg[\'pp\']!=cfg[\'tp\']: vpath(cfg[\'pp\'],cfg[\'pd\'],cfg[\'pi\'],cfg[\'m\'],True,mnts)\\n"',
+  '    " if cfg[\'fc\']:\\n"',
+  '    "  os.fchdir(cfg[\'pfd\'])\\n"',
+  '    "  if os.getcwd()!=cfg[\'pp\']: sys.exit(77)\\n"',
+  '    " for fdx in {cfg[\'tfd\'],cfg[\'pfd\']}:\\n"',
+  '    "  try: os.set_inheritable(fdx,True)\\n"',
+  '    "  except OSError: pass\\n"',
+  '    "except SystemExit: raise\\n"',
+  '    "except Exception: sys.exit(77)\\n"',
+  '    "os.execv(argv[0],argv)\\n"',
+  ")",
+  "def try_portal_open_fd(open_fd, open_dir_mode, deadline):",
+  '    py_rp = resolve_safe_abs_exe(os.environ.get("FP_PY_BIN", "") or sys.executable)',
+  '    if not py_rp: return "unavailable"',
+  "    rem_ms = int((deadline - time.monotonic()) * 1000)",
+  '    if rem_ms <= 200: return "unavailable"',
+  "    fast_wait_ms = min(2500, max(250, rem_ms - 600))",
+  "    st_r, st_w = os.pipe()",
+  "    dup_fd = -1",
+  "    try:",
+  "        dup_fd = os.dup(open_fd)",
+  "        subprocess.Popen(",
+  '            [py_rp, "-I", "-c", PORTAL_DETACHED_HELPER, str(dup_fd), "1" if open_dir_mode else "0", str(st_w), str(fast_wait_ms)],',
+  '            cwd="/",',
+  "            env=safe_gui_env(),",
+  "            start_new_session=True,",
+  "            stdin=subprocess.DEVNULL,",
+  "            stdout=subprocess.DEVNULL,",
+  "            stderr=subprocess.DEVNULL,",
+  "            pass_fds=(dup_fd, st_w),",
+  "        )",
+  "    except OSError:",
+  '        return "unavailable"',
+  "    finally:",
+  "        try: os.close(st_w)",
+  "        except OSError: pass",
+  "        if dup_fd >= 0:",
+  "            try: os.close(dup_fd)",
+  "            except OSError: pass",
+  "    try:",
+  '        buf = b""',
+  "        while time.monotonic() < deadline:",
+  "            wait_s = min(0.25, max(0.01, deadline - time.monotonic()))",
+  "            rdy, _, _ = select.select([st_r], [], [], wait_s)",
+  "            if not rdy: continue",
+  "            ch = os.read(st_r, 64)",
+  "            if not ch: break",
+  "            buf += ch",
+  '            if b"\\n" in buf: break',
+  '        tag = buf.decode("ascii", "ignore").strip().upper()',
+  '        if tag == "OK": return "ok"',
+  '        if tag == "FAIL": return "failed"',
+  '        if tag == "UNAVAIL": return "unavailable"',
+  '        if tag == "PENDING": return "pending"',
+  '        return "pending" if not tag else "unavailable"',
+  "    except OSError:",
+  '        return "pending"',
+  "    finally:",
+  "        try: os.close(st_r)",
+  "        except OSError: pass",
+  "def run_gui_opener(cmd, deadline, max_wait_ms, verify_ctx=None):",
+  "    rem_s = deadline - time.monotonic()",
+  "    if rem_s <= 0:",
+  '        return "expired"',
+  "    spawn_cmd = cmd",
+  "    pass_fds = ()",
+  "    if verify_ctx is not None:",
+  '        py_rp = resolve_safe_abs_exe(os.environ.get("FP_PY_BIN", "") or sys.executable)',
+  "        if not py_rp:",
+  '            return "failed"',
+  '        cfg_b64 = base64.b64encode(json.dumps(verify_ctx).encode("utf-8")).decode("ascii")',
+  '        spawn_cmd = [py_rp, "-I", "-c", FALLBACK_PREEXEC_HELPER, cfg_b64] + list(cmd)',
+  '        pass_fds = tuple(sorted({verify_ctx["tfd"], verify_ctx["pfd"]}))',
+  "    try:",
+  '        pr = subprocess.Popen(spawn_cmd, cwd="/", env=safe_gui_env(), start_new_session=True, pass_fds=pass_fds, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)',
+  "    except OSError:",
+  '        return "failed"',
+  "    end_t = min(deadline, time.monotonic() + (max_wait_ms / 1000.0))",
+  "    rc = None",
+  "    while time.monotonic() < end_t:",
+  "        rc = pr.poll()",
+  "        if rc is not None: break",
+  "        sleep_s = min(0.025, max(0.0, end_t - time.monotonic()))",
+  "        if sleep_s > 0: time.sleep(sleep_s)",
+  "    if rc is None:",
+  "        rc = pr.poll()",
+  "    if rc == 77:",
+  '        return "changed"',
+  "    if rc is not None:",
+  '        return "ok" if rc == 0 else "failed"',
+  '    return "pending"',
+  "def open_with_gio_or_xdg(target_path, deadline, post_verify=None, verify_ctx=None):",
+  '    gio_bin = find_abs_bin("gio")',
+  '    xdg_bin = find_abs_bin("xdg-open")',
+  "    if not gio_bin and not xdg_bin:",
+  '        blk("NO_FILE_MANAGER")',
+  "    if gio_bin:",
+  '        g_res = run_gui_opener([gio_bin, "open", target_path], deadline, 2000, verify_ctx)',
+  '        if g_res == "changed":',
+  '            blk("TARGET_CHANGED")',
+  '        if g_res == "ok":',
+  "            if post_verify: post_verify()",
+  '            print("===FP_LAUNCH_OK===")',
+  "            return",
+  '        if g_res == "pending":',
+  '            print("===FP_LAUNCH_PENDING===")',
+  "            return",
+  '        if g_res == "expired":',
+  '            blk("FILE_MANAGER_FAIL")',
+  "    if xdg_bin:",
+  "        x_res = run_gui_opener([xdg_bin, target_path], deadline, 2000, verify_ctx)",
+  '        if x_res == "changed":',
+  '            blk("TARGET_CHANGED")',
+  '        if x_res == "ok":',
+  "            if post_verify: post_verify()",
+  '            print("===FP_LAUNCH_OK===")',
+  "            return",
+  '        if x_res == "pending":',
+  '            print("===FP_LAUNCH_PENDING===")',
+  "            return",
+  '    blk("FILE_MANAGER_FAIL")',
+  "def read_mountinfo_entries():",
+  "    try:",
+  '        with open("/proc/self/mountinfo", "r", encoding="utf-8") as mi:',
+  "            lines = mi.read().splitlines()",
+  "    except OSError:",
+  '        blk("MOUNT_SCAN_FAIL")',
+  "    out = []",
+  "    for ln in lines:",
+  '        toks = ln.split(" ")',
+  '        if "-" not in toks: continue',
+  '        si = toks.index("-")',
+  "        if si < 6 or si + 2 >= len(toks): continue",
+  "        out.append((toks[0], unesc(toks[4]), unesc(toks[si + 1]), unesc(toks[si + 2])))",
+  "    return out",
+  "def verify_live_pathname(path, exp_st, exp_mnt_id, need_dir, entries=None):",
+  '    parts = [s for s in path.split("/") if s]',
+  "    try:",
+  '        dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NONBLOCK)',
+  "    except OSError:",
+  '        blk("TARGET_CHANGED")',
+  "    try:",
+  "        for i, seg in enumerate(parts):",
+  "            last = i == len(parts) - 1",
+  '            if last and hasattr(os, "O_PATH"):',
+  "                fl = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_DIRECTORY if need_dir else 0)",
+  "            else:",
+  "                fl = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | (os.O_DIRECTORY if (not last or need_dir) else 0)",
+  "            try:",
+  "                nfd = os.open(seg, fl, dir_fd=dfd)",
+  "            except OSError:",
+  '                blk("TARGET_CHANGED")',
+  "            os.close(dfd)",
+  "            dfd = nfd",
+  '        if os.readlink(f"/proc/self/fd/{dfd}") != path: blk("TARGET_CHANGED")',
+  "        fst = os.fstat(dfd)",
+  "        if need_dir:",
+  '            if not stat.S_ISDIR(fst.st_mode): blk("TARGET_CHANGED")',
+  "        else:",
+  '            if not stat.S_ISREG(fst.st_mode): blk("TARGET_CHANGED")',
+  '        if fst.st_dev != exp_st.st_dev or fst.st_ino != exp_st.st_ino: blk("TARGET_CHANGED")',
+  "        fmnt = read_mnt_id(dfd)",
+  '        if not fmnt or fmnt != exp_mnt_id: blk("MOUNT_CHANGED")',
+  "    finally:",
+  "        if dfd >= 0:",
+  "            try: os.close(dfd)",
+  "            except OSError: pass",
+  "    cur_entries = entries if entries is not None else read_mountinfo_entries()",
+  "    covering = [x for x in cur_entries if in_root(x[1], path)]",
+  '    if not covering: blk("MOUNT_CHANGED")',
+  "    best_len = max(len(x[1]) for x in covering)",
+  "    best = [x for x in covering if len(x[1]) == best_len]",
+  '    if best[-1][0] != exp_mnt_id or (best[0][1] != "/" and len(best) != 1): blk("MOUNT_CHANGED")',
+  "def verify_pin_dir(dir_path):",
+  '    if (ep and not in_root(ep, dir_path)) or (em and not in_root(em, dir_path)): blk("DIR_MOUNT_ESCAPE")',
+  "    dfd = open_nofollow(dir_path, True)",
+  '    if dfd < 0: blk("DIR_INVALID")',
+  "    try:",
+  '        if os.readlink(f"/proc/self/fd/{dfd}") != dir_path: blk("DIR_INVALID")',
+  "        dst = os.fstat(dfd)",
+  '        if not stat.S_ISDIR(dst.st_mode) or dst.st_dev != st.st_dev or read_mnt_id(dfd) != fd_mnt_id: blk("MOUNT_CHANGED")',
+  "    except Exception:",
+  "        os.close(dfd)",
+  "        raise",
+  "    return dfd",
   "fd = open_nofollow(obj, want_dir)",
   'if fd < 0: blk("TARGET_CHANGED")',
   "try:",
@@ -1493,7 +1903,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '    if act == "open-native-terminal":',
   '        py_rp = resolve_safe_abs_exe(os.environ.get("FP_PY_BIN", "") or sys.executable)',
   "        user_shell = resolve_user_shell()",
-  '        if not py_rp or not user_shell: blk("NO_OBJECT_HANDOFF")',
+  '        if not py_rp or not user_shell: blk("NO_TERMINAL")',
   '        obj_b64 = base64.b64encode(obj.encode("utf-8")).decode("ascii")',
   '        sh_b64 = base64.b64encode(user_shell.encode("utf-8")).decode("ascii")',
   "        ack_hex = os.urandom(16).hex()",
@@ -1527,8 +1937,8 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '            "if not ok or not go: sys.exit(77)\\n"',
   '            f"sh=base64.b64decode(\'{sh_b64}\').decode(\'utf-8\');os.execv(sh,[sh])\\n"',
   "        )",
-  '        term_cmd = resolve_linux_terminal(term, [py_rp, "-I", "-c", child_code])',
-  '        if not term_cmd: blk("NO_OBJECT_HANDOFF")',
+  '        term_cmd = resolve_linux_terminal(term, obj, [py_rp, "-I", "-c", child_code])',
+  '        if not term_cmd: blk("NO_TERMINAL")',
   "        def cancel_proc(proc):",
   "            try: os.killpg(proc.pid, signal.SIGTERM)",
   "            except OSError:",
@@ -1542,7 +1952,10 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "            sock.settimeout(0.05)",
   "            os.fchdir(fd)",
   '            if os.getcwd() != obj: blk("CWD_CHANGED")',
-  "            pr = subprocess.Popen(term_cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "            try:",
+  "                pr = subprocess.Popen(term_cmd, env=safe_gui_env(), start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "            except OSError:",
+  '                blk("SPAWN_FAIL")',
   "            deadline = time.monotonic() + 2.5",
   "            while time.monotonic() < deadline:",
   "                try:",
@@ -1550,7 +1963,8 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "                    break",
   "                except socket.timeout:",
   "                    pass",
-  "                if pr.poll() is not None:",
+  "                rc_wait = pr.poll()",
+  "                if rc_wait is not None and rc_wait != 0:",
   "                    try:",
   "                        sock.setblocking(False)",
   "                        conn, _ = sock.accept()",
@@ -1562,7 +1976,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "                rem = deadline - time.monotonic()",
   "                if rem > 0:",
   "                    conn.settimeout(rem)",
-  "                    buf = b\"\"",
+  '                    buf = b""',
   "                    try:",
   '                        while b"\\n" not in buf and len(buf) < 16:',
   "                            ch = conn.recv(16)",
@@ -1574,7 +1988,7 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   '            if conn is not None and ack_msg == b"OK" and time.monotonic() < deadline:',
   "                rc = pr.poll()",
   "                if rc is not None and rc != 0:",
-  "                    try: conn.sendall(b\"NO\\n\")",
+  '                    try: conn.sendall(b"NO\\n")',
   "                    except OSError: pass",
   "                    cancel_proc(pr)",
   '                    blk("SPAWN_FAIL")',
@@ -1603,7 +2017,8 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "                    conn = None",
   "                try: sock.close()",
   "                except OSError: pass",
-  "                if pr.poll() is not None:",
+  "                rc_end = pr.poll()",
+  "                if rc_end is not None and rc_end != 0:",
   '                    blk("SPAWN_FAIL")',
   "                cancel_proc(pr)",
   '                blk("HANDOFF_UNCONFIRMED")',
@@ -1613,8 +2028,103 @@ export const POSIX_VERIFIED_LAUNCH_SCRIPT = [
   "                except OSError: pass",
   "            try: sock.close()",
   "            except OSError: pass",
+  '    elif act == "reveal":',
+  "        gui_deadline = time.monotonic() + 5.0",
+  "        parent_obj = os.path.dirname(obj)",
+  "        parent_in_scope = parent_obj != obj and (not ep or in_root(ep, parent_obj)) and (not em or in_root(em, parent_obj))",
+  '        if not parent_in_scope and not want_dir: blk("DIR_MOUNT_ESCAPE")',
+  "        reveal_self_dir = want_dir and not parent_in_scope",
+  "        open_dir = obj if want_dir else parent_obj",
+  "        pin_fd = fd if want_dir else verify_pin_dir(open_dir)",
+  "        pin_st = st if want_dir else os.fstat(pin_fd)",
+  "        def verify_reveal_live(shared_entries=None):",
+  "            ents = shared_entries if shared_entries is not None else read_mountinfo_entries()",
+  "            verify_live_pathname(obj, st, fd_mnt_id, want_dir, ents)",
+  "            if open_dir != obj: verify_live_pathname(open_dir, pin_st, fd_mnt_id, True, ents)",
+  '        rev_ctx = {"tfd": fd, "tp": obj, "td": st.st_dev, "ti": st.st_ino, "wd": want_dir, "pfd": pin_fd, "pp": open_dir, "pd": pin_st.st_dev, "pi": pin_st.st_ino, "m": fd_mnt_id, "fc": False}',
+  '        rev_dir_ctx = {"tfd": fd, "tp": obj, "td": st.st_dev, "ti": st.st_ino, "wd": want_dir, "pfd": pin_fd, "pp": open_dir, "pd": pin_st.st_dev, "pi": pin_st.st_ino, "m": fd_mnt_id, "fc": True}',
+  "        try:",
+  "            verify_reveal_live(all_entries)",
+  "            portal_res = try_portal_open_fd(fd, not reveal_self_dir, gui_deadline)",
+  '            if portal_res == "ok":',
+  "                verify_reveal_live()",
+  '                print("===FP_LAUNCH_OK===")',
+  '            elif portal_res == "pending":',
+  '                print("===FP_LAUNCH_PENDING===")',
+  '            elif portal_res == "failed":',
+  '                blk("FILE_MANAGER_FAIL")',
+  "            else:",
+  '                gdbus_bin = find_abs_bin("gdbus")',
+  "                revealed = False",
+  "                if gdbus_bin:",
+  '                    file_uri = "file://" + urllib.parse.quote(obj, safe="/")',
+  '                    fm_method = "org.freedesktop.FileManager1.ShowFolders" if reveal_self_dir else "org.freedesktop.FileManager1.ShowItems"',
+  '                    g_res = run_gui_opener([gdbus_bin, "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", fm_method, json.dumps([file_uri]), ""], gui_deadline, 2000, rev_ctx)',
+  '                    if g_res == "changed":',
+  '                        blk("TARGET_CHANGED")',
+  '                    elif g_res == "ok":',
+  "                        verify_reveal_live()",
+  '                        print("===FP_LAUNCH_OK===")',
+  "                        revealed = True",
+  '                    elif g_res == "pending":',
+  '                        print("===FP_LAUNCH_PENDING===")',
+  "                        revealed = True",
+  '                    elif g_res == "expired":',
+  '                        blk("FILE_MANAGER_FAIL")',
+  "                if not revealed:",
+  "                    open_with_gio_or_xdg(open_dir, gui_deadline, verify_reveal_live, rev_dir_ctx)",
+  "        finally:",
+  "            if pin_fd != fd: os.close(pin_fd)",
+  '    elif act == "open-containing-folder":',
+  "        gui_deadline = time.monotonic() + 5.0",
+  '        open_dir = obj if want_dir else os.path.dirname(obj)',
+  "        pin_fd = fd if want_dir else verify_pin_dir(open_dir)",
+  "        pin_st = st if want_dir else os.fstat(pin_fd)",
+  "        def verify_dir_live(shared_entries=None):",
+  "            verify_live_pathname(open_dir, pin_st, fd_mnt_id, True, shared_entries)",
+  '        dir_ctx = {"tfd": pin_fd, "tp": open_dir, "td": pin_st.st_dev, "ti": pin_st.st_ino, "wd": True, "pfd": pin_fd, "pp": open_dir, "pd": pin_st.st_dev, "pi": pin_st.st_ino, "m": fd_mnt_id, "fc": True}',
+  "        try:",
+  "            verify_dir_live(all_entries)",
+  "            portal_res = try_portal_open_fd(pin_fd, False, gui_deadline)",
+  '            if portal_res == "ok":',
+  "                verify_dir_live()",
+  '                print("===FP_LAUNCH_OK===")',
+  '            elif portal_res == "pending":',
+  '                print("===FP_LAUNCH_PENDING===")',
+  '            elif portal_res == "failed":',
+  '                blk("FILE_MANAGER_FAIL")',
+  "            else:",
+  "                open_with_gio_or_xdg(open_dir, gui_deadline, verify_dir_live, dir_ctx)",
+  "        finally:",
+  "            if pin_fd != fd: os.close(pin_fd)",
+  '    elif act == "open-default":',
+  "        gui_deadline = time.monotonic() + 5.0",
+  "        def verify_obj_live(shared_entries=None):",
+  "            verify_live_pathname(obj, st, fd_mnt_id, want_dir, shared_entries)",
+  "        verify_obj_live(all_entries)",
+  "        portal_res = try_portal_open_fd(fd, False, gui_deadline)",
+  '        if portal_res == "ok":',
+  "            verify_obj_live()",
+  '            print("===FP_LAUNCH_OK===")',
+  '        elif portal_res == "pending":',
+  '            print("===FP_LAUNCH_PENDING===")',
+  '        elif portal_res == "failed":',
+  '            blk("LAUNCH_FAIL")',
+  "        else:",
+  '            open_dir = obj if want_dir else os.path.dirname(obj)',
+  "            pin_fd = fd if want_dir else verify_pin_dir(open_dir)",
+  "            pin_st = st if want_dir else os.fstat(pin_fd)",
+  "            def verify_def_live(shared_entries=None):",
+  "                ents = shared_entries if shared_entries is not None else read_mountinfo_entries()",
+  "                verify_live_pathname(obj, st, fd_mnt_id, want_dir, ents)",
+  "                if open_dir != obj: verify_live_pathname(open_dir, pin_st, fd_mnt_id, True, ents)",
+  '            def_ctx = {"tfd": fd, "tp": obj, "td": st.st_dev, "ti": st.st_ino, "wd": want_dir, "pfd": pin_fd, "pp": open_dir, "pd": pin_st.st_dev, "pi": pin_st.st_ino, "m": fd_mnt_id, "fc": want_dir}',
+  "            try:",
+  "                open_with_gio_or_xdg(obj, gui_deadline, verify_def_live, def_ctx)",
+  "            finally:",
+  "                if pin_fd != fd: os.close(pin_fd)",
   "    else:",
-  '        blk("NO_OBJECT_HANDOFF")',
+  '        blk("UNSUPPORTED_ACTION")',
   "finally:",
   "    os.close(fd)",
   "__FP_PY__",
@@ -1687,7 +2197,8 @@ export const WIN_FP_CHILD_VERIFY_CSHARP_SOURCE = [
   'static S St(S s){return s.StartsWith(@"\\\\?\\UNC\\",(StringComparison)5)?@"\\\\"+s.Substring(8):s.StartsWith(@"\\\\?\\",(StringComparison)4)?s.Substring(4):s;}',
   'static S Cl(S x){if(S.IsNullOrEmpty(x))return "";var p=x.Replace(\'/\',\'\\\\\').TrimEnd(\'\\\\\');if(p=="")return p;bool u=p.StartsWith(@"\\\\",(StringComparison)4);var b=u?p.Substring(2):p;while(b.Contains(@"\\\\"))b=b.Replace(@"\\\\",@"\\");return u?@"\\\\"+b:b;}',
   "static S Fn(P h,U f,out int e){e=0;var sb=new SB(1024);U n=GetFinalPathNameByHandleW(h,sb,1024,f);if(n>=1024){sb=new SB((int)n+2);n=GetFinalPathNameByHandleW(h,sb,(U)sb.Capacity,f);}if(n==0){e=Marshal.GetLastWin32Error();return null;}return sb.ToString();}",
-  'public static bool V(U v,U k,U l,S ep,S en){var h=CreateFileW(".",0x00100081u,3,P.Zero,3,0x2200000,P.Zero);if(h==P.Zero||h==new P(-1))return false;try{B b;if(!GetFileInformationByHandle(h,out b))return false;if((b.a&1024)!=0||(b.a&16)==0||b.v!=v||b.k!=k||b.l!=l)return false;int e,oe;var fn=Fn(h,0,out e);if(fn==null&&e==5){var op=Fn(h,8,out oe);if(op!=null&&op.StartsWith(@"\\\\?\\UNC\\",(StringComparison)5))fn=op;}if(fn==null||!S.Equals(Cl(St(fn)),Cl(ep),(StringComparison)5))return false;using(var ev=System.Threading.EventWaitHandle.OpenExisting(en))ev.Set();return true;}finally{CloseHandle(h);}}',
+  'public static bool V(U v,U k,U l,S ep,S en){return V2(v,k,l,ep,en,null);}',
+  'public static bool V2(U v,U k,U l,S ep,S en,S eg){var h=CreateFileW(".",0x00100081u,3,P.Zero,3,0x2200000,P.Zero);if(h==P.Zero||h==new P(-1))return false;try{B b;if(!GetFileInformationByHandle(h,out b))return false;if((b.a&1024)!=0||(b.a&16)==0||b.v!=v||b.k!=k||b.l!=l)return false;int e,oe;var fn=Fn(h,0,out e);if(fn==null&&e==5){var op=Fn(h,8,out oe);if(op!=null&&op.StartsWith(@"\\\\?\\UNC\\",(StringComparison)5))fn=op;}if(fn==null||!S.Equals(Cl(St(fn)),Cl(ep),(StringComparison)5))return false;if(!S.IsNullOrEmpty(eg)){using(var gv=System.Threading.EventWaitHandle.OpenExisting(eg))using(var ev=System.Threading.EventWaitHandle.OpenExisting(en)){ev.Set();return gv.WaitOne(2500);}}using(var ev=System.Threading.EventWaitHandle.OpenExisting(en))ev.Set();return true;}finally{CloseHandle(h);}}',
   "}",
 ].join("");
 
@@ -1704,15 +2215,32 @@ export const WIN_FP_CSHARP_SOURCE = [
   '[DllImport("kernel32",SetLastError=true)]static extern U WaitForSingleObject(P h,U ms);',
   '[DllImport("kernel32",SetLastError=true)]static extern B GetExitCodeProcess(P h,out U ec);',
   '[DllImport("kernel32",SetLastError=true)]static extern B TerminateProcess(P h,U ec);',
+  '[DllImport("ole32")]static extern int CoInitializeEx(P r,U c);',
+  '[DllImport("shell32",CharSet=C)]static extern P ILCreateFromPathW(S p);',
+  '[DllImport("shell32")]static extern int SHOpenFolderAndSelectItems(P f,U c,P a,U fl);',
+  '[DllImport("shell32")]static extern void ILFree(P p);',
   'static S UW(S r){return SO(r,"OK:")?r.Substring(3):SO(r,"SMB:")?r.Substring(4):null;}',
   'static B MC(S a,S b){var r=UW(Resolve(a));return !N(r)&&!N(b)&&E(Clean(r),Clean(b));}',
   'static S Sh(S d){U n=1024,rc;var b=new SB(1024);var l=d.Substring(0,2);if((rc=WNetGetConnectionW(l,b,ref n))==234){b=new SB((int)n);rc=WNetGetConnectionW(l,b,ref n);}return rc==0?b.ToString():"";}',
   'static S SP(S p){var ep=EX(p);var sb=new SB(1024);U n=GetShortPathNameW(ep,sb,1024);if(n>=1024){sb=new SB((int)n+2);n=GetShortPathNameW(ep,sb,(U)sb.Capacity);}if(n==0)return null;var s=St(sb.ToString());return s.Length==2&&s[1]==\':\'?s+"\\\\":s;}',
+  'public static B Rv(S p){if(N(p))return false;try{CoInitializeEx(Z,2u);var tp=p.Length>=258?SP(p):p;if(N(tp))return false;var id=ILCreateFromPathW(tp);if(id==Z)return false;try{return SHOpenFolderAndSelectItems(id,0,Z,0)==0;}finally{ILFree(id);}}catch{return false;}}',
+  'public static S QE(S r){var x=r.Length==2&&r[1]==\':\'?r+"\\\\":r;return x.Length==3&&x[1]==\':\'&&x[2]==\'\\\\\'?x:"\\""+x.TrimEnd(\'\\\\\')+"\\"";}',
+  'public static B Sp(S f,S a,B u,S w){try{var p=new System.Diagnostics.ProcessStartInfo(f,a);p.UseShellExecute=u;p.WorkingDirectory=w;return System.Diagnostics.Process.Start(p)!=null||u;}catch{return false;}}',
+  'static System.Threading.EventWaitHandle MkEv(S nm,out B cr){var sec=new System.Security.AccessControl.EventWaitHandleSecurity();sec.SetAccessRuleProtection(true,false);sec.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,System.Security.AccessControl.EventWaitHandleRights.FullControl,System.Security.AccessControl.AccessControlType.Allow));return new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,nm,out cr,sec);}',
+  'static S ChildPs(BHI b,S ep64,S cbz,S en,S eg,S cd64){var pre=N(cd64)?"":"$cd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+cd64+"\'));Set-Location -LiteralPath $cd -EA 1;[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);";return "$ErrorActionPreference=\'Stop\';try{"+pre+"$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));$ms=[IO.MemoryStream]::new([Convert]::FromBase64String(\'"+cbz+"\'));$gs=[IO.Compression.GZipStream]::new($ms,[IO.Compression.CompressionMode]::Decompress);$os=[IO.MemoryStream]::new();$gs.CopyTo($os);$gs.Dispose();$ms.Dispose();$a=[Reflection.Assembly]::Load($os.ToArray());$os.Dispose();if(-not [bool]$a.GetType(\'FpC\').GetMethod(\'V2\').Invoke($null,[object[]]@([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\',\'"+eg+"\'))){exit 77}}catch{for($e=$_.Exception;$e;$e=$e.InnerException){if($e -is [IO.PathTooLongException]){exit 76}};exit 78}";}',
   "static S CB;",
   'static S Bld(){if(CB!=null)return CB;var cs=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(CC));var td=System.IO.Path.GetTempPath();var dll=System.IO.Path.Combine(td,"fp-"+Guid.NewGuid().ToString("N")+".dll");var cp=new System.CodeDom.Compiler.CompilerParameters();cp.GenerateInMemory=false;cp.OutputAssembly=dll;cp.TempFiles=new System.CodeDom.Compiler.TempFileCollection(td,false);cp.ReferencedAssemblies.Add("System.dll");using(var pr=new Microsoft.CSharp.CSharpCodeProvider()){try{var cr=pr.CompileAssemblyFromSource(cp,cs);if(cr.Errors.HasErrors||!System.IO.File.Exists(dll))return null;var raw=System.IO.File.ReadAllBytes(dll);using(var ms=new System.IO.MemoryStream()){using(var gz=new System.IO.Compression.GZipStream(ms,System.IO.Compression.CompressionMode.Compress,true))gz.Write(raw,0,raw.Length);CB=Convert.ToBase64String(ms.ToArray());return CB;}}finally{try{cp.TempFiles.Delete();}catch{}try{if(System.IO.File.Exists(dll))System.IO.File.Delete(dll);}catch{}}}}',
   'public static S OpenVerified(S exp,B rd,U ev,S eg,S es,out P vh){vh=Z;if(N(exp))return "ERR:EMPTY";int ce,ie,ge;U ha,hv;var h=Ops.Open(exp,0x00100081u,3,0x2200000,out ce);if(!Ok(h))return "ERR:OPEN:"+ce;if(!Ops.Info(h,out ha,out hv,out ie))return Fl(h,"ERR:INFO:"+ie);if((ha&1024)!=0)return Fl(h,"SYMLINK");if(rd&&(ha&16)==0)return Fl(h,"ERR:NOT_DIR");if(ev!=0&&hv!=ev)return Fl(h,"ERR:MOUNT_SERIAL");if(!N(eg)){var gp=Ops.Final(h,1,out ge);if(N(gp)||!SW(gp,eg))return Fl(h,"ERR:MOUNT_GUID");}var cr=CR(exp);if(cr!=null)return Fl(h,cr);var r=ResolveHandle(h,exp);var u=UW(r);if(u==null)return Fl(h,r);var cg=Clean(u);if(!E(cg,Clean(exp)))return Fl(h,"ERR:MISMATCH");if(!N(es)&&SO(cg,@"\\\\")&&!In(es,cg))return Fl(h,"ERR:MOUNT_SHARE");vh=h;return "OK";}',
-  'public static S G(S lt,S et,S lp,S ep,S lm,S em,B nt,B d,U ev,S eg,S es,out S ld,out P vh){vh=Z;ld="";if(!N(lm)&&IsReparsePoint(lm))return "MOUNT_SYMLINK";if(!MC(lt,et)||!MC(lp,ep))return "TARGET_CHANGED";if(!N(lm)&&!MC(lm,em))return "MOUNT_CHANGED";ld=d?et:PD(et);var hp=nt?ld:et;if(!In(ep,et)||(!N(em)&&!In(em,et)))return "ESCAPE";if(!In(ep,hp)||(!N(em)&&!In(em,hp)))return "DIR_ESCAPE";var st=OpenVerified(hp,nt||d,ev,eg,es,out vh);if(st!="OK")return st;if(!MC(lt,et))return Fl(vh,"TARGET_CHANGED");if(!N(es)&&!N(lm)&&lm.Length>1&&lm[1]==\':\'&&!E(Clean(Sh(lm)),Clean(es)))return Fl(vh,"MOUNT_CHANGED");return "OK";}',
-  'public static S LT(P vh,S ld,S px){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;B shd=false;if(wd.Length>258){var sp=SP(wd);if(N(sp)||sp.Length>258)return "PATH_TOO_LONG";int sce;var sh=Ops.Open(sp,0x00100081u,3,0x2200000,out sce);if(!Ok(sh))return "PATH_TOO_LONG";try{BHI sb2;if(!GetFileInformationByHandle(sh,out sb2))return "PATH_TOO_LONG";if((sb2.a&1024)!=0)return "SYMLINK";if((sb2.a&16)==0||sb2.v!=b.v||sb2.k!=b.k||sb2.l!=b.l)return "TARGET_CHANGED";var scr=CR(sp);if(scr!=null)return scr;var su=UW(ResolveHandle(sh,sp));if(su==null||!E(Clean(su),Clean(ld)))return "TARGET_CHANGED";}finally{Ops.Close(sh);}wd=sp;shd=true;}var cbz=Bld();if(N(cbz))return "SPAWN_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");B cr;using(var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,en,out cr)){if(!cr)return "SPAWN_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps="$ErrorActionPreference=\'Stop\';try{$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));$ms=[IO.MemoryStream]::new([Convert]::FromBase64String(\'"+cbz+"\'));$gs=[IO.Compression.GZipStream]::new($ms,[IO.Compression.CompressionMode]::Decompress);$os=[IO.MemoryStream]::new();$gs.CopyTo($os);$gs.Dispose();$ms.Dispose();$a=[Reflection.Assembly]::Load($os.ToArray());$os.Dispose();if(-not [bool]$a.GetType(\'FpC\').GetMethod(\'V\').Invoke($null,[object[]]@([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\'))){exit 77}}catch{for($e=$_.Exception;$e;$e=$e.InnerException){if($e -is [IO.PathTooLongException]){exit 76}};exit 78}";var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi)){int pe=LE();return(wd.Length>=248&&(pe==206||pe==267))?"PATH_TOO_LONG":"SPAWN_FAIL";}try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){U ec;if(WaitForSingleObject(pi.hp,0)==258u)return "OK";return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":(ec==76&&shd?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec)):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec)){if(ec==0&&ev.WaitOne(0))return "OK";return(ec==76&&shd)?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec;}return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
+  'public static S G(S lt,S et,S lp,S ep,S lm,S em,B nt,B d,U ev,S eg,S es,out S ld,out P vh){vh=Z;ld="";if(!N(lm)&&IsReparsePoint(lm))return "MOUNT_SYMLINK";var clt=CR(lt);if(clt!=null)return clt;if(N(et)){var rlt=UW(Resolve(lt));if(N(rlt))return "TARGET_CHANGED";et=rlt;}else if(!MC(lt,et))return "TARGET_CHANGED";if(N(ep)){var rlp=UW(Resolve(lp));if(N(rlp))return "TARGET_CHANGED";ep=rlp;}else if(!MC(lp,ep))return "TARGET_CHANGED";if(!N(lm)){if(N(em)){var rlm=UW(Resolve(lm));if(N(rlm))return "MOUNT_CHANGED";em=rlm;}else if(!MC(lm,em))return "MOUNT_CHANGED";}ld=d?et:PD(et);var hp=nt?ld:et;if(!In(ep,et)||(!N(em)&&!In(em,et)))return "ESCAPE";if(!In(ep,hp)||(!N(em)&&!In(em,hp)))return "DIR_ESCAPE";var st=OpenVerified(hp,nt||d,ev,eg,es,out vh);if(st!="OK")return st;if(!MC(lt,et))return Fl(vh,"TARGET_CHANGED");if(!N(es)&&!N(lm)&&lm.Length>1&&lm[1]==\':\'&&!E(Clean(Sh(lm)),Clean(es)))return Fl(vh,"MOUNT_CHANGED");return "OK";}',
+  'public static S LT(P vh,S ld,S px){return LT(vh,ld,px,null);}',
+  'public static S LT(P vh,S ld,S px,S al){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;B shd=false;if(wd.Length>258){S cand=null;if(!N(al)){var ra=Clean(al);if(ra.Length==2&&ra[1]==\':\')ra+="\\\\";if(ra.Length>0&&ra.Length<=258)cand=ra;}if(N(cand)){var sp=SP(wd);if(!N(sp)&&sp.Length<=258)cand=sp;}if(N(cand))return "PATH_TOO_LONG";int sce;var sh=Ops.Open(cand,0x00100081u,3,0x2200000,out sce);if(!Ok(sh))return "PATH_TOO_LONG";try{BHI sb2;if(!GetFileInformationByHandle(sh,out sb2))return "PATH_TOO_LONG";if((sb2.a&1024)!=0)return "SYMLINK";if((sb2.a&16)==0||sb2.v!=b.v||sb2.k!=b.k||sb2.l!=b.l)return "TARGET_CHANGED";var scr=CR(cand);if(scr!=null)return scr;var su=UW(ResolveHandle(sh,cand));if(su==null||!E(Clean(su),Clean(ld)))return "TARGET_CHANGED";}finally{Ops.Close(sh);}wd=cand;shd=true;}var cbz=Bld();if(N(cbz))return "SPAWN_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "SPAWN_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps=ChildPs(b,ep64,cbz,en,eg,null);var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi)){int pe=LE();return(wd.Length>=248&&(pe==206||pe==267))?"PATH_TOO_LONG":"SPAWN_FAIL";}try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){if(WaitForSingleObject(pi.hp,0)==258u){gv.Set();return "OK";}U ec;return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":(ec==76&&shd?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec)):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec))return(ec==76&&shd)?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec;return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
+  'public static S LiveShare(S d){return N(d)||d.Length<2||d[1]!=\':\'?"":Clean(Sh(d));}',
+  'public static S CanonHandle(P vh,S fallback){var r=UW(ResolveHandle(vh,fallback));return N(r)?"":Clean(r);}',
+  'static B SameH(S cand,BHI b,B wd){int ce;var ch=Ops.Open(cand,0x00100081u,3,0x2200000,out ce);if(!Ok(ch))return false;try{BHI cb;if(!GetFileInformationByHandle(ch,out cb))return false;if((cb.a&1024)!=0||(((cb.a&16)!=0)!=wd))return false;return cb.v==b.v&&cb.k==b.k&&cb.l==b.l&&CR(cand)==null;}finally{Ops.Close(ch);}}',
+  'public static S Alias(P vh,S canon,S orig,S drv,S es,int maxLen,B wd){BHI b;if(!Ok(vh)||!GetFileInformationByHandle(vh,out b))return "";var rc=Clean(canon);if(rc.Length==2&&rc[1]==\':\')rc+="\\\\";if(rc.Length>0&&rc.Length<=maxLen)return rc;var sp=SP(rc);if(!N(sp)&&sp.Length<=maxLen&&SameH(sp,b,wd))return sp;if(!N(orig)&&!N(drv)){var ro=Clean(orig);if(ro.Length==2&&ro[1]==\':\')ro+="\\\\";if(ro.Length>0&&ro.Length<=maxLen){if(!N(es)&&!E(LiveShare(drv),Clean(es)))return "";if(SameH(ro,b,wd))return ro;}}return "";}',
+  'static S QWt(S a){var sb=new SB("\\"");int bs=0;foreach(var ch in a){if(ch==\'\\\\\'){bs++;}else if(ch==\'"\'){sb.Append(\'\\\\\',bs*2+1).Append(\'"\');bs=0;}else{if(bs>0){sb.Append(\'\\\\\',bs);bs=0;}sb.Append(ch);}}if(bs>0)sb.Append(\'\\\\\',bs*2);return sb.Append(\'"\').ToString();}',
+  'public static S WT(P vh,S ld,S w,S wt,S px,S sr){if(!Ok(vh)||N(ld)||N(w)||N(wt)||N(px)||w.Length>247)return "WT_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "TARGET_CHANGED";if((b.a&1024)!=0||(b.a&16)==0)return "TARGET_CHANGED";var cbz=Bld();if(N(cbz))return "WT_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "WT_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var cd64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(w));var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ChildPs(b,ep64,cbz,en,eg,cd64)));var pw=SO(w,@"\\\\")?sr:w;System.Diagnostics.Process pr=null;try{var psi=new System.Diagnostics.ProcessStartInfo(wt,"new-tab -d "+QWt(pw.Replace(";","\\\\;"))+" -- "+QWt(px)+" -NoProfile -NoExit -EncodedCommand "+cb);psi.UseShellExecute=false;psi.WorkingDirectory=sr;pr=System.Diagnostics.Process.Start(psi);}catch{return "WT_FAIL";}if(pr==null)return "WT_FAIL";for(int i=0;i<64;i++){if(ev.WaitOne(50)){if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";gv.Set();return "OK";}if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";}return "HANDOFF_UNCONFIRMED";}}',
+  'public static B RevParOk(S lt,S cf,S lp,S lm,S es){var cp=PD(cf);var lpp=PD(lt);return !N(cp)&&!N(lpp)&&In(lp,lpp)&&(N(lm)||In(lm,lpp))&&(N(es)||In(es,cp))&&CR(cp)==null;}',
   'public static B NM(S[] l,S et,S ep,S em){int b=Math.Max(Clean(ep).Length,Clean(em).Length);if(l!=null)foreach(var s in l){var t=(s??"").Trim();if(t.Length>2&&char.IsLetter(t[0])&&t[1]==\':\'&&t[2]==\'\\\\\'&&In(t,et)&&Clean(t).Length>b)return true;}return false;}',
   "public static void CloseVerified(P h){if(Ok(h))Ops.Close(h);}",
   "}",
@@ -1740,8 +2268,8 @@ function encodeStdinChunkLines(tag: string, value: string): string[] {
   if (!value) return [];
   const b64 = encodeUtf8Base64(value);
   const lines: string[] = [];
-  for (let i = 0; i < b64.length; i += 96) {
-    lines.push(`${tag}${b64.slice(i, i + 96)}`);
+  for (let i = 0; i < b64.length; i += 360) {
+    lines.push(`${tag}${b64.slice(i, i + 360)}`);
   }
   return lines;
 }
@@ -1890,29 +2418,210 @@ function buildWindowsFixedSizeStdinBatchCommand(extraMountpoints: readonly strin
   };
 }
 
+/**
+ * Fast single-pass pure-.NET Windows verify-and-launch script:
+ * - ZERO `Add-Type` / `csc.exe` compilation on the normal hot path (<248-char paths, including commas)!
+ * - Uses in-memory `System.Reflection.Emit` dynamic P/Invoke (~3ms, zero temp files, zero compiler) to:
+ *   1. Open and HOLD a deny-delete `CreateFileW` handle (`0x00100081u`, share=`3`, `BACKUP_SEMANTICS | OPEN_REPARSE_POINT`)
+ *      through dispatch, closing it in `finally`.
+ *   2. Verify non-reparse (`GetFileAttributesW` on every component + `GetFileInformationByHandle` handle attributes),
+ *      `GetFinalPathNameByHandleW` canonical match (including SMB UNC & DOS `subst` via `WNetGetConnectionW` / `QueryDosDeviceW`),
+ *      and zero nested mounts via `mountvol.exe`.
+ *   3. Dispatch ALL 4 local Windows actions while holding the verified handle:
+ *      - `reveal` (file): `CoInitializeEx` + `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` + `ILFree` (handles commas/Unicode cleanly, fails closed on negative HRESULT without falling back to broken `/select,`).
+ *      - `reveal` (dir) / `open-containing-folder`: `explorer.exe` with root-drive-safe quoting (`FpQExp`).
+ *      - `open-default`: `ProcessStartInfo { UseShellExecute = $true }`.
+ *      - `open-native-terminal`: Windows Terminal `wt.exe new-tab -d` (with `WaitForExit(400)` nonzero fallback!) -> visible `powershell.exe -NoExit` (`UseShellExecute = $true`).
+ * - ALL helper functions use collision-free `Fp*` names (never colliding with PowerShell 5.1 aliases like `R`/`MI`!).
+ */
+/**
+ * Fixed child-terminal identity-verification bootstrap executed inside Windows Terminal / PowerShell.
+ * Receives `{d, v, h, l, p, t}` strictly as UTF-8 Base64 JSON (zero path interpolation — immune to
+ * PowerShell 5.1 curly apostrophes, quotes, `$`, semicolons, and Unicode), calls `Set-Location -LiteralPath`
+ * + `[IO.Directory]::SetCurrentDirectory`, verifies `.` matches the parent's pinned directory handle
+ * `(dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow)` via compiler-free in-memory `Reflection.Emit`
+ * (zero `Add-Type` / `csc.exe`), and sends `OK:<tok>` or `BAD:<tok>` back over the current-user-ACL'd named pipe.
+ */
+const WIN_FAST_CHILD_VERIFY_TEMPLATE = [
+  "$ErrorActionPreference='Stop';",
+  "$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CFG__'))|ConvertFrom-Json;",
+  "$ok=$false;$go=$false;",
+  "try{",
+  "Set-Location -LiteralPath ([string]$c.d) -EA 1;",
+  "$gp=(Get-Location).ProviderPath;",
+  "if($gp -and $gp.TrimEnd('\\').Equals(([string]$c.d).TrimEnd('\\'),5)){",
+  "[IO.Directory]::SetCurrentDirectory($gp);",
+  "if([IO.Directory]::GetCurrentDirectory().TrimEnd('\\').Equals($gp.TrimEnd('\\'),5)){",
+  "$D=[Runtime.InteropServices.DllImportAttribute];",
+  "$ca=$D.GetConstructor([type[]]@([string]));",
+  "$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'));",
+  "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpCA',1).DefineDynamicModule('M').DefineType('FpCN',0x100181);",
+  "$sp=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('CloseHandle',[bool],@([IntPtr])));",
+  "foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};",
+  "$cn=$tb.CreateType();",
+  "$h=$cn::CreateFileW('.',0x00100081,3,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);",
+  "if($h -ne [IntPtr]::Zero -and $h -ne [IntPtr](-1)){",
+  "try{",
+  "$q=[byte[]]::new(52);",
+  "if($cn::GetFileInformationByHandle($h,$q)){",
+  "$a=[BitConverter]::ToUInt32($q,0);",
+  "$v=[int64][BitConverter]::ToUInt32($q,28);",
+  "$hi=[int64][BitConverter]::ToUInt32($q,44);",
+  "$lo=[int64][BitConverter]::ToUInt32($q,48);",
+  "if(($a -band 1024) -eq 0 -and ($a -band 16) -ne 0 -and $v -eq [int64]$c.v -and $hi -eq [int64]$c.h -and $lo -eq [int64]$c.l){$ok=$true}",
+  "}",
+  "}finally{[void]$cn::CloseHandle($h)}",
+  "}",
+  "}",
+  "}",
+  "}catch{$ok=$false};",
+  "try{",
+  "$cl=New-Object IO.Pipes.NamedPipeClientStream('.',[string]$c.p,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous);",
+  "try{",
+  "$cl.Connect(2500);",
+  "$msg=if($ok){'OK:'+[string]$c.t}else{'BAD:'+[string]$c.t};",
+  "$bt=[Text.Encoding]::UTF8.GetBytes($msg+\"`n\");",
+  "$cl.Write($bt,0,$bt.Length);",
+  "$cl.Flush();",
+  "if($ok){$buf=[byte[]]::new(128);$got=New-Object Text.StringBuilder;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt 2500){$ar=$cl.BeginRead($buf,0,$buf.Length,$null,$null);$rem=[Math]::Max(1,2500-[int]$sw.ElapsedMilliseconds);if(-not $ar.AsyncWaitHandle.WaitOne($rem)){break};$nr=$cl.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};if($got.ToString().Trim() -eq ('GO:'+[string]$c.t)){$go=$true}}",
+  "}finally{$cl.Dispose()}",
+  "}catch{$go=$false};",
+  "if(-not $ok -or -not $go){exit 77}",
+].join("");
+
+const WIN_FAST_CHILD_VERIFY_TEMPLATE_B64 = encodeUtf8Base64(WIN_FAST_CHILD_VERIFY_TEMPLATE);
+
+/**
+ * Tiny fixed-size `-EncodedCommand` bootstrap (~2.1K encoded chars, well under 24K) that streams
+ * `WIN_FAST_VERIFY_LAUNCH_SCRIPT` (`FS+`) and launch parameters over stdin, fails closed on EOF
+ * without `GO`, and dot-sources the compiler-free fast verifier in the SAME single PowerShell process.
+ */
+const WIN_FAST_BOOTSTRAP_SCRIPT = [
+  "$ErrorActionPreference='Stop';",
+  "function FpO($s){Write-Output $s}",
+  "function FpD($b){if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''}}",
+  "function FpBlk($c){FpO('===FP_LAUNCH_BLOCKED='+$c+'===');[Threading.Thread]::Sleep(300);exit 0}",
+  "$b=@{};$go=0;$act='';$wd0=0;$tm='';FpO '===FP_LAUNCH_READY===';",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=1;break}elseif($ln.Length -gt 3 -and $ln[2] -eq '+'){$b[$ln.Substring(0,2)]+=$ln.Substring(3)}elseif($ln.StartsWith('ACT=')){$act=$ln.Substring(4)}elseif($ln -eq 'DIR=1'){$wd0=1}elseif($ln.StartsWith('TERM=')){$tm=$ln.Substring(5)}elseif($ln -eq 'PS=1'){$tm='powershell'}}",
+  "if(-not $go){FpBlk 'NO_GO'}",
+  "$fs=FpD $b['FS'];if(-not $fs){FpBlk 'NO_FS'};. ([scriptblock]::Create($fs))",
+].join("\n");
+
+/**
+ * Fast single-pass pure-.NET Windows verify-and-launch script:
+ * - ZERO `Add-Type` / `csc.exe` compilation on the normal hot path (<248-char lexical paths, including commas)!
+ * - Uses in-memory `System.Reflection.Emit` dynamic P/Invoke (~3ms, zero temp files, zero compiler) to:
+ *   1. Open and HOLD a deny-delete `CreateFileW` handle (`0x00100081u`, share=`3`, `BACKUP_SEMANTICS | OPEN_REPARSE_POINT`)
+ *      through dispatch, closing it in `finally`.
+ *   2. Verify non-reparse (`GetFileAttributesW` on every component + `GetFileInformationByHandle` handle attributes &
+ *      `(volSerial, idxHi, idxLo)`), `GetFinalPathNameByHandleW` canonical match (lazily resolving SMB share via
+ *      `WNetGetConnectionW`/`Get-PSDrive`/`net.exe` ONLY when configured or canonical UNC requires it, and DOS `subst`
+ *      via `QueryDosDeviceW`), and zero nested mounts via `mountvol.exe`.
+ *   3. Check actual handoff path length (`FpAlias`): when canonical UNC expansion exceeds `MAX_PATH` (259 / 247),
+ *      resolve and handle-verify a short path (`GetShortPathNameW`) or live mapped-drive alias matching exact
+ *      `(volSerial, idxHi, idxLo)` and live share/subst binding, failing closed with `PATH_TOO_LONG` if none fits.
+ *   4. Dispatch ALL 4 local Windows actions while holding the verified handle:
+ *      - `reveal` (file): `CoInitializeEx` + `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` + `ILFree` + `CoUninitialize`.
+ *      - `reveal` (dir) / `open-containing-folder`: `explorer.exe` with root-drive-safe quoting (`FpQE`).
+ *      - `open-default`: `ProcessStartInfo { UseShellExecute = $true }`.
+ *      - `open-native-terminal`: Base64-JSON data-only fixed child bootstrap + current-user-ACL'd `NamedPipeServerStream`
+ *        requiring explicit child `OK:<tok>` ack verifying `.`'s `(volSerial, idxHi, idxLo)` before emitting `===FP_LAUNCH_OK===`!
+ * - ALL helper functions use collision-free `Fp*` names (never colliding with PowerShell 5.1 aliases like `R`/`MI`!).
+ */
+export const WIN_FAST_VERIFY_LAUNCH_SCRIPT = [
+  "$ErrorActionPreference='Stop';$O=[StringComparison]5;$Z=[IntPtr]::Zero;$H1=[IntPtr](-1);$UM=[uint32]::MaxValue;$K=4096;$OK='===FP_LAUNCH_OK===';$TC='TARGET_CHANGED';$TE='TARGET_ESCAPE';$RP='REPARSE_POINT';$LF='LAUNCH_FAIL';$TM='TARGET_MISSING';$MO='MOUNT_OFFLINE';$MS='MOUNT_SHARE';",
+  "function FpC($x){if([string]::IsNullOrWhiteSpace($x)){return ''};$p=$x.Replace('/','\\').TrimEnd('\\');if(!$p -or $p -match '^\\\\\\\\[.?]\\\\|^\\\\\\?\\?\\\\'){return ''};$u=FpU $p;$b=if($u){$p.Substring(2)}else{$p};$b=$b -replace '\\\\+','\\';$r=if($u){'\\\\'+$b}else{$b};if(($r+'\\') -match '\\\\\\.\\.?\\\\'){return ''};$r}",
+  "function FpU($s){$s.StartsWith('\\\\')}",
+  "function FpR($c){if($c.Length -eq 2 -and $c[1] -eq ':'){$c+'\\'}else{$c}}",
+  "function FpE($c){$r=FpR $c;if(FpU $r){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
+  "function FpM($c){if(FpU $c){$i=$c.IndexOf('\\',2);if($i -lt 3){-1}else{$j=$c.IndexOf('\\',$i+1);if($j -lt 0){$c.Length}else{$j}}}elseif($c.Length -ge 3 -and [char]::IsLetter($c[0]) -and $c[1] -eq ':' -and $c[2] -eq '\\'){2}else{-1}}",
+  "function FpP($c){$m=FpM $c;if($m -lt 0){return ''};$s=$c.LastIndexOf('\\');if($s -lt $m){return ''};if($s -eq $m){$c.Substring(0,$m)}else{$c.Substring(0,$s)}}",
+  "function FpI($r,$c){$r -and $c -and ($c.Equals($r,$O) -or $c.StartsWith($r+'\\',$O))}",
+  "function FpQW($a){'\"'+(($a -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\+)$','$1$1')+'\"'}",
+  "function FpQE($r){if($r.Length -eq 3 -and $r[1] -eq ':' -and $r[2] -eq '\\'){$r}else{'\"'+$r.TrimEnd('\\')+'\"'}}",
+  "function FpSB($n){[Text.StringBuilder]::new($n)}",
+  "function FpS($f,$a,$u,$w){$p=[Diagnostics.ProcessStartInfo]::new($f,$a);$p.UseShellExecute=$u;$p.WorkingDirectory=$w;[Diagnostics.Process]::Start($p)}",
+  "function FpX($f,$a,$u,$w){try{if(!(FpS $f $a $u $w)){FpBlk $LF}}catch{FpBlk $LF}}",
+  "function FpNat{if('FpW' -as [type]){return [FpW]};$M=@{S=[string];U=[uint32];P=[IntPtr];B=[bool];I=[int];Q=[Text.StringBuilder];Y=[byte[]];R=[uint32].MakeByRefType();V=[void]};$L=@{K='kernel32';S='shell32';M='mpr';O='ole32'};$D=[Runtime.InteropServices.DllImportAttribute];$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpA',1).DefineDynamicModule('FpM').DefineType('FpW',0x100181);$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'));foreach($sp in 'K,CreateFileW,P,SUUPUUP,1;K,CloseHandle,B,P;K,GetFileAttributesW,U,S,1;K,GetFileInformationByHandle,B,PY,1;K,GetFinalPathNameByHandleW,U,PQUU,1;K,GetShortPathNameW,U,SQU,1;K,QueryDosDeviceW,U,SQU,1;M,WNetGetConnectionW,U,SQR;O,CoInitializeEx,I,PU;O,CoUninitialize,V,;S,ILCreateFromPathW,P,S;S,ILFree,V,P;S,SHOpenFolderAndSelectItems,I,PUPU'.Split(';')){$k=$sp.Split(',');$pt=if($k[3]){[type[]]@($k[3].ToCharArray()|%{$M[[string]$_]})}else{[type[]]@()};$m=$tb.DefineMethod($k[1],0x2016,$M[$k[2]],$pt);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($L[$k[0]]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$k[4])))};$tb.CreateType()}",
+  "function FpHI($h){$q=[byte[]]::new(52);if($N::GetFileInformationByHandle($h,$q)){@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28),[BitConverter]::ToUInt32($q,44),[BitConverter]::ToUInt32($q,48))}else{$null}}",
+  "function FpH($h){$i=FpHI $h;if($i){$i[0]}else{$UM}}",
+  "function FpA($c){$a=$N::GetFileAttributesW((FpE $c));if($a -eq $UM -and (FpU $c)){$h=$N::CreateFileW((FpE $c),0x00100080,7,$Z,3,0x02200000,$Z);if($h -ne $Z -and $h -ne $H1){try{$a=FpH $h}finally{[void]$N::CloseHandle($h)}}};$a}",
+  "function FpNoRep($c){if(!$c){return $false};$m=if($c.Length -eq 2 -and $c[1] -eq ':'){2}else{FpM $c};if($m -lt 0){return $false};$cur=$c;while($cur.Length -gt $m){$a=FpA $cur;if($a -eq $UM -or ($a -band 1024)){return $false};$s=$cur.LastIndexOf('\\');if($s -le $m){break};$cur=$cur.Substring(0,$s)};$a=FpA $c.Substring(0,$m);($a -ne $UM) -and !($a -band 1024)}",
+  "function FpN($c){if(!$c){FpBlk $TE};$m=if($c.Length -eq 2 -and $c[1] -eq ':'){2}else{FpM $c};if($m -lt 0){FpBlk $TE};$cur=$c;while($cur.Length -gt $m){$a=FpA $cur;if($a -eq $UM){FpBlk $TM};if($a -band 1024){FpBlk $RP};$s=$cur.LastIndexOf('\\');if($s -le $m){break};$cur=$cur.Substring(0,$s)};$a=FpA $c.Substring(0,$m);if($a -eq $UM){FpBlk $MO};if($a -band 1024){FpBlk $RP}}",
+  "function FpSh($dl){$cap=[uint32]$K;$sb=FpSB $K;$wc=$N::WNetGetConnectionW($dl,$sb,[ref]$cap);if($wc -eq 0 -and $sb.Length -gt 0){return FpC $sb.ToString()};if($wc -eq 1201){return ''};try{$pd=Get-PSDrive $dl[0] -PSProvider FileSystem -EA 0;if($pd.DisplayRoot){return FpC([string]$pd.DisplayRoot)}}catch{};try{$global:LASTEXITCODE=0;$nu=& \"$sr\\System32\\net.exe\" use $dl 2>$null;if($? -and !$LASTEXITCODE){foreach($nl in @($nu)){if($nl -match '(\\\\\\\\[^\\r\\n]+)'){return FpC $Matches[1].Trim()}}}}catch{};''}",
+  "function FpSubst($dl){$dsb=FpSB $K;if($N::QueryDosDeviceW($dl,$dsb,$K) -gt 0){$dt=$dsb.ToString();if($dt.StartsWith('\\??\\')){return FpC $dt.Substring(4)}};''}",
+  "function FpG($h,$s,$f){$N::GetFinalPathNameByHandleW($h,$s,$s.Capacity,$f)}",
+  "function FpF($h){$f=0;$sb=FpSB $K;$ln=FpG $h $sb 0;if(!$ln -and [Runtime.InteropServices.Marshal]::GetLastWin32Error() -eq 5){$f=8;$ln=FpG $h $sb 8};if(!$ln){return ''};if($ln -ge $K){$sb=FpSB([int]$ln+4);$ln=FpG $h $sb $f;if(!$ln){return ''}};$s=$sb.ToString();if($f -eq 8 -and !$s.StartsWith('\\\\?\\UNC\\',$O)){return ''};if($s.StartsWith('\\\\?\\UNC\\',$O)){$s='\\\\'+$s.Substring(8)}elseif($s.StartsWith('\\\\?\\')){$s=$s.Substring(4)};FpC $s}",
+  "function FpSameObj($cand,$vVol,$vHi,$vLo,$wantDir){$ch=$N::CreateFileW((FpE $cand),0x00100081,3,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci){return $false};if($ci[0] -band 1024){return $false};$cd=($ci[0] -band 16) -ne 0;if($cd -ne $wantDir){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$N::CloseHandle($ch)}}",
+  "function FpAlias($canon,$orig,$maxLen,$vVol,$vHi,$vLo,$wantDir){$rc=FpR $canon;if($rc.Length -le $maxLen){return $rc};$sb=FpSB $K;$sl=$N::GetShortPathNameW((FpE $canon),$sb,$K);if($sl -gt 0 -and $sl -lt $K){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$sc=FpC $ss;$rs=if($sc){FpR $sc}else{''};if($rs -and $rs.Length -le $maxLen -and (FpNoRep $sc) -and (FpSameObj $sc $vVol $vHi $vLo $wantDir)){return $rs}};if($orig -and $drv){$ro=FpR $orig;if($ro.Length -le $maxLen){$drvOk=$false;if($ls){$lsNow=FpSh $drv;$drvOk=$lsNow -and $lsNow.Equals($ls,$O)}elseif($subT){$stNow=FpSubst $drv;$drvOk=$stNow -and $stNow.Equals($subT,$O)};if($drvOk -and (FpSameObj $orig $vVol $vHi $vLo $wantDir)){return $ro}}};''}",
+  "function FpPipeSrv($pn){$psSec=New-Object IO.Pipes.PipeSecurity;$psSec.SetAccessRuleProtection($true,$false);$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$psSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($sid,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)));New-Object IO.Pipes.NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,1024,1024,$psSec)}",
+  `function FpChildB64($dir,$vol,$hi,$lo,$pn,$tk){$jb=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{d=$dir;v=[int64]$vol;h=[int64]$hi;l=[int64]$lo;p=$pn;t=$tk}|ConvertTo-Json -Compress)));$ct=FpD '${WIN_FAST_CHILD_VERIFY_TEMPLATE_B64}';[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ct.Replace('__CFG__',$jb)))}`,
+  "function FpReadP($srv,$remMs){$buf=[byte[]]::new(128);$got=FpSB 128;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt $remMs){$ar=$srv.BeginRead($buf,0,$buf.Length,$null,$null);$w=[Math]::Max(1,$remMs-[int]$sw.ElapsedMilliseconds);if(!$ar.AsyncWaitHandle.WaitOne($w)){return $null};$nr=$srv.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};$got.ToString().Trim()}",
+  "function FpWaitAck($srv,$ar,$proc,$tok,$waitMs,$isWt){$sw=[Diagnostics.Stopwatch]::StartNew();$conn=$false;while($sw.ElapsedMilliseconds -lt $waitMs){if($ar.AsyncWaitHandle.WaitOne(40)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};if($isWt -and $proc -and $proc.HasExited -and $proc.ExitCode -ne 0){return 'WT_FAIL'};if(!$isWt -and $proc -and $proc.HasExited){if($ar.AsyncWaitHandle.WaitOne(120)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};return 'EXITED'}};if(!$conn){return 'TIMEOUT'};$rem=[Math]::Max(50,$waitMs-[int]$sw.ElapsedMilliseconds);$line=FpReadP $srv $rem;if($null -eq $line){return 'TIMEOUT'};if($line -eq ('OK:'+$tok)){try{$gb=[Text.Encoding]::UTF8.GetBytes('GO:'+$tok+\"`n\");$srv.Write($gb,0,$gb.Length);$srv.Flush();return 'OK'}catch{return 'BAD'}};try{$nb=[Text.Encoding]::UTF8.GetBytes(\"NO`n\");$srv.Write($nb,0,$nb.Length);$srv.Flush()}catch{};return 'BAD'}",
+  "$lt=FpC(FpD $b['LT']);$lp=FpC(FpD $b['LP']);$lm=FpC(FpD $b['LM']);$es=FpC(FpD $b['ES']);",
+  "if(!(FpI $lp $lt) -or ($lm -and (!(FpI $lm $lp) -or !(FpI $lm $lt)))){FpBlk $TE}",
+  "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};$N=FpNat;",
+  "$drv=if($lm -and $lm.Length -ge 2 -and $lm[1] -eq ':'){$lm.Substring(0,2)}elseif($lt.Length -ge 2 -and $lt[1] -eq ':'){$lt.Substring(0,2)}else{''};",
+  "$ls='';$subT='';",
+  "if($es){if($drv){$ls=FpSh $drv;if(!$ls){FpBlk $MO};if(!$ls.Equals($es,$O)){FpBlk $MS}}elseif(!(FpI $es $lt)){FpBlk $MS}}",
+  "if($lm){$ma=FpA $lm;if($ma -eq $UM -or !($ma -band 16)){FpBlk $MO};FpN $lm}",
+  "if((FpA $lp) -eq $UM){FpBlk $TM};FpN $lp;",
+  "$ta=FpA $lt;if($ta -eq $UM){FpBlk $TM};$isD=($ta -band 16) -ne 0;if($wd0 -and !$isD){FpBlk $TC};FpN $lt;",
+  "$dc=if($isD){$lt}else{FpP $lt};$nd=$act -eq 'open-native-terminal' -or $act -eq 'open-containing-folder';$needPar=$nd -or ($act -eq 'reveal' -and !$isD);",
+  "if($needPar -and (!(FpI $lp $dc) -or ($lm -and !(FpI $lm $dc)))){FpBlk $TE}",
+  "$op=if($nd){$dc}else{$lt};$wantD=$nd -or $isD;",
+  "$vh=$N::CreateFileW((FpE $op),0x00100081,3,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){FpBlk $TC}",
+  "try{",
+  "$vi=FpHI $vh;if(!$vi){FpBlk $TC};$ha=$vi[0];$vVol=$vi[1];$vHi=$vi[2];$vLo=$vi[3];if($ha -band 1024){FpBlk $RP};if(($wantD -and !($ha -band 16)) -or (!$wantD -and ($ha -band 16))){FpBlk $TC}",
+  "$fp=FpF $vh;if(!$fp){FpBlk $TC};$fpOk=$fp.Equals($op,$O);",
+  "if(!$fpOk -and $drv -and $ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)}",
+  "if(!$fpOk -and $drv){$dt=FpSubst $drv;if($dt -and $fp.Equals(($dt+$op.Substring(2)),$O)){$subT=$dt;$fpOk=$true}}",
+  "if(!$fpOk -and $drv -and !$ls){$ls=FpSh $drv;if($ls){$fpOk=$fp.Equals(($ls+$op.Substring(2)),$O)}}",
+  "if(!$fpOk){FpBlk $TC}",
+  "$mvl=$null;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if(!$? -or $LASTEXITCODE){FpBlk 'TOPO_FAIL'}}catch{FpBlk 'TOPO_FAIL'}",
+  "$bl=[Math]::Max($lp.Length,$lm.Length);foreach($ml in @($mvl)){$mt=([string]$ml).Trim();if($mt -match '^[A-Za-z]:\\\\'){$mc=FpC $mt;if((FpI $mc $lt) -and $mc.Length -gt $bl){FpBlk 'NESTED_MOUNT'}}}",
+  "if($es -and $drv){$ls2=FpSh $drv;if(!$ls2 -or !$ls2.Equals($es,$O)){FpBlk $MS}}",
+  "$dT=$fp;$dD=if($nd -or $isD){$fp}else{FpP $fp};$ex=\"$sr\\explorer.exe\";$px=\"$sr\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\";",
+  "if($act -eq 'reveal'){if(!$isD){if(!$dD -or ($es -and !(FpI $es $dD)) -or !(FpNoRep $dD)){FpBlk $TE};$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $false;if(!$hT){FpBlk 'PATH_TOO_LONG'};$co=$N::CoInitializeEx($Z,2);try{$pidl=$N::ILCreateFromPathW($hT);if($pidl -eq $Z){FpBlk $LF};try{if($N::SHOpenFolderAndSelectItems($pidl,0,$Z,0) -lt 0){FpBlk $LF}}finally{$N::ILFree($pidl)}}finally{if($co -ge 0){$N::CoUninitialize()}}}else{$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $true;if(!$hT){FpBlk 'PATH_TOO_LONG'};FpX $ex (FpQE $hT) $false $sr};FpO $OK}",
+  "elseif($act -eq 'open-containing-folder'){$hD=FpAlias $dD $op 259 $vVol $vHi $vLo $true;if(!$hD){FpBlk 'PATH_TOO_LONG'};FpX $ex (FpQE $hD) $false $sr;FpO $OK}",
+  "elseif($act -eq 'open-default'){$hT=FpAlias $dT $lt 259 $vVol $vHi $vLo $isD;if(!$hT){FpBlk 'PATH_TOO_LONG'};$w=if($dD -and !(FpU $dD) -and (FpR $dD).Length -le 258){FpR $dD}else{$sr};try{[void](FpS $hT '' $true $w)}catch{FpBlk $LF};FpO $OK}",
+  "elseif($act -eq 'open-native-terminal'){$w=FpAlias $dD $op 247 $vVol $vHi $vLo $true;if(!$w){FpBlk 'PATH_TOO_LONG'};$la=$env:LOCALAPPDATA;$wt=if($la){\"$la\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$pw=if(FpU $w){$sr}else{$w};$launched='';if($tm -ne 'powershell' -and $wt -and [IO.File]::Exists($wt)){$pn='fp-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N');$ic=FpChildB64 $w $vVol $vHi $vLo $pn $tk;$srv=$null;try{$srv=FpPipeSrv $pn;$ar=$srv.BeginWaitForConnection($null,$null);$wp=$null;try{$wp=FpS $wt ('new-tab -d '+(FpQW($pw.Replace(';','\\;')))+' -- '+(FpQW $px)+' -NoExit -EncodedCommand '+$ic) $false $sr}catch{$wp=$null};if($wp){$arRes=FpWaitAck $srv $ar $wp $tk 3200 $true;if($arRes -eq 'OK'){$launched='WT'}elseif($arRes -eq 'BAD'){FpBlk $TC}elseif($arRes -eq 'TIMEOUT'){FpBlk 'HANDOFF_UNCONFIRMED'}}}finally{if($srv){try{$srv.Dispose()}catch{}}}};if(!$launched){$pn2='fp-'+[Guid]::NewGuid().ToString('N');$tk2=[Guid]::NewGuid().ToString('N');$ic2=FpChildB64 $w $vVol $vHi $vLo $pn2 $tk2;$srv2=$null;$pp=$null;try{$srv2=FpPipeSrv $pn2;$ar2=$srv2.BeginWaitForConnection($null,$null);try{$pp=FpS $px ('-NoExit -EncodedCommand '+$ic2) $true $pw}catch{$pp=$null};if(!$pp){FpBlk $LF};$arRes2=FpWaitAck $srv2 $ar2 $pp $tk2 3500 $false;if($arRes2 -eq 'OK'){$launched='PS'}elseif($arRes2 -eq 'BAD'){FpBlk $TC}else{try{if(!$pp.HasExited){$pp.Kill()}}catch{};FpBlk 'HANDOFF_UNCONFIRMED'}}finally{if($srv2){try{$srv2.Dispose()}catch{}}}};FpO('===FP_LAUNCH_TERM='+$launched+'===');FpO $OK}",
+  "else{FpBlk 'UNSUPPORTED_ACTION'}",
+  "}finally{[void]$N::CloseHandle($vh)};[Threading.Thread]::Sleep(300)",
+].join("\n");
+
 const WIN_VERIFIED_LAUNCH_EXEC_LINES = [
-  "$T=[FpWinPath];$nt=$q.act -eq 'open-native-terminal';$d=[bool]$q.dir;$ld='';$vh=[IntPtr]::Zero;",
-  "$st=$T::G($q.lt,$q.et,$q.lp,$q.ep,$q.lm,$q.em,$nt,$d,[uint32]$q.ev,$q.eg,$q.es,[ref]$ld,[ref]$vh);if($st -ne 'OK'){Blk $st}",
-  "try{$sr=$env:SystemRoot;$mvl=$null;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if(-not $? -or $LASTEXITCODE -ne 0){Blk 'TOPO_FAIL'}}catch{Blk 'TOPO_FAIL'}",
-  "if($T::NM([string[]]@($mvl),$q.et,$q.ep,$q.em)){Blk 'NESTED_MOUNT'}",
-  "if($nt){$lr=$T::LT($vh,$ld,\"$sr\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\");if($lr -ne 'OK'){Blk $lr};echo '===FP_LAUNCH_OK==='}",
-  "else{Blk 'NO_OBJECT_HANDOFF'}}finally{$T::CloseVerified($vh)};sleep -m 400",
+  "$T=[FpWinPath];$nt=$q.act -eq 'open-native-terminal';$nd=$nt -or $q.act -eq 'open-containing-folder';$d=[bool]$q.dir;$ld='';$vh=[IntPtr]::Zero;",
+  "$st=$T::G($q.lt,$q.et,$q.lp,$q.ep,$q.lm,$q.em,$nd,$d,[uint32]$q.ev,$q.eg,$q.es,[ref]$ld,[ref]$vh);if($st -ne 'OK'){FpBlk $st}",
+  "try{$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};$px=\"$sr\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\";$ex=\"$sr\\explorer.exe\";",
+  "$drv=if($q.lm.Length -ge 2 -and $q.lm[1] -eq ':'){$q.lm.Substring(0,2)}elseif($q.lt.Length -ge 2 -and $q.lt[1] -eq ':'){$q.lt.Substring(0,2)}else{''};",
+  "$op=if($nd -and -not $d){$T::Parent($q.lt)}else{$q.lt};$cf=$T::CanonHandle($vh,$op);if(-not $cf){FpBlk 'TARGET_CHANGED'}",
+  "$epE=if($q.ep){$q.ep}else{$q.lp};$emE=if($q.em){$q.em}else{$q.lm};",
+  "$mvl=$null;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if(-not $? -or $LASTEXITCODE -ne 0){FpBlk 'TOPO_FAIL'}}catch{FpBlk 'TOPO_FAIL'}",
+  "if($T::NM([string[]]@($mvl),$q.lt,$q.lp,$q.lm) -or $T::NM([string[]]@($mvl),$cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}",
+  "if($q.es -and $drv -and -not $T::LiveShare($drv).Equals($T::Clean($q.es),5)){FpBlk 'MOUNT_SHARE'}",
+  "if($nt){$wk=0;$wt=if($env:LOCALAPPDATA){\"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$wa=$T::Alias($vh,$ld,$op,$drv,$q.es,258,$true);if(-not $q.ps -and $wt -and [IO.File]::Exists($wt) -and $wa -and $wa.Length -le 247){$wr=$T::WT($vh,$ld,$wa,$wt,$px,$sr);if($wr -eq 'OK'){$wk=1;Write-Output '===FP_LAUNCH_TERM=WT==='}elseif($wr -ne 'WT_FAIL'){FpBlk $wr}};if(-not $wk){$lr=$T::LT($vh,$ld,$px,$wa);if($lr -ne 'OK'){FpBlk $lr};Write-Output '===FP_LAUNCH_TERM=PS==='};Write-Output '===FP_LAUNCH_OK==='}",
+  "elseif($q.act -eq 'reveal'){if(-not $d){if(-not $T::RevParOk($q.lt,$cf,$q.lp,$q.lm,$q.es)){FpBlk 'DIR_ESCAPE'};$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$false);if(-not $hT){FpBlk 'PATH_TOO_LONG'};if(-not $T::Rv($hT)){FpBlk 'LAUNCH_FAIL'}}else{$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$true);if(-not $hT){FpBlk 'PATH_TOO_LONG'};if(-not $T::Sp($ex,($T::QE($hT)),$false,$sr)){FpBlk 'LAUNCH_FAIL'}};Write-Output '===FP_LAUNCH_OK==='}",
+  "elseif($q.act -eq 'open-containing-folder'){$hD=$T::Alias($vh,$ld,$op,$drv,$q.es,259,$true);if(-not $hD){FpBlk 'PATH_TOO_LONG'};if(-not $T::Sp($ex,($T::QE($hD)),$false,$sr)){FpBlk 'LAUNCH_FAIL'};Write-Output '===FP_LAUNCH_OK==='}",
+  "elseif($q.act -eq 'open-default'){$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$d);if(-not $hT){FpBlk 'PATH_TOO_LONG'};if(-not $T::Sp($hT,'',$true,$sr)){FpBlk 'LAUNCH_FAIL'};Write-Output '===FP_LAUNCH_OK==='}",
+  "else{FpBlk 'UNSUPPORTED_ACTION'}}finally{$T::CloseVerified($vh)};Start-Sleep -Milliseconds 300",
 ];
 
 const WIN_VERIFIED_LAUNCH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';",
-  "function DB($b){if(-not $b){return ''};[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}",
-  "function Blk($c){echo ('===FP_LAUNCH_BLOCKED='+$c+'===');sleep -m 400;exit 0}",
-  "$b=@{};$go=$false;$q=@{act='';ev=[uint32]0;dir=$false;ps=$false;lt='';et='';lp='';ep='';lm='';em='';eg='';es=''};echo '===FP_LAUNCH_READY===';",
+  "function FpDec($b){if(-not $b){return ''};[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}",
+  "function FpBlk($c){Write-Output ('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
+  "$b=@{};$go=$false;$q=@{act='';ev=[uint32]0;dir=$false;ps=$false;lt='';et='';lp='';ep='';lm='';em='';eg='';es=''};Write-Output '===FP_LAUNCH_READY===';",
   "while($true){$ln=[Console]::In.ReadLine();if($null -eq $ln){break};$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.Length -gt 3 -and $ln[2] -eq '+'){$b[$ln.Substring(0,2)]+=$ln.Substring(3)}elseif($ln.StartsWith('ACT=')){$q.act=$ln.Substring(4)}elseif($ln.StartsWith('EV=')){$q.ev=[uint32]$ln.Substring(3)}elseif($ln -eq 'DIR=1'){$q.dir=$true}elseif($ln -eq 'PS=1'){$q.ps=$true}}",
-  "if(-not $go){Blk 'NO_GO'}",
-  "$cs=DB $b['CS'];if(-not $cs){Blk 'NO_CS'};try{Add-Type -TypeDefinition $cs}catch{Blk 'COMPILE_FAIL'}",
-  "$q.lt=DB $b['LT'];$q.et=DB $b['ET'];$q.lp=DB $b['LP'];$q.ep=DB $b['EP'];$q.lm=DB $b['LM'];$q.em=DB $b['EM'];$q.eg=DB $b['EG'];$q.es=DB $b['ES'];",
+  "if(-not $go){FpBlk 'NO_GO'}",
+  "$cs=FpDec $b['CS'];if(-not $cs){FpBlk 'NO_CS'};try{Add-Type -TypeDefinition $cs}catch{FpBlk 'COMPILE_FAIL'}",
+  "$q.lt=FpDec $b['LT'];$q.et=FpDec $b['ET'];$q.lp=FpDec $b['LP'];$q.ep=FpDec $b['EP'];$q.lm=FpDec $b['LM'];$q.em=FpDec $b['EM'];$q.eg=FpDec $b['EG'];$q.es=FpDec $b['ES'];",
   ...WIN_VERIFIED_LAUNCH_EXEC_LINES,
 ].join("\n");
 
 export interface WindowsVerifiedLaunchCommand {
   mode: "stdin";
+  fastPath: boolean;
   command: string;
   args: string[];
   script: string;
@@ -1926,11 +2635,11 @@ export function buildWindowsVerifiedLaunchCommand(
     isDirectory: boolean;
     terminalId?: string;
     lexicalTarget: string;
-    expectedCanonicalTarget: string;
+    expectedCanonicalTarget?: string;
     lexicalPrefix: string;
-    expectedCanonicalPrefix: string;
+    expectedCanonicalPrefix?: string;
     lexicalMountpoint: string | null;
-    expectedCanonicalMountpoint: string | null;
+    expectedCanonicalMountpoint?: string | null;
     expectedTargetVolSerial?: number | null;
     expectedTargetVolGuid?: string | null;
     expectedMountSource?: string | null;
@@ -1938,15 +2647,49 @@ export function buildWindowsVerifiedLaunchCommand(
   maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
 ): WindowsVerifiedLaunchCommand {
   const lt = input.lexicalTarget.replaceAll("/", "\\");
-  const et = input.expectedCanonicalTarget.replaceAll("/", "\\");
+  const et = input.expectedCanonicalTarget ? input.expectedCanonicalTarget.replaceAll("/", "\\") : "";
   const lp = input.lexicalPrefix.replaceAll("/", "\\");
-  const ep = input.expectedCanonicalPrefix.replaceAll("/", "\\");
+  const ep = input.expectedCanonicalPrefix ? input.expectedCanonicalPrefix.replaceAll("/", "\\") : "";
   const lm = input.lexicalMountpoint ? input.lexicalMountpoint.replaceAll("/", "\\") : "";
   const em = input.expectedCanonicalMountpoint ? input.expectedCanonicalMountpoint.replaceAll("/", "\\") : "";
   const ev = input.expectedTargetVolSerial && input.expectedTargetVolSerial > 0 ? Math.trunc(input.expectedTargetVolSerial) : 0;
   const eg = input.expectedTargetVolGuid ?? "";
   const es = input.expectedMountSource ? input.expectedMountSource.replaceAll("/", "\\") : "";
-  const preferPs = input.terminalId === "powershell";
+  const safeTermId = input.terminalId === "wt" || input.terminalId === "powershell" ? input.terminalId : "";
+  const preferPs = safeTermId === "powershell";
+  // Normal <248-char paths (INCLUDING comma file reveals!) run on WIN_FAST_VERIFY_LAUNCH_SCRIPT
+  // via non-compiling Reflection.Emit dynamic P/Invoke (~3ms, zero Add-Type/csc.exe)!
+  // Only >=248-char paths route to WIN_FP_CSHARP_SOURCE for extended-length child verification.
+  const needsWin32LongPath = lt.length >= 248 || lp.length >= 248 || lm.length >= 248;
+
+  if (!needsWin32LongPath) {
+    const fastEncoded = encodePowerShellEncodedCommand(WIN_FAST_BOOTSTRAP_SCRIPT);
+    const cmdLength = WIN_PS_CMD_OVERHEAD + fastEncoded.length;
+    if (maxCmdChars > 0 && cmdLength > maxCmdChars) {
+      throw new Error(`Windows fast verified launch command length ${cmdLength} exceeds budget ${maxCmdChars}`);
+    }
+    const lines: string[] = [
+      ...encodeStdinChunkLines("FS+", WIN_FAST_VERIFY_LAUNCH_SCRIPT),
+      `ACT=${input.action}`,
+      ...(input.isDirectory ? ["DIR=1"] : []),
+      ...(safeTermId ? [`TERM=${safeTermId}`] : []),
+      ...encodeStdinChunkLines("LT+", lt),
+      ...encodeStdinChunkLines("LP+", lp),
+      ...(lm ? encodeStdinChunkLines("LM+", lm) : []),
+      ...(es ? encodeStdinChunkLines("ES+", es) : []),
+      "GO",
+    ];
+    return {
+      mode: "stdin",
+      fastPath: true,
+      command: WIN_PS_EXE,
+      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", fastEncoded],
+      script: `${WIN_FAST_BOOTSTRAP_SCRIPT}\n${WIN_FAST_VERIFY_LAUNCH_SCRIPT}`,
+      cmdLength,
+      stdinInput: `${lines.join("\n")}\n`,
+    };
+  }
+
   const stdinEncoded = encodePowerShellEncodedCommand(WIN_VERIFIED_LAUNCH_STDIN_SCRIPT);
   const cmdLength = WIN_PS_CMD_OVERHEAD + stdinEncoded.length;
   if (maxCmdChars > 0 && cmdLength > maxCmdChars) {
@@ -1959,9 +2702,9 @@ export function buildWindowsVerifiedLaunchCommand(
     ...(input.isDirectory ? ["DIR=1"] : []),
     ...(preferPs ? ["PS=1"] : []),
     ...encodeStdinChunkLines("LT+", lt),
-    ...encodeStdinChunkLines("ET+", et),
+    ...(et ? encodeStdinChunkLines("ET+", et) : []),
     ...encodeStdinChunkLines("LP+", lp),
-    ...encodeStdinChunkLines("EP+", ep),
+    ...(ep ? encodeStdinChunkLines("EP+", ep) : []),
     ...(lm ? encodeStdinChunkLines("LM+", lm) : []),
     ...(em ? encodeStdinChunkLines("EM+", em) : []),
     ...(eg ? encodeStdinChunkLines("EG+", eg) : []),
@@ -1970,6 +2713,7 @@ export function buildWindowsVerifiedLaunchCommand(
   ];
   return {
     mode: "stdin",
+    fastPath: false,
     command: WIN_PS_EXE,
     args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", stdinEncoded],
     script: WIN_VERIFIED_LAUNCH_STDIN_SCRIPT,
@@ -1978,22 +2722,69 @@ export function buildWindowsVerifiedLaunchCommand(
   };
 }
 
-function buildWindowsPowerShellLaunchSsh(argv: string[]): string {
+export function buildWindowsPowerShellLaunchSsh(argv: string[], terminalId?: string): string {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
+  const preferPs = terminalId === "powershell" ? "$true" : "$false";
   return [
-    `$a = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${argsJsonB64}')) | ConvertFrom-Json;`,
-    "$ssh = (Get-Command ssh.exe -ErrorAction SilentlyContinue).Source;",
-    "if (-not $ssh) { $ssh = Join-Path $env:SystemRoot 'System32\\OpenSSH\\ssh.exe'; }",
-    "if (Get-Command wt.exe -ErrorAction SilentlyContinue) {",
-    "  $wtArgs = @('new-tab', '--', $ssh) + ($a | ForEach-Object { $_.Replace(';', '\\;') });",
-    "  Start-Process -FilePath 'wt.exe' -ArgumentList $wtArgs;",
-    "} else {",
-    "  Start-Process -FilePath $ssh -ArgumentList $a;",
+    "$ErrorActionPreference='Stop';",
+    "function FpBlk($c){Write-Output('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
+    "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
+    `$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${argsJsonB64}')) | ConvertFrom-Json;`,
+    "$a = @($raw | ForEach-Object { [string]$_ });",
+    "$sr = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\\Windows' };",
+    "$pf = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\\Program Files' };",
+    "$ssh = '';",
+    "foreach ($cand in @((Join-Path $sr 'System32\\OpenSSH\\ssh.exe'), (Join-Path $pf 'OpenSSH\\ssh.exe'), (Join-Path $pf 'Git\\usr\\bin\\ssh.exe'))) { if ([IO.File]::Exists($cand)) { $ssh = $cand; break } };",
+    "if (-not $ssh) { FpBlk 'NO_SSH' }",
+    `$preferPs = ${preferPs};`,
+    "$wt = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe' } else { '' };",
+    "$launched = $false;",
+    "if (-not $preferPs -and $wt -and [IO.File]::Exists($wt)) {",
+    "  $psExe = Join-Path $sr 'System32\\WindowsPowerShell\\v1.0\\powershell.exe';",
+    "  $sshB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ssh));",
+    `  $inner = 'function FpA([string]$s){if($s.Length -eq 0){return ''""''};if($s -notmatch ''[\\s"]''){return $s};''"''+(($s -replace ''(\\\\*)"'',''$1$1\\"'') -replace ''(\\\\*)$'',''$1$1'')+''"''};$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''${argsJsonB64}''))|ConvertFrom-Json;$a=@($raw|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $sshB64 + '''));$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;$pr=[Diagnostics.Process]::Start($p);if($pr){$pr.WaitForExit();exit $pr.ExitCode}';`,
+    "  $innerB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner));",
+    "  $wtArgStr = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $innerB64;",
+    "  try {",
+    "    $psi = New-Object Diagnostics.ProcessStartInfo;",
+    "    $psi.FileName = $wt; $psi.Arguments = $wtArgStr; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
+    "    $pr = [Diagnostics.Process]::Start($psi);",
+    "    if ($pr) { $ex = $pr.WaitForExit(400); if (-not $ex -or $pr.ExitCode -eq 0) { $launched = $true; Write-Output '===FP_LAUNCH_TERM=WT==='; Write-Output '===FP_LAUNCH_OK===' } }",
+    "  } catch {}",
     "}",
-  ].join(" ");
+    "if (-not $launched) {",
+    "  $sshArgStr = ($a | ForEach-Object { FpWinArg $_ }) -join ' ';",
+    "  try {",
+    "    $psi = New-Object Diagnostics.ProcessStartInfo;",
+    "    $psi.FileName = $ssh; $psi.Arguments = $sshArgStr; $psi.UseShellExecute = $true; $psi.WorkingDirectory = $sr;",
+    "    $pr = [Diagnostics.Process]::Start($psi);",
+    "    if (-not $pr) { FpBlk 'SPAWN_FAIL' }",
+    "    $ex = $pr.WaitForExit(300);",
+    "    if ($ex -and $pr.ExitCode -ne 0) { FpBlk 'SPAWN_FAIL' }",
+    "    Write-Output '===FP_LAUNCH_TERM=SSH==='; Write-Output '===FP_LAUNCH_OK===';",
+    "  } catch { FpBlk 'SPAWN_FAIL' }",
+    "}",
+    "Start-Sleep -Milliseconds 300",
+  ].join("\n");
 }
 
-const LINUX_REVEAL_SCRIPT = [
+const MAC_SSH_TERM_SCRIPT = [
+  "cd / || exit 1",
+  '_sleep1() { /bin/sleep 0.3 2>/dev/null || /bin/sleep 1 2>/dev/null || true; }',
+  '_fail() { printf "===FP_LAUNCH_BLOCKED=%s===\\n" "$1"; _sleep1; exit 0; }',
+  'if [ ! -x /usr/bin/ssh ]; then _fail "NO_SSH"; fi',
+  'if [ ! -x /usr/bin/osascript ]; then _fail "NO_TERMINAL"; fi',
+  '_app="$1"; _script="$2"; _cmd="$3"',
+  'if /usr/bin/osascript -e "$_script" "$_cmd" >/dev/null 2>&1; then',
+  '  if [ "$_app" = "iTerm" ]; then printf "===FP_LAUNCH_TERM=ITERM===\\n"; else printf "===FP_LAUNCH_TERM=TERMINAL===\\n"; fi',
+  '  printf "===FP_LAUNCH_OK===\\n"',
+  "else",
+  '  _fail "SPAWN_FAIL"',
+  "fi",
+  "_sleep1",
+].join("\n");
+
+export const LINUX_REVEAL_SCRIPT = [
   "cd / || exit 1",
   "_find_sys() {",
   "  for _d in /usr/bin /bin /usr/local/bin; do",
@@ -2010,19 +2801,144 @@ const LINUX_REVEAL_SCRIPT = [
   "  return 1",
   "}",
   '_sl_bin=$(_find_sys sleep) || _sl_bin=""',
-  '_sleep1() { [ -n "$_sl_bin" ] && "$_sl_bin" 1 || true; }',
-  '_gdbus=""',
+  '_sleep1() { [ -n "$_sl_bin" ] && { "$_sl_bin" 0.3 2>/dev/null || "$_sl_bin" 1 2>/dev/null || true; }; }',
+  '_method="$1"; _uris="$2"; _exp_root="$3"; _fallback_dir="$4"; _target_uri="${5:-$_fallback_dir}"',
+  'case "$_method" in ShowItems|ShowFolders|OpenUri) ;; *) echo "===FP_LAUNCH_BLOCKED=UNSUPPORTED_ACTION==="; _sleep1; exit 0 ;; esac',
+  '_abs_path=""',
   '_rem="${PATH:-}:"',
   'while [ -n "$_rem" ]; do',
   '  _d=${_rem%%:*}',
   '  _rem=${_rem#*:}',
-  '  case "$_d" in',
-  '    /*) if [ -f "$_d/gdbus" ] && [ -x "$_d/gdbus" ]; then _gdbus="$_d/gdbus"; break; fi ;;',
-  "  esac",
+  '  case "$_d" in /*) _abs_path="${_abs_path:+${_abs_path}:}$_d" ;; esac',
   "done",
-  'if [ -z "$_gdbus" ] && [ -f /usr/bin/gdbus ] && [ -x /usr/bin/gdbus ]; then _gdbus=/usr/bin/gdbus; fi',
-  'if [ -z "$_gdbus" ]; then echo "===FP_LAUNCH_BLOCKED=NO_FILE_MANAGER==="; _sleep1; exit 0; fi',
-  'if "$_gdbus" call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 --method org.freedesktop.FileManager1.ShowItems "$1" "" >/dev/null 2>&1; then',
+  'for _std in /usr/local/bin /usr/bin /bin; do',
+  '  case ":$_abs_path:" in *":$_std:"*) ;; *) _abs_path="${_abs_path:+${_abs_path}:}$_std" ;; esac',
+  "done",
+  'export PATH="$_abs_path"',
+  "_find_path() {",
+  '  _p="${PATH:-}:"',
+  '  while [ -n "$_p" ]; do',
+  '    _d=${_p%%:*}',
+  '    _p=${_p#*:}',
+  '    case "$_d" in /*) if [ -f "$_d/$1" ] && [ -x "$_d/$1" ]; then printf \'%s\' "$_d/$1"; return 0; fi ;; esac',
+  "  done",
+  "  return 1",
+  "}",
+  '_gio=$(_find_path gio) || _gio=""',
+  'if [ -z "$_gio" ] || [ -z "$_exp_root" ] || [ -z "$_fallback_dir" ] || [ -z "$_target_uri" ]; then echo "===FP_LAUNCH_BLOCKED=GVFS_VERIFY_FAIL==="; _sleep1; exit 0; fi',
+  'case "$_exp_root" in sftp://*) ;; *) echo "===FP_LAUNCH_BLOCKED=GVFS_VERIFY_FAIL==="; _sleep1; exit 0 ;; esac',
+  'case "$_fallback_dir" in sftp://*) ;; *) echo "===FP_LAUNCH_BLOCKED=GVFS_VERIFY_FAIL==="; _sleep1; exit 0 ;; esac',
+  'case "$_target_uri" in sftp://*) ;; *) echo "===FP_LAUNCH_BLOCKED=GVFS_VERIFY_FAIL==="; _sleep1; exit 0 ;; esac',
+  "_verify_gvfs() {",
+  '  _py3=$(_find_path python3) || _py3=""',
+  '  if [ -n "$_py3" ]; then',
+  '    "$_py3" -I - "$_gio" "$_exp_root" "$_fallback_dir" "$_target_uri" "$_method" <<\'__FP_GVFS_CHK__\'',
+  "import os, posixpath, re, subprocess, sys, time, urllib.parse",
+  "gio_bin, exp_root, fb_uri, tgt_uri, method = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]",
+  'def norm_p(p):',
+  '    s = posixpath.normpath(urllib.parse.unquote(p or "/"))',
+  '    return s if s.startswith("/") else "/" + s',
+  'def parse_sftp(u):',
+  '    p = urllib.parse.urlparse(u)',
+  '    if p.scheme != "sftp" or not p.hostname: return None',
+  '    usr = urllib.parse.unquote(p.username) if p.username else None',
+  '    return (p.hostname.lower(), usr, p.port or 22, norm_p(p.path))',
+  'def in_exp(cand, root):',
+  '    if not cand or not root: return False',
+  '    if cand[0] != root[0] or cand[1] != root[1] or cand[2] != root[2]: return False',
+  '    return cand[3] == root[3] or (root[3] == "/" and cand[3].startswith("/")) or cand[3].startswith(root[3] + "/")',
+  'def parse_gio_type(txt):',
+  '    m = re.search(r"(?im)^\\s*standard::type:\\s*([^\\r\\n]+)", txt or "")',
+  '    if not m: return None',
+  '    v = m.group(1).strip().lower()',
+  '    if v == "2" or v.startswith("directory"): return "directory"',
+  '    if v == "1" or v.startswith("regular"): return "regular"',
+  '    if v == "4" or v.startswith("symlink"): return "symlink"',
+  '    return "other"',
+  "exp = parse_sftp(exp_root)",
+  "fb = parse_sftp(fb_uri)",
+  "tgt = parse_sftp(tgt_uri)",
+  "if not in_exp(fb, exp) or not in_exp(tgt, exp): sys.exit(2)",
+  'env = dict(os.environ); env["LC_ALL"] = "C"; env["LANG"] = "C"',
+  "deadline = time.monotonic() + 3.5",
+  'try:',
+  '    rem = max(0.2, deadline - time.monotonic())',
+  '    pr = subprocess.run([gio_bin, "mount", "-li"], capture_output=True, text=True, timeout=rem, env=env)',
+  'except Exception:',
+  '    sys.exit(3)',
+  'if pr.returncode != 0: sys.exit(3)',
+  "found = False",
+  'for blk in re.split(r"(?m)^\\s*Mount\\(\\d+\\):", pr.stdout)[1:]:',
+  '    head = blk.splitlines()[0] if blk.splitlines() else ""',
+  '    rm = re.search(r"->\\s*(sftp://[^\\s\\r\\n]+)", head, re.I) or re.search(r"Mount\\s+root:\\s*(sftp://[^\\s\\r\\n]+)", blk, re.I) or re.search(r"activation_root=(sftp://[^\\s\\r\\n]+)", blk, re.I) or re.search(r"default_location=(sftp://[^\\s\\r\\n]+)", blk, re.I)',
+  '    if not rm: continue',
+  '    cand = parse_sftp(rm.group(1).strip())',
+  '    if cand and cand == exp:',
+  '        found = True',
+  '        break',
+  'if not found: sys.exit(2)',
+  'probes = [(tgt_uri, method != "OpenUri" and tgt_uri == fb_uri)]',
+  'if fb_uri != tgt_uri: probes.append((fb_uri, method != "OpenUri"))',
+  'for probe_uri, need_dir in probes:',
+  '    rem = deadline - time.monotonic()',
+  '    if rem <= 0: sys.exit(2)',
+  '    try:',
+  '        ir = subprocess.run([gio_bin, "info", "--nofollow-symlinks", "-a", "standard::type", probe_uri], capture_output=True, text=True, timeout=rem, env=env)',
+  '    except Exception:',
+  '        sys.exit(2)',
+  '    if ir.returncode != 0: sys.exit(2)',
+  '    tp = parse_gio_type(ir.stdout)',
+  '    if tp is None or tp == "symlink": sys.exit(2)',
+  '    if need_dir and tp != "directory": sys.exit(2)',
+  '    if not need_dir and tp not in ("regular", "directory"): sys.exit(2)',
+  'sys.exit(0)',
+  "__FP_GVFS_CHK__",
+  "    return $?",
+  "  fi",
+  '  _mnt_out=$(LC_ALL=C LANG=C "$_gio" mount -li 2>/dev/null) || return 3',
+  '  _en="${_exp_root%/}"',
+  '  _matched=0',
+  '  _nl="',
+  '"',
+  '  _old_ifs=$IFS; IFS=$_nl',
+  '  for _ln in $_mnt_out; do',
+  '    case "$_ln" in',
+  '      *"-> sftp://"*|*"Mount root: sftp://"*|*"activation_root=sftp://"*|*"default_location=sftp://"*)',
+  '        _u="sftp://${_ln#*sftp://}"',
+  '        _u="${_u%% *}"',
+  '        _u="${_u%/}"',
+  '        if [ "$_u" = "$_en" ]; then _matched=1; break; fi',
+  '        ;;',
+  '    esac',
+  '  done',
+  '  IFS=$_old_ifs',
+  '  if [ "$_matched" -ne 1 ]; then return 2; fi',
+  "  _chk_gio_uri() {",
+  '    _gio_info=$(LC_ALL=C LANG=C "$_gio" info --nofollow-symlinks -a standard::type "$1" 2>/dev/null) || return 2',
+  '    case "$_gio_info" in',
+  '      *"standard::type: 2"*|*"standard::type: directory"*) return 0 ;;',
+  '      *"standard::type: 1"*|*"standard::type: regular"*) [ "$2" = "dir" ] && return 2 || return 0 ;;',
+  '      *) return 2 ;;',
+  '    esac',
+  "  }",
+  '  _tgt_mode="any"; if [ "$_method" != "OpenUri" ] && [ "$_fallback_dir" = "$_target_uri" ]; then _tgt_mode="dir"; fi',
+  '  _chk_gio_uri "$_target_uri" "$_tgt_mode" || return 2',
+  '  if [ "$_fallback_dir" != "$_target_uri" ]; then',
+  '    _chk_gio_uri "$_fallback_dir" "dir" || return 2',
+  "  fi",
+  "  return 0",
+  "}",
+  "_verify_gvfs; _vrc=$?",
+  'if [ "$_vrc" -eq 3 ]; then echo "===FP_LAUNCH_BLOCKED=GVFS_VERIFY_FAIL==="; _sleep1; exit 0; fi',
+  'if [ "$_vrc" -ne 0 ]; then echo "===FP_LAUNCH_BLOCKED=GVFS_SHARE_OFFLINE==="; _sleep1; exit 0; fi',
+  'if [ "$_method" = "OpenUri" ]; then',
+  '  if "$_gio" open "$_uris" >/dev/null 2>&1; then echo "===FP_LAUNCH_OK==="; else echo "===FP_LAUNCH_BLOCKED=LAUNCH_FAIL==="; fi',
+  "  _sleep1; exit 0",
+  "fi",
+  '_gdbus=$(_find_path gdbus) || _gdbus=""',
+  'if [ -n "$_gdbus" ] && "$_gdbus" call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 --method "org.freedesktop.FileManager1.$_method" "$_uris" "" >/dev/null 2>&1; then',
+  '  echo "===FP_LAUNCH_OK==="',
+  'elif "$_gio" open "$_fallback_dir" >/dev/null 2>&1; then',
   '  echo "===FP_LAUNCH_OK==="',
   "else",
   '  echo "===FP_LAUNCH_BLOCKED=FILE_MANAGER_FAIL==="',
@@ -2064,7 +2980,7 @@ export const LINUX_SSH_TERM_SCRIPT = [
   "  return 1",
   "}",
   '_sl_bin=$(_find_sys sleep) || _sl_bin=""',
-  '_sleep1() { [ -n "$_sl_bin" ] && "$_sl_bin" 1 || true; }',
+  '_sleep1() { [ -n "$_sl_bin" ] && { "$_sl_bin" 0.3 2>/dev/null || "$_sl_bin" 1 2>/dev/null || true; }; }',
   '_fail() { printf "===FP_LAUNCH_BLOCKED=%s===\\n" "$1"; _sleep1; exit 0; }',
   '_pref="$1"; shift',
   '_ssh_bin=$(_find_abs ssh) || _ssh_bin=$(_find_sys ssh) || _fail "NO_SSH"',
@@ -2130,13 +3046,21 @@ async function writeChunkedStdinToTerminal(
   const hasTrailingGo = allLines.length > 0 && allLines[allLines.length - 1].trim() === "GO";
   const payloadLines = hasTrailingGo ? allLines.slice(0, -1) : allLines;
 
-  const sendBounded = async (chunk: string): Promise<"ok" | "timeout" | "unauthorized" | "failed"> => {
+  const checkAuth = async (): Promise<"ok" | "timeout" | "unauthorized"> => {
     const authRem = deadline - Date.now();
     if (authRem <= 0) return "timeout";
     if (authorize) {
       const okAuth = await withTimeout(authorize().catch(() => false), authRem, "timeout" as const);
       if (okAuth === "timeout") return "timeout";
       if (!okAuth) return "unauthorized";
+    }
+    return "ok";
+  };
+
+  const sendBounded = async (chunk: string, requireAuth: boolean): Promise<"ok" | "timeout" | "unauthorized" | "failed"> => {
+    if (requireAuth) {
+      const authStatus = await checkAuth();
+      if (authStatus !== "ok") return authStatus;
     }
     const writeRem = deadline - Date.now();
     if (writeRem <= 0) return "timeout";
@@ -2151,23 +3075,29 @@ async function writeChunkedStdinToTerminal(
     return writeRes;
   };
 
+  // Authorize ONCE before streaming payload batches, batch up to 2048 bytes per write (#16),
+  // and ALWAYS run a fresh authorization + deadline check immediately before sending `GO`!
+  if (payloadLines.length > 0) {
+    const initialAuth = await checkAuth();
+    if (initialAuth !== "ok") return initialAuth;
+  }
+
   let buf = "";
   for (const line of payloadLines) {
     const next = `${line}${eol}`;
-    if (buf.length > 0 && buf.length + next.length > 512) {
-      const res = await sendBounded(buf);
+    if (buf.length > 0 && buf.length + next.length > 2048) {
+      const res = await sendBounded(buf, false);
       if (res !== "ok") return res;
       buf = "";
     }
     buf += next;
   }
   if (buf.length > 0) {
-    const res = await sendBounded(buf);
+    const res = await sendBounded(buf, false);
     if (res !== "ok") return res;
   }
-  // Always revalidate authorization and remaining deadline immediately before sending `GO`!
   if (hasTrailingGo) {
-    return sendBounded(`GO${eol}`);
+    return sendBounded(`GO${eol}`, true);
   }
   return "ok";
 }
@@ -2180,7 +3110,11 @@ async function runVerifiedLaunchTerminal(
   args: string[],
   stdinInput?: string,
   authorize?: () => Promise<boolean>,
-): Promise<{ status: "ok" } | { status: "unauthorized" | "unsupported" | "blocked"; reason: string }> {
+): Promise<
+  | { status: "ok"; launchedTerm?: string }
+  | { status: "pending" }
+  | { status: "unauthorized" | "unsupported" | "blocked"; reason: string }
+> {
   const deadline = Date.now() + VERIFIED_LAUNCH_TIMEOUT_MS;
   if (authorize) {
     const rem0 = deadline - Date.now();
@@ -2217,6 +3151,8 @@ async function runVerifiedLaunchTerminal(
         reason: "Desktop terminal does not support stdin input required for verified desktop launch",
       };
     }
+    let lastSig = "";
+    let unchangedPolls = 0;
     while (true) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -2236,14 +3172,25 @@ async function runVerifiedLaunchTerminal(
             code === "NO_TERMINAL" ||
             code === "NO_SSH" ||
             code === "NO_FILE_MANAGER" ||
-            code === "FILE_MANAGER_FAIL"
+            code === "FILE_MANAGER_FAIL" ||
+            code === "LAUNCH_FAIL" ||
+            code === "UNSUPPORTED_ACTION" ||
+            code === "SPAWN_FAIL" ||
+            code === "SHELL_ERR" ||
+            code === "COMPILE_FAIL" ||
+            code === "NO_CS" ||
+            code === "NO_FS" ||
+            code === "HANDOFF_UNCONFIRMED" ||
+            code === "LAUNCH_PENDING" ||
+            code === "PORTAL_TIMEOUT" ||
+            code.startsWith("SPAWN_EXIT:")
           ) {
             return {
               status: "unsupported",
               reason:
                 code === "PATH_TOO_LONG"
                   ? "Target directory path exceeds the Windows working-directory length limit (PATH_TOO_LONG)"
-                  : `Desktop host cannot perform this action in zero-install mode (${blocked[1]})`,
+                  : `Desktop host cannot perform this action (${blocked[1]})`,
             };
           }
           return {
@@ -2252,7 +3199,11 @@ async function runVerifiedLaunchTerminal(
           };
         }
         if (compact.includes("===FP_LAUNCH_OK===")) {
-          return { status: "ok" };
+          const termMatch = /===FP_LAUNCH_TERM=([^=]+)===/i.exec(compact);
+          return { status: "ok", launchedTerm: termMatch?.[1]?.toUpperCase() };
+        }
+        if (compact.includes("===FP_LAUNCH_PENDING===")) {
+          return { status: "pending" };
         }
         if (!stdinSent && stdinInput && sender && compact.includes("===FP_LAUNCH_READY===")) {
           const writeStatus = await writeChunkedStdinToTerminal(
@@ -2272,11 +3223,22 @@ async function runVerifiedLaunchTerminal(
             return { status: "blocked", reason: "Failed writing verified launch parameters to desktop host terminal" };
           }
           stdinSent = true;
+          unchangedPolls = 0;
         }
+        const sig = `${compact.length}:${compact.slice(-128)}`;
+        if (sig !== lastSig) {
+          lastSig = sig;
+          unchangedPolls = 0;
+        } else {
+          unchangedPolls += 1;
+        }
+      } else {
+        unchangedPolls += 1;
       }
       const afterWait = deadline - Date.now();
       if (afterWait <= 0) break;
-      await delayMs(Math.min(PATH_VERIFY_POLL_MS, afterWait));
+      const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
+      await delayMs(Math.min(stepDelay, afterWait));
     }
     return { status: "blocked", reason: "Timed out waiting for daemon-side verified launch confirmation" };
   } finally {
@@ -2301,6 +3263,51 @@ interface DaemonLaunchVerifyGuard {
   expectedTargetVolGuid: string | null;
 }
 
+function parseSftpUriScope(rawUri: string): { host: string; user: string; port: string; path: string } | null {
+  const clean = sanitizeSftpUri(rawUri);
+  if (!clean) return null;
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== "sftp:" || !u.hostname) return null;
+    const decoded = decodeURIComponent(u.pathname || "/");
+    const normPath = decoded.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+    return {
+      host: u.hostname.toLowerCase(),
+      user: u.username ? decodeURIComponent(u.username) : "",
+      port: u.port || "22",
+      path: normPath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSftpUriWithinRoot(candidateUri: string, rootUri: string): { within: boolean; atRoot: boolean } {
+  const c = parseSftpUriScope(candidateUri);
+  const r = parseSftpUriScope(rootUri);
+  if (!c || !r) return { within: false, atRoot: false };
+  if (c.host !== r.host || c.user !== r.user || c.port !== r.port) {
+    return { within: false, atRoot: false };
+  }
+  if (c.path === r.path) return { within: true, atRoot: true };
+  if (r.path === "/" ? c.path.startsWith("/") : c.path.startsWith(`${r.path}/`)) {
+    return { within: true, atRoot: false };
+  }
+  return { within: false, atRoot: false };
+}
+
+function deriveParentSftpUri(rawUri: string): string | null {
+  try {
+    const parsed = new URL(rawUri);
+    const trimmed = parsed.pathname.replace(/\/+$/, "");
+    const lastSlash = trimmed.lastIndexOf("/");
+    parsed.pathname = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
+    return sanitizeSftpUri(parsed.toString());
+  } catch {
+    return null;
+  }
+}
+
 async function spawnOnLocalDaemon(
   api: ReturnType<typeof getPaseoClient>,
   state: ZeroInstallLocalState,
@@ -2308,6 +3315,7 @@ async function spawnOnLocalDaemon(
     action: DesktopExecuteRequest["action"];
     localPath: string | null;
     remoteUri: string | null;
+    remoteMountBaseUri?: string | null;
     isDirectory: boolean;
     terminalId?: string;
     verifyGuard?: DaemonLaunchVerifyGuard;
@@ -2323,6 +3331,7 @@ async function spawnOnLocalDaemon(
   },
 ): Promise<
   | { status: "launched"; targetLabel: string; detail: string }
+  | { status: "pending"; targetLabel: string; detail: string }
   | { status: "unauthorized" | "unsupported" | "blocked"; reason: string }
 > {
   if (spec.action === "open-ssh-terminal" && spec.sshTarget) {
@@ -2343,26 +3352,44 @@ async function spawnOnLocalDaemon(
           ? 'on run argv\nset cmd to item 1 of argv\ntell application "iTerm" to create window with default profile command cmd\nend run'
           : 'on run argv\nset cmd to item 1 of argv\ntell application "Terminal"\nactivate\ndo script cmd\nend tell\nend run';
       const cmdLine = built.argv.map((tok) => quotePosixSingleArg(tok)).join(" ");
-      await api.terminals.create({
-        workspaceId: state.workspaceId,
-        cwd: state.cwd,
-        name: "FilePort SSH",
-        command: "/usr/bin/osascript",
-        args: ["-e", script, cmdLine],
-      });
-      return { status: "launched", targetLabel: `${app} (SSH)`, detail: built.displayPreview };
+      const runRes = await runVerifiedLaunchTerminal(
+        api,
+        state,
+        "FilePort SSH",
+        "/bin/sh",
+        ["-c", MAC_SSH_TERM_SCRIPT, "fp-mac-ssh", app, script, cmdLine],
+        undefined,
+        spec.authorize,
+      );
+      if (runRes.status !== "ok") {
+        if (runRes.status === "pending") {
+          return { status: "pending", targetLabel: `${app} (SSH)`, detail: built.displayPreview };
+        }
+        return runRes.status === "blocked" ? { status: "unsupported", reason: runRes.reason } : runRes;
+      }
+      const acceptedApp = runRes.launchedTerm === "ITERM" ? "iTerm" : "Terminal";
+      return { status: "launched", targetLabel: `${acceptedApp} (SSH)`, detail: built.displayPreview };
     }
 
     if (state.os === "win32") {
-      const encoded = encodePowerShellEncodedCommand(buildWindowsPowerShellLaunchSsh(built.argv));
-      await api.terminals.create({
-        workspaceId: state.workspaceId,
-        cwd: state.cwd,
-        name: "FilePort SSH",
-        command: WIN_PS_EXE,
-        args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      });
-      return { status: "launched", targetLabel: "Windows Terminal (SSH)", detail: built.displayPreview };
+      const encoded = encodePowerShellEncodedCommand(buildWindowsPowerShellLaunchSsh(built.argv, spec.terminalId));
+      const runRes = await runVerifiedLaunchTerminal(
+        api,
+        state,
+        "FilePort SSH",
+        WIN_PS_EXE,
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        undefined,
+        spec.authorize,
+      );
+      if (runRes.status !== "ok") {
+        if (runRes.status === "pending") {
+          return { status: "pending", targetLabel: "Windows Terminal (SSH)", detail: built.displayPreview };
+        }
+        return runRes.status === "blocked" ? { status: "unsupported", reason: runRes.reason } : runRes;
+      }
+      const sshLabel = runRes.launchedTerm === "SSH" ? "OpenSSH (SSH)" : "Windows Terminal (SSH)";
+      return { status: "launched", targetLabel: sshLabel, detail: built.displayPreview };
     }
 
     const runRes = await runVerifiedLaunchTerminal(
@@ -2375,28 +3402,99 @@ async function spawnOnLocalDaemon(
       spec.authorize,
     );
     if (runRes.status !== "ok") {
+      if (runRes.status === "pending") {
+        return { status: "pending", targetLabel: "Terminal (SSH)", detail: built.displayPreview };
+      }
       return runRes.status === "blocked" ? { status: "unsupported", reason: runRes.reason } : runRes;
     }
     return { status: "launched", targetLabel: "Terminal (SSH)", detail: built.displayPreview };
   }
 
-  // Linux URI-only GVFS reveal (no local filesystem target path) — await explicit gdbus confirmation!
-  if (state.os === "linux" && !spec.localPath && spec.remoteUri && (spec.action === "reveal" || spec.action === "open-containing-folder")) {
+  // Linux URI-only GVFS reveal / open-containing-folder / open-default (no local filesystem target path) —
+  // verify live GVFS endpoint/export in the launcher, enforce export-root parent containment, and fall back to GIO!
+  if (
+    state.os === "linux" &&
+    !spec.localPath &&
+    spec.remoteUri &&
+    (spec.action === "reveal" || spec.action === "open-containing-folder" || spec.action === "open-default")
+  ) {
     const uri = sanitizeSftpUri(spec.remoteUri);
-    if (!uri) {
-      return { status: "unsupported", reason: "Missing Linux target path or valid SFTP URI" };
+    const baseUri = spec.remoteMountBaseUri ? sanitizeSftpUri(spec.remoteMountBaseUri) : null;
+    if (!uri || !baseUri) {
+      return { status: "blocked", reason: "Missing Linux target path or verified GVFS SFTP mount root URI" };
+    }
+    const targetScope = isSftpUriWithinRoot(uri, baseUri);
+    if (!targetScope.within) {
+      return { status: "blocked", reason: "Target SFTP URI lies outside the selected GVFS mount export root" };
+    }
+    if (spec.action === "open-default") {
+      const runRes = await runVerifiedLaunchTerminal(
+        api,
+        state,
+        "FilePort Open",
+        "/bin/sh",
+        ["-c", LINUX_REVEAL_SCRIPT, "fp", "OpenUri", uri, baseUri, uri, uri],
+        undefined,
+        spec.authorize,
+      );
+      if (runRes.status === "pending") {
+        return { status: "pending", targetLabel: "Default App", detail: uri };
+      }
+      if (runRes.status !== "ok") return runRes;
+      return { status: "launched", targetLabel: "Default App", detail: uri };
+    }
+    let dispatchUri = uri;
+    let fallbackDirUri = uri;
+    let method: "ShowItems" | "ShowFolders" = "ShowItems";
+    if (spec.action === "open-containing-folder") {
+      method = "ShowFolders";
+      if (!spec.isDirectory) {
+        const parentClean = deriveParentSftpUri(uri);
+        if (!parentClean || !isSftpUriWithinRoot(parentClean, baseUri).within) {
+          return {
+            status: "blocked",
+            reason: "Refusing to open a parent folder outside the verified GVFS mount export root",
+          };
+        }
+        dispatchUri = parentClean;
+        fallbackDirUri = parentClean;
+      }
+    } else if (targetScope.atRoot) {
+      // Target IS the GVFS export root: open verified root dir itself on directories, and NEVER open an
+      // out-of-scope parent on a file that is itself the export root!
+      if (!spec.isDirectory) {
+        return {
+          status: "blocked",
+          reason: "Refusing to reveal a file at the GVFS export root whose parent lies outside the mount",
+        };
+      }
+      method = "ShowFolders";
+      dispatchUri = uri;
+      fallbackDirUri = uri;
+    } else if (!spec.isDirectory) {
+      const parentClean = deriveParentSftpUri(uri);
+      if (!parentClean || !isSftpUriWithinRoot(parentClean, baseUri).within) {
+        return {
+          status: "blocked",
+          reason: "Refusing to reveal a file whose parent folder escapes the verified GVFS mount export root",
+        };
+      }
+      fallbackDirUri = parentClean;
     }
     const runRes = await runVerifiedLaunchTerminal(
       api,
       state,
       "FilePort Reveal",
       "/bin/sh",
-      ["-c", LINUX_REVEAL_SCRIPT, "fp", `[${JSON.stringify(uri)}]`],
+      ["-c", LINUX_REVEAL_SCRIPT, "fp", method, `[${JSON.stringify(dispatchUri)}]`, baseUri, fallbackDirUri, dispatchUri],
       undefined,
       spec.authorize,
     );
+    if (runRes.status === "pending") {
+      return { status: "pending", targetLabel: "Files", detail: dispatchUri };
+    }
     if (runRes.status !== "ok") return runRes;
-    return { status: "launched", targetLabel: "Files", detail: uri };
+    return { status: "launched", targetLabel: "Files", detail: dispatchUri };
   }
 
   if (!spec.localPath || !spec.verifyGuard) {
@@ -2440,6 +3538,9 @@ async function spawnOnLocalDaemon(
       launchCmd.stdinInput,
       spec.authorize,
     );
+    if (runRes.status === "pending") {
+      return { status: "pending", targetLabel: "File Explorer", detail: winPath };
+    }
     if (runRes.status !== "ok") return runRes;
     if (spec.action === "reveal" || spec.action === "open-containing-folder") {
       return { status: "launched", targetLabel: "File Explorer", detail: winPath };
@@ -2447,7 +3548,15 @@ async function spawnOnLocalDaemon(
     if (spec.action === "open-default") {
       return { status: "launched", targetLabel: "Default App", detail: winPath };
     }
-    return { status: "launched", targetLabel: "PowerShell", detail: winDir };
+    const winTermLabel =
+      runRes.launchedTerm === "WT"
+        ? "Windows Terminal"
+        : runRes.launchedTerm === "PS"
+          ? "PowerShell"
+          : spec.terminalId === "powershell"
+            ? "PowerShell"
+            : "Windows Terminal";
+    return { status: "launched", targetLabel: winTermLabel, detail: winDir };
   }
 
   // macOS or Linux daemon-side verified launch (object-backed handoff + mount identity verified against open object!)
@@ -2487,9 +3596,21 @@ async function spawnOnLocalDaemon(
     undefined,
     spec.authorize,
   );
-  if (runRes.status !== "ok") return runRes;
-
   const targetDir = spec.isDirectory ? spec.localPath : dirnameForFlavor(spec.localPath, "posix");
+  if (runRes.status === "pending") {
+    const pendingLabel =
+      spec.action === "open-default"
+        ? "Default App"
+        : osKind === "darwin"
+          ? "Finder"
+          : "Files";
+    return {
+      status: "pending",
+      targetLabel: pendingLabel,
+      detail: spec.action === "open-containing-folder" ? targetDir : spec.localPath,
+    };
+  }
+  if (runRes.status !== "ok") return runRes;
   if (osKind === "darwin") {
     if (spec.action === "reveal" || spec.action === "open-containing-folder") {
       return { status: "launched", targetLabel: "Finder", detail: spec.localPath };
@@ -2696,632 +3817,6 @@ export function buildWindowsCanonicalVerifyPlan(
   return stdinCmd.cmdLength <= maxCmdChars ? [stdinCmd] : null;
 }
 
-function slicePosixMountpointBatch(items: readonly string[]): string[] {
-  const batch: string[] = [];
-  let bytes = 0;
-  for (const item of items) {
-    const nextBytes = item.length + 1;
-    if (batch.length > 0 && (batch.length >= MAX_POSIX_VERIFY_BATCH_COUNT || bytes + nextBytes > MAX_POSIX_VERIFY_BATCH_BYTES)) {
-      break;
-    }
-    batch.push(item);
-    bytes += nextBytes;
-  }
-  return batch;
-}
-
-function decodeUtf8Base64Safe(b64: string, maxRawBytes = 512 * 1024): string | null {
-  if (!b64) return "";
-  try {
-    return decodeUtf8Bytes(decodeBase64(b64, maxRawBytes));
-  } catch {
-    return null;
-  }
-}
-
-function parseLiveMountSnapshotFromVerifyTokens(tokens: {
-  mo: string | null;
-  mt: string | null;
-  mtok: string | null;
-  mg: string | null;
-  mv: string | null;
-  mvok: string | null;
-  ms: string | null;
-  mn: string | null;
-}): {
-  mounts: DiscoveredMount[];
-  allMountTopology: LocalOsTopologyEntry[];
-  windowsShareTargets: Map<string, string>;
-  topologyScanStatus: LocalTopologyScanStatus;
-  topologyScanError: string | null;
-} | null {
-  if (tokens.mo === "win32") {
-    if (tokens.ms === null && tokens.mn === null) return null;
-    const merged = new Map<string, DiscoveredMount>();
-    for (const m of parseWindowsSmbMappingsJson(tokens.ms ?? "")) {
-      if (m.localMountpoint) merged.set(m.localMountpoint.toLowerCase(), m);
-    }
-    for (const m of parseWindowsNetUseOutput(tokens.mn ?? "")) {
-      if (m.localMountpoint && !merged.has(m.localMountpoint.toLowerCase())) {
-        merged.set(m.localMountpoint.toLowerCase(), m);
-      }
-    }
-    const topoOk = tokens.mvok === "1";
-    return {
-      mounts: [...merged.values()],
-      allMountTopology: topoOk ? parseWindowsMountVolOutput(tokens.mv ?? "") : [],
-      windowsShareTargets: extractWindowsShareTargets(tokens.ms ?? "", tokens.mn ?? ""),
-      topologyScanStatus: topoOk ? "ok" : "failed",
-      topologyScanError: topoOk ? null : "Windows mountvol topology scan failed; refusing mount-backed launch",
-    };
-  }
-  if (tokens.mo === "darwin") {
-    if (tokens.mtok !== "1" || tokens.mt === null) {
-      return {
-        mounts: [],
-        allMountTopology: [],
-        windowsShareTargets: new Map<string, string>(),
-        topologyScanStatus: "failed",
-        topologyScanError: "macOS mount topology scan failed; refusing mount-backed launch",
-      };
-    }
-    return {
-      mounts: parseDarwinMountOutput(tokens.mt),
-      allMountTopology: parseAllDarwinMountpoints(tokens.mt),
-      windowsShareTargets: new Map<string, string>(),
-      topologyScanStatus: "ok",
-      topologyScanError: null,
-    };
-  }
-  if (tokens.mo === "linux") {
-    if (tokens.mtok !== "1" || tokens.mt === null) {
-      return {
-        mounts: [],
-        allMountTopology: [],
-        windowsShareTargets: new Map<string, string>(),
-        topologyScanStatus: "failed",
-        topologyScanError: "Linux mountinfo topology scan failed; refusing mount-backed launch",
-      };
-    }
-    const mounts: DiscoveredMount[] = [...parseLinuxMountInfo(tokens.mt)];
-    const allMountTopology = parseAllLinuxMountpoints(tokens.mt);
-    const gvfsDirs = (tokens.mv ?? "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("/"));
-    if (tokens.mg) {
-      mounts.push(
-        ...parseGioMountList(tokens.mg, (hints) => {
-          const attrs = [`host=${hints.host}`];
-          if (hints.port) attrs.push(`port=${hints.port}`);
-          if (hints.user) attrs.push(`user=${hints.user}`);
-          const suffix = `/sftp:${attrs.join(",")}`;
-          const fuseBase = gvfsDirs.find((dir) => dir.endsWith(suffix)) ?? null;
-          if (!fuseBase) return null;
-          const cleanPrefix = hints.remotePrefix.replace(/\/+$/, "");
-          return cleanPrefix && cleanPrefix !== "/" ? `${fuseBase}${cleanPrefix}` : fuseBase;
-        }),
-      );
-    }
-    return {
-      mounts,
-      allMountTopology,
-      windowsShareTargets: new Map<string, string>(),
-      topologyScanStatus: "ok",
-      topologyScanError: null,
-    };
-  }
-  return null;
-}
-
-function doesCanonicalUncMatchWindowsMount(uncPath: string, mount: DiscoveredMount): boolean {
-  const normalized = uncPath.replaceAll("/", "\\");
-  if (!normalized.startsWith("\\\\")) return true;
-  const parsed = parseSshfsWinUnc(normalized);
-  if ((mount.protocol === "smb" || mount.protocol === "sshfs") && parsed.protocol !== mount.protocol) {
-    return false;
-  }
-  if (mount.remoteHost && parsed.remoteHost?.toLowerCase() !== mount.remoteHost.toLowerCase()) {
-    return false;
-  }
-  if (mount.protocol === "sshfs") {
-    if (mount.remoteUser && parsed.remoteUser?.toLowerCase() !== mount.remoteUser.toLowerCase()) {
-      return false;
-    }
-    if (mount.remotePort && parsed.remotePort !== mount.remotePort) {
-      return false;
-    }
-  }
-  if (mount.remotePrefix) {
-    const expPrefix = normalizePrefixPath(mount.remotePrefix, "posix").toLowerCase();
-    const gotPrefix = parsed.remotePrefix ? normalizePrefixPath(parsed.remotePrefix, "posix").toLowerCase() : "";
-    if (!gotPrefix) return false;
-    if (expPrefix !== "/" && gotPrefix !== expPrefix && !gotPrefix.startsWith(`${expPrefix}/`)) {
-      return false;
-    }
-  } else if (mount.protocol === "sshfs" && mount.mountRoot && mount.mountRoot !== "/") {
-    const expSub = normalizePrefixPath(mount.mountRoot, "posix").toLowerCase();
-    const gotSub = parsed.homeSubpath ? normalizePrefixPath(parsed.homeSubpath, "posix").toLowerCase() : "";
-    if (!gotSub || (gotSub !== expSub && !gotSub.startsWith(`${expSub}/`))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function lookupCanonicalEntry(map: ReadonlyMap<string, string>, mp: string, flavor: PlatformFlavor): string | undefined {
-  return map.get(mp) ?? (flavor === "win32" ? map.get(mp.replaceAll("/", "\\")) : undefined);
-}
-
-function hasCanonicalKey(set: ReadonlySet<string>, mp: string, flavor: PlatformFlavor): boolean {
-  return set.has(mp) || (flavor === "win32" && set.has(mp.replaceAll("/", "\\")));
-}
-
-function lookupUnresolvedAncestor(
-  map: ReadonlyMap<string, string | null>,
-  mp: string,
-  flavor: PlatformFlavor,
-): { found: boolean; ancestor: string | null } {
-  if (map.has(mp)) return { found: true, ancestor: map.get(mp) ?? null };
-  if (flavor === "win32") {
-    const winKey = mp.replaceAll("/", "\\");
-    if (map.has(winKey)) return { found: true, ancestor: map.get(winKey) ?? null };
-  }
-  return { found: false, ancestor: null };
-}
-
-function ingestVerifyMountpointTokens(
-  payload: string,
-  canonicalMap: Map<string, string>,
-  symlinkedMountpoints: Set<string>,
-  unresolvedAncestorMap: Map<string, string | null>,
-): void {
-  for (const token of payload.split("|")) {
-    if (token.startsWith("X=")) {
-      const decodedX = decodeUtf8Base64Safe(token.slice(2));
-      if (decodedX) symlinkedMountpoints.add(decodedX);
-    } else if (token.startsWith("E=")) {
-      const pair = token.slice(2);
-      const colon = pair.indexOf(":");
-      if (colon > 0) {
-        const orig = decodeUtf8Base64Safe(pair.slice(0, colon));
-        const real = decodeUtf8Base64Safe(pair.slice(colon + 1));
-        if (orig && real) {
-          canonicalMap.set(orig, real);
-        }
-      }
-    } else if (token.startsWith("U=")) {
-      const pair = token.slice(2);
-      const colon = pair.indexOf(":");
-      if (colon > 0) {
-        const orig = decodeUtf8Base64Safe(pair.slice(0, colon));
-        const anc = decodeUtf8Base64Safe(pair.slice(colon + 1));
-        if (orig) {
-          unresolvedAncestorMap.set(orig, anc && anc.length > 0 ? anc : null);
-        }
-      } else {
-        const orig = decodeUtf8Base64Safe(pair);
-        if (orig) unresolvedAncestorMap.set(orig, null);
-      }
-    }
-  }
-}
-
-async function runVerifyTerminalCapture(
-  api: ReturnType<typeof getPaseoClient>,
-  state: ZeroInstallLocalState,
-  command: string,
-  args: string[],
-  startMarker: string,
-  endMarker: string,
-  deadline: number,
-  stdinInput?: string,
-  authorize?: () => Promise<boolean>,
-): Promise<
-  | { status: "ok"; payload: string }
-  | { status: "missing" | "mount_symlink" | "unauthorized" | "failed"; reason: string }
-> {
-  if (authorize) {
-    const rem0 = deadline - Date.now();
-    if (rem0 <= 0) return { status: "failed", reason: "Timed out verifying canonical target path on desktop host" };
-    const auth0 = await withTimeout(authorize().catch(() => false), rem0, "timeout" as const);
-    if (auth0 === "timeout") return { status: "failed", reason: "Timed out checking desktop authorization" };
-    if (!auth0) return { status: "unauthorized", reason: "Desktop host authorization is no longer valid" };
-  }
-  const createRem = deadline - Date.now();
-  if (createRem <= 0) {
-    return { status: "failed", reason: "Timed out verifying canonical target path on desktop host" };
-  }
-  const handle = await createBoundedTerminal(
-    api,
-    {
-      workspaceId: state.workspaceId,
-      cwd: state.cwd,
-      name: "FilePort Verify",
-      command,
-      args,
-      size: { rows: 256, cols: 512 },
-    },
-    createRem,
-  );
-  if (!handle) {
-    return { status: "failed", reason: "Failed to verify canonical target path on desktop host" };
-  }
-  try {
-    let stdinSent = !stdinInput;
-    const sender = stdinInput ? resolveTerminalSender(handle) : null;
-    if (stdinInput && !sender) {
-      return {
-        status: "failed",
-        reason: "Desktop terminal does not support stdin input for oversized verification paths",
-      };
-    }
-    while (true) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      const cap = await withTimeout(
-        handle.capture({ stripAnsi: true }).catch(() => null),
-        remaining,
-        null,
-      );
-      if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
-        const compact = cap.lines.join("").replace(/\s+/g, "");
-        if (compact.includes("===FP_MOUNT_SYMLINK===")) {
-          return {
-            status: "mount_symlink",
-            reason: "Expected mountpoint leaf is a symbolic link or junction; refusing launch",
-          };
-        }
-        if (compact.includes("===FP_PATH_MISSING===")) {
-          return { status: "missing", reason: "missing" };
-        }
-        const errMatch = /===FP_VERIFY_ERR=([^=]+)===/i.exec(compact);
-        if (errMatch) {
-          return {
-            status: "failed",
-            reason: `Canonical path verification failed on desktop host (${errMatch[1]})`,
-          };
-        }
-        const sIdx = compact.indexOf(startMarker);
-        const eIdx = sIdx >= 0 ? compact.indexOf(endMarker, sIdx + startMarker.length) : -1;
-        if (sIdx >= 0 && eIdx > sIdx) {
-          return { status: "ok", payload: compact.slice(sIdx + startMarker.length, eIdx) };
-        }
-        if (!stdinSent && stdinInput && sender && compact.includes("===FP_VERIFY_READY===")) {
-          const writeStatus = await writeChunkedStdinToTerminal(
-            sender,
-            stdinInput,
-            state.os === "win32",
-            deadline,
-            authorize,
-          );
-          if (writeStatus === "unauthorized") {
-            return { status: "unauthorized", reason: "Desktop host authorization revoked before verification dispatch" };
-          }
-          if (writeStatus === "timeout") {
-            return { status: "failed", reason: "Timed out sending verification parameters to desktop host" };
-          }
-          if (writeStatus === "failed") {
-            return { status: "failed", reason: "Failed writing verification parameters to desktop host terminal" };
-          }
-          stdinSent = true;
-        }
-      }
-      const afterWait = deadline - Date.now();
-      if (afterWait <= 0) break;
-      await delayMs(Math.min(PATH_VERIFY_POLL_MS, afterWait));
-    }
-    return { status: "failed", reason: "Timed out verifying canonical target path on desktop host" };
-  } finally {
-    await withTimeout(handle.kill().catch(() => undefined), PROBE_KILL_TIMEOUT_MS, undefined);
-  }
-}
-
-async function verifyAndResolveLaunchTargetOnDaemon(
-  api: ReturnType<typeof getPaseoClient>,
-  state: ZeroInstallLocalState,
-  input: {
-    targetPath: string;
-    prefixPath: string;
-    mountpointPath: string | null;
-    candidateMountpoints: readonly string[];
-    authorize?: () => Promise<boolean>;
-  },
-): Promise<CanonicalTargetVerifyResult> {
-  if (input.authorize && !(await input.authorize())) {
-    return { status: "unauthorized", reason: "Desktop host authorization is no longer valid" };
-  }
-  const allInitialCandidates = [...new Set(input.candidateMountpoints.filter((m) => Boolean(m && m.length > 0)))];
-
-  let canonicalTarget: string | null = null;
-  let canonicalPrefix: string | null = null;
-  let canonicalMountpoint: string | null = null;
-  let canonicalTargetDev: string | null = null;
-  let canonicalTargetVolSerial: number | null = null;
-  let canonicalTargetVolGuid: string | null = null;
-  let mo: string | null = null;
-  let mt: string | null = null;
-  let mtok: string | null = null;
-  let mg: string | null = null;
-  let mv: string | null = null;
-  let mvok: string | null = null;
-  let ms: string | null = null;
-  let mn: string | null = null;
-
-  const canonicalMap = new Map<string, string>();
-  const symlinkedMountpoints = new Set<string>();
-  const unresolvedAncestorMap = new Map<string, string | null>();
-  const sentInitialSet = new Set<string>();
-
-  const parseVolToken = (b64Val: string) => {
-    const decoded = decodeUtf8Base64Safe(b64Val);
-    if (!decoded) return;
-    const sep = decoded.indexOf("|");
-    const rawSerial = (sep >= 0 ? decoded.slice(0, sep) : decoded).trim();
-    const rawGuid = (sep >= 0 ? decoded.slice(sep + 1) : "").trim();
-    if (/^\d+$/.test(rawSerial)) {
-      const parsedNum = Number(rawSerial);
-      if (Number.isSafeInteger(parsedNum) && parsedNum > 0) {
-        canonicalTargetVolSerial = parsedNum;
-      }
-    }
-    if (rawGuid.startsWith("\\\\?\\Volume{")) {
-      canonicalTargetVolGuid = rawGuid;
-    }
-  };
-
-  const ingestPrimaryTokens = (payload: string) => {
-    ingestVerifyMountpointTokens(payload, canonicalMap, symlinkedMountpoints, unresolvedAncestorMap);
-    for (const token of payload.split("|")) {
-      if (token.startsWith("T=")) {
-        canonicalTarget = decodeUtf8Base64Safe(token.slice(2));
-      } else if (token.startsWith("P=")) {
-        canonicalPrefix = decodeUtf8Base64Safe(token.slice(2));
-      } else if (token.startsWith("M=")) {
-        const decodedM = decodeUtf8Base64Safe(token.slice(2));
-        canonicalMountpoint = decodedM && decodedM.length > 0 ? decodedM : null;
-      } else if (token.startsWith("TD=")) {
-        const rawDev = token.slice(3).trim();
-        if (/^\d+$/.test(rawDev)) canonicalTargetDev = rawDev;
-      } else if (token.startsWith("VI=")) {
-        parseVolToken(token.slice(3));
-      } else if (token.startsWith("MO=")) {
-        mo = token.slice(3).trim().toLowerCase() || null;
-      } else if (token.startsWith("MTOK=")) {
-        mtok = token.slice(5).trim() || null;
-      } else if (token.startsWith("MT=")) {
-        mt = decodeUtf8Base64Safe(token.slice(3), 512 * 1024);
-      } else if (token.startsWith("MG=")) {
-        mg = decodeUtf8Base64Safe(token.slice(3), 512 * 1024);
-      } else if (token.startsWith("MVOK=")) {
-        mvok = token.slice(5).trim() || null;
-      } else if (token.startsWith("MV=")) {
-        mv = decodeUtf8Base64Safe(token.slice(3), 512 * 1024);
-      } else if (token.startsWith("MS=")) {
-        ms = decodeUtf8Base64Safe(token.slice(3), 512 * 1024);
-      } else if (token.startsWith("MN=")) {
-        mn = decodeUtf8Base64Safe(token.slice(3), 512 * 1024);
-      }
-    }
-  };
-
-  if (state.os === "win32") {
-    const plan = buildWindowsCanonicalVerifyPlan({
-      targetPath: input.targetPath,
-      prefixPath: input.prefixPath,
-      mountpointPath: input.mountpointPath,
-      candidateMountpoints: allInitialCandidates,
-    });
-    if (!plan || plan.length === 0) {
-      return {
-        status: "failed",
-        reason: "Verification command exceeds Windows command-line length limit",
-      };
-    }
-    for (const step of plan) {
-      if (input.authorize && !(await input.authorize())) {
-        return { status: "unauthorized", reason: "Desktop host authorization is no longer valid" };
-      }
-      const markers =
-        step.phase === "snapshot"
-          ? { start: "===FP_VERIFY_SNAP_OK===", end: "===FP_VERIFY_SNAP_END===" }
-          : step.phase === "path"
-            ? { start: "===FP_VERIFY_PATH_OK===", end: "===FP_VERIFY_PATH_END===" }
-            : step.phase === "batch" || step.phase === "stdin_batch"
-              ? { start: "===FP_VERIFY_BATCH_OK===", end: "===FP_VERIFY_BATCH_END===" }
-              : { start: "===FP_VERIFY_OK===", end: "===FP_VERIFY_END===" };
-      const res = await runVerifyTerminalCapture(
-        api,
-        state,
-        step.command,
-        step.args,
-        markers.start,
-        markers.end,
-        Date.now() + PATH_VERIFY_TIMEOUT_MS,
-        step.stdinInput,
-        input.authorize,
-      );
-      if (res.status === "missing") {
-        return { status: "missing", reason: input.prefixPath };
-      }
-      if (res.status !== "ok") {
-        return res;
-      }
-      if (step.phase === "path") {
-        const toks = res.payload.split("|");
-        const rTok = toks.find((tok) => tok.startsWith("R="));
-        const viTok = toks.find((tok) => tok.startsWith("VI="));
-        const decoded = rTok ? decodeUtf8Base64Safe(rTok.slice(2)) : null;
-        if (step.role === "target") {
-          canonicalTarget = decoded;
-          if (viTok) parseVolToken(viTok.slice(3));
-        } else if (step.role === "prefix") {
-          canonicalPrefix = decoded;
-        } else if (step.role === "mountpoint") {
-          canonicalMountpoint = decoded && decoded.length > 0 ? decoded : null;
-        }
-      } else if (step.phase === "batch" || step.phase === "stdin_batch") {
-        ingestVerifyMountpointTokens(res.payload, canonicalMap, symlinkedMountpoints, unresolvedAncestorMap);
-      } else {
-        ingestPrimaryTokens(res.payload);
-      }
-      for (const mp of step.mountpoints) sentInitialSet.add(mp);
-    }
-  } else {
-    const firstBatch = slicePosixMountpointBatch(allInitialCandidates);
-    const phase1Res = await runVerifyTerminalCapture(
-      api,
-      state,
-      "/bin/sh",
-      [
-        "-c",
-        POSIX_CANONICAL_VERIFY_SCRIPT,
-        "fp",
-        input.targetPath,
-        input.prefixPath,
-        input.mountpointPath ?? "",
-        ...firstBatch,
-      ],
-      "===FP_VERIFY_OK===",
-      "===FP_VERIFY_END===",
-      Date.now() + PATH_VERIFY_TIMEOUT_MS,
-      undefined,
-      input.authorize,
-    );
-    if (phase1Res.status === "missing") {
-      return { status: "missing", reason: input.prefixPath };
-    }
-    if (phase1Res.status !== "ok") {
-      return phase1Res;
-    }
-    ingestPrimaryTokens(phase1Res.payload);
-    for (const mp of firstBatch) sentInitialSet.add(mp);
-  }
-
-  if (
-    !canonicalTarget ||
-    !canonicalPrefix ||
-    !isAbsolutePathForFlavor(canonicalTarget, state.pathFlavor) ||
-    !isAbsolutePathForFlavor(canonicalPrefix, state.pathFlavor) ||
-    (input.mountpointPath &&
-      (canonicalMountpoint === null || !isAbsolutePathForFlavor(canonicalMountpoint, state.pathFlavor)))
-  ) {
-    return {
-      status: "failed",
-      reason: "Desktop host returned malformed canonical path verification payload",
-    };
-  }
-
-  if (input.mountpointPath && canonicalMountpoint) {
-    canonicalMap.set(input.mountpointPath, canonicalMountpoint);
-    if (state.pathFlavor === "win32") {
-      canonicalMap.set(input.mountpointPath.replaceAll("/", "\\"), canonicalMountpoint);
-    }
-  }
-
-  const parsedLive = parseLiveMountSnapshotFromVerifyTokens({ mo, mt, mtok, mg, mv, mvok, ms, mn });
-
-  // Collect ALL remaining mountpoints (beyond initial batches + any newly discovered in live verifier mount table)
-  // so NO mountpoint beyond any fixed cutoff is ever skipped!
-  const remainingSet = new Set<string>();
-  const enqueueIfMissing = (mp: string | null | undefined) => {
-    if (!mp || mp.length === 0) return;
-    if (
-      lookupCanonicalEntry(canonicalMap, mp, state.pathFlavor) !== undefined ||
-      hasCanonicalKey(symlinkedMountpoints, mp, state.pathFlavor) ||
-      lookupUnresolvedAncestor(unresolvedAncestorMap, mp, state.pathFlavor).found
-    ) {
-      return;
-    }
-    remainingSet.add(mp);
-  };
-  for (const mp of allInitialCandidates) {
-    if (!sentInitialSet.has(mp)) enqueueIfMissing(mp);
-  }
-  if (parsedLive) {
-    for (const mnt of parsedLive.mounts) enqueueIfMissing(mnt.localMountpoint);
-    for (const entry of parsedLive.allMountTopology) enqueueIfMissing(entry.mountpoint);
-  }
-
-  const remainingList = [...remainingSet];
-  let remIdx = 0;
-  while (remIdx < remainingList.length) {
-    if (input.authorize && !(await input.authorize())) {
-      return { status: "unauthorized", reason: "Desktop host authorization is no longer valid" };
-    }
-    const sliceSource = remainingList.slice(remIdx);
-    let batchCmd: string;
-    let batchArgs: string[];
-    let batchCount: number;
-    let batchStdin: string | undefined;
-    if (state.os === "win32") {
-      const fitted = takeMaxFittingWindowsSlice(
-        sliceSource,
-        (slice) => buildWindowsVerifyBatchScript(slice),
-        MAX_WIN_VERIFY_CMDLINE_CHARS,
-      );
-      if (fitted && fitted.count > 0) {
-        batchCmd = WIN_PS_EXE;
-        batchArgs = ["-NoProfile", "-NonInteractive", "-EncodedCommand", fitted.encoded];
-        batchCount = fitted.count;
-      } else {
-        const stdinBatch = buildWindowsFixedSizeStdinBatchCommand(sliceSource);
-        batchCmd = stdinBatch.command;
-        batchArgs = stdinBatch.args;
-        batchCount = sliceSource.length;
-        batchStdin = stdinBatch.stdinInput;
-      }
-    } else {
-      const batch = slicePosixMountpointBatch(sliceSource);
-      batchCmd = "/bin/sh";
-      batchArgs = ["-c", POSIX_CANONICAL_VERIFY_BATCH_SCRIPT, "fp-batch", ...batch];
-      batchCount = batch.length;
-    }
-
-    const batchRes = await runVerifyTerminalCapture(
-      api,
-      state,
-      batchCmd,
-      batchArgs,
-      "===FP_VERIFY_BATCH_OK===",
-      "===FP_VERIFY_BATCH_END===",
-      Date.now() + PATH_VERIFY_TIMEOUT_MS,
-      batchStdin,
-      input.authorize,
-    );
-    if (batchRes.status === "unauthorized") {
-      return batchRes;
-    }
-    if (batchRes.status !== "ok") {
-      return {
-        status: "failed",
-        reason: batchRes.reason || "Failed to canonicalize remaining desktop mountpoints",
-      };
-    }
-    ingestVerifyMountpointTokens(batchRes.payload, canonicalMap, symlinkedMountpoints, unresolvedAncestorMap);
-    remIdx += batchCount;
-  }
-
-  return {
-    status: "ok",
-    canonicalTarget,
-    canonicalPrefix,
-    canonicalMountpoint,
-    canonicalTargetDev,
-    canonicalTargetVolSerial,
-    canonicalTargetVolGuid,
-    canonicalMap,
-    symlinkedMountpoints,
-    unresolvedAncestorMap,
-    liveMounts: parsedLive?.mounts ?? null,
-    liveTopology: parsedLive?.allMountTopology ?? null,
-    liveWindowsShareTargets: parsedLive?.windowsShareTargets ?? null,
-    liveTopologyScanStatus: parsedLive?.topologyScanStatus ?? "failed",
-    liveTopologyScanError: parsedLive?.topologyScanError ?? "Desktop host verifier did not report live OS mount topology",
-    hasLiveMountSnapshot: parsedLive !== null,
-  };
-}
-
 function normalizeLocalPathForMountCheck(rawPath: string, flavor: PlatformFlavor): string | null {
   if (!rawPath) return null;
   if (flavor === "win32") {
@@ -3428,7 +3923,7 @@ function verifyEffectiveMountForTarget(input: {
         reason: "Multiple mounts occupy the same mountpoint; ambiguous overmount rejected",
       };
     }
-    if (winner.mount.mountId !== input.expectedMountId) {
+    if (!doesDiscoveredMountMatchIdentity(winner.mount, input.expectedMountId)) {
       return {
         ok: false,
         reason: "Target path is covered by a different or nested filesystem mount than expected",
@@ -3553,7 +4048,10 @@ function verifyEffectiveMountForTarget(input: {
 
 function createZeroInstallBridge(
   state: Omit<ZeroInstallLocalState, "autoBridge" | "explicitBridge">,
-  refreshProbe: (authorize?: () => Promise<boolean>) => Promise<boolean>,
+  refreshProbe: (
+    authorize?: () => Promise<boolean>,
+    options?: { force?: boolean; minFreshMs?: number },
+  ) => Promise<boolean>,
 ): ZeroInstallLocalState {
   const fullState = state as ZeroInstallLocalState;
 
@@ -3641,18 +4139,12 @@ function createZeroInstallBridge(
     const candidateHosts = expandCandidateSshHosts(mountSeedHosts, fullState.sshAliases);
     const mountHostMatches = (mountHost: string | null): boolean => hasHostInSet(candidateHosts, mountHost);
 
-    const isLinuxUriOnlyRevealAction =
-      fullState.os === "linux" && (req.action === "reveal" || req.action === "open-containing-folder");
-
     // 1. Check desktop-scoped client-saved custom mappings (`local-mappings:v1`) first (0ms in-memory).
     //    Auto-generated mappings (`map-auto-*`) are revalidated against live mounts (BOTH mountIdentity AND mountpoint)
     //    and current endpoints so remounted shares or endpoint replacement never open stale destinations!
-    //    On zero-install Linux Reveal, skip local filesystem mappings so URI-only GVFS mounts can still resolve.
-    const mappings = isLinuxUriOnlyRevealAction
-      ? []
-      : readClientMappingsForDesktop(fullState.localServerId).mappings.filter(
-          (m) => m.enabled && m.remoteHostId === remoteHostId,
-        );
+    const mappings = readClientMappingsForDesktop(fullState.localServerId).mappings.filter(
+      (m) => m.enabled && m.remoteHostId === remoteHostId,
+    );
     const hintHostSet = parsedHint ? expandCandidateSshHosts([parsedHint.host], fullState.sshAliases) : null;
     const matchedMappings: Array<{ mapping: MountMapping; localPath: string; depth: number }> = [];
     for (const mapping of mappings) {
@@ -3707,7 +4199,7 @@ function createZeroInstallBridge(
           if (!mnt.localMountpoint || normalizeLocalPrefixKey(mnt.localMountpoint) !== normLocal) {
             return false;
           }
-          return mapping.mountIdentity ? mnt.mountId === mapping.mountIdentity : true;
+          return mapping.mountIdentity ? doesDiscoveredMountMatchIdentity(mnt, mapping.mountIdentity) : true;
         });
         if (
           !liveMount ||
@@ -3875,9 +4367,8 @@ function createZeroInstallBridge(
     }> = [];
 
     if (candidateHosts.size > 0) {
-      const requiresLocalFsMount = req.action === "open-native-terminal" || req.action === "open-default";
+      const requiresLocalFsMount = req.action === "open-native-terminal";
       for (const mount of fullState.mounts) {
-        if (isLinuxUriOnlyRevealAction && (mount.localMountpoint || !mount.remoteUri)) continue;
         if (
           requiresLocalFsMount &&
           (!mount.localMountpoint || (req.action === "open-native-terminal" && !mount.supportsPosixCwd))
@@ -4054,13 +4545,16 @@ function createZeroInstallBridge(
           throw new Error("Desktop host GUI session is no longer active");
         }
         if (forceRefresh || Date.now() - fullState.scannedAtMs >= PROBE_TTL_MS) {
-          const refreshedOk = await refreshProbe(authorizeOp).catch(() => false);
+          const refreshedOk = await refreshProbe(authorizeOp, {
+            force: forceRefresh,
+            minFreshMs: forceRefresh ? undefined : PROBE_TTL_MS,
+          }).catch(() => false);
           if (!refreshedOk || !(await authorizeOp())) {
             syncZeroInstallBridgeSnapshots(fullState);
             throw new Error("Desktop mount discovery refresh failed");
           }
         } else if (Date.now() - fullState.scannedAtMs >= PROBE_STALE_REFRESH_MS) {
-          void refreshProbe(authorizeOp).catch(() => {});
+          void refreshProbe(authorizeOp, { force: false, minFreshMs: PROBE_STALE_REFRESH_MS }).catch(() => {});
         }
         syncZeroInstallBridgeSnapshots(fullState);
         return {
@@ -4090,6 +4584,7 @@ function createZeroInstallBridge(
           isStillValid?: () => boolean;
           authorize?: () => Promise<boolean>;
           replaceMappingIds?: readonly string[];
+          originTag?: string;
         },
       ) {
         if (!(await checkOperationAuthorized(options?.authorize))) {
@@ -4105,6 +4600,7 @@ function createZeroInstallBridge(
           true,
           fullState.localServerId,
           options?.replaceMappingIds,
+          options?.originTag,
         );
       },
       async removeMapping(
@@ -4114,6 +4610,7 @@ function createZeroInstallBridge(
           isStillValid?: () => boolean;
           authorize?: () => Promise<boolean>;
           suppressAutoMount?: boolean;
+          originTag?: string;
         },
       ) {
         if (!(await checkOperationAuthorized(options?.authorize))) {
@@ -4128,6 +4625,7 @@ function createZeroInstallBridge(
           mappingId,
           fullState.localServerId,
           options?.suppressAutoMount !== false,
+          options?.originTag,
         );
       },
       async executeDesktop(req: DesktopExecuteRequest): Promise<DesktopExecuteResult> {
@@ -4144,19 +4642,24 @@ function createZeroInstallBridge(
         if (!(await authorizeOp())) {
           return unavailableGui();
         }
-        // For local/mount actions, ALWAYS refresh live mount observations before launch so a remapped drive
-        // cannot match a cached mount snapshot; for SSH actions, refresh once probe TTL expires.
-        const needsFreshMountCheck = req.action !== "open-ssh-terminal";
-        if (needsFreshMountCheck || Date.now() - fullState.scannedAtMs >= PROBE_TTL_MS) {
-          const refreshedOk = await refreshProbe(authorizeOp).catch(() => false);
+        // Fast single-pass reuse: avoid spawning a separate `FilePort Probe` when cached mount state is
+        // fresh (`< EXECUTE_PROBE_FRESH_MS`) and topology scan succeeded — live share/mount identity,
+        // containment, reparse-point/symlink checks, and nested-mount checks run directly inside the
+        // single daemon-side verify-and-launch invocation!
+        const probeAgeMs = Date.now() - fullState.scannedAtMs;
+        const needsProbeRefresh =
+          req.action === "open-ssh-terminal"
+            ? probeAgeMs >= PROBE_TTL_MS
+            : probeAgeMs >= EXECUTE_PROBE_FRESH_MS || fullState.topologyScanStatus !== "ok";
+        if (needsProbeRefresh) {
+          const refreshedOk = await refreshProbe(authorizeOp, {
+            force: false,
+            minFreshMs: req.action === "open-ssh-terminal" ? PROBE_TTL_MS : EXECUTE_PROBE_FRESH_MS,
+          }).catch(() => false);
           if (!refreshedOk || !(await authorizeOp())) {
             return unavailableGui();
           }
         }
-        const unsupportedZeroInstallGuiReason = (): string =>
-          fullState.os === "win32"
-            ? "Zero-install mode on Windows supports verified External Terminal launch only; install the FilePort plugin on the Windows desktop for File Explorer and Open With actions"
-            : "Zero-install mode on Linux supports verified External Terminal launch only for mounted files; install the FilePort plugin on the Linux desktop for file manager and Open With actions";
         const supportedActions = getZeroInstallSupportedDesktopActions(fullState);
         if (!supportedActions.includes(req.action)) {
           return {
@@ -4165,32 +4668,23 @@ function createZeroInstallBridge(
             targetLabel: null,
             resolvedLocalPath: null,
             detail: null,
-            reason: unsupportedZeroInstallGuiReason(),
+            reason: "Desktop host cannot perform this action",
             candidates: [],
           };
         }
-        const resolved = resolveCandidatesSync(req);
 
+        let resolved = resolveCandidatesSync(req);
         if (
-          (fullState.os === "win32" || fullState.os === "linux") &&
-          req.action !== "open-native-terminal" &&
+          resolved.status === "unbound" &&
           req.action !== "open-ssh-terminal" &&
-          !(
-            fullState.os === "linux" &&
-            (req.action === "reveal" || req.action === "open-containing-folder") &&
-            ((resolved.status === "matched" && !resolved.localPath && Boolean(resolved.remoteUri)) ||
-              resolved.status === "ambiguous")
-          )
+          !needsProbeRefresh &&
+          Date.now() - fullState.scannedAtMs >= 1_500
         ) {
-          return {
-            status: "unavailable",
-            effectiveAction: null,
-            targetLabel: null,
-            resolvedLocalPath: resolved.localPath,
-            detail: null,
-            reason: unsupportedZeroInstallGuiReason(),
-            candidates: [],
-          };
+          const refreshedOk = await refreshProbe(authorizeOp, { force: false, minFreshMs: 1_500 }).catch(() => false);
+          if (!refreshedOk || !(await authorizeOp())) {
+            return unavailableGui();
+          }
+          resolved = resolveCandidatesSync(req);
         }
 
         if (resolved.status !== "matched") {
@@ -4205,12 +4699,12 @@ function createZeroInstallBridge(
           };
         }
 
-        let launchLocalPath = resolved.localPath;
+        const launchLocalPath = resolved.localPath;
         let launchVerifyGuard: DaemonLaunchVerifyGuard | undefined;
 
-        // Resolve and verify BOTH lexical AND daemon-canonical paths + live OS mount identity + containment
-        // for ALL non-SSH local targets (saved mappings AND directly inferred mounts), then recheck identity
-        // AND revalidate the target inside the daemon-side launch operation with a verified handle!
+        // Single-pass verified local launch: check cached mount topology in 0ms, derive the exact expected
+        // OS mount identity / UNC share, and let the single daemon-side verify-and-launch script enforce
+        // live share/mount identity, symlink/reparse-point safety, containment, and nested mounts!
         if (resolved.localPath && req.action !== "open-ssh-terminal") {
           if (fullState.topologyScanStatus !== "ok") {
             return {
@@ -4254,283 +4748,12 @@ function createZeroInstallBridge(
             };
           }
 
-          if (!(await authorizeOp())) {
-            return unavailableGui();
-          }
-          const verifyApi = getPaseoClient(fullState.localServerId);
-          const expectedMountpoint = expectedMountId
-            ? (fullState.mounts.find((m) => m.mountId === expectedMountId)?.localMountpoint ?? null)
-            : (resolved.matchedMount?.localMountpoint ?? null);
-          const candidateMountpoints: string[] = [];
-          for (const mnt of fullState.mounts) {
-            if (mnt.localMountpoint) candidateMountpoints.push(mnt.localMountpoint);
-          }
-          for (const entry of fullState.allMountTopology) {
-            if (entry.mountpoint) candidateMountpoints.push(entry.mountpoint);
-          }
-
-          const verified = await verifyAndResolveLaunchTargetOnDaemon(verifyApi, fullState, {
-            targetPath: resolved.localPath,
-            prefixPath: expectedLocalPrefix,
-            mountpointPath: expectedMountpoint,
-            candidateMountpoints,
-            authorize: authorizeOp,
-          });
-          if (verified.status === "unauthorized" || !(await authorizeOp())) {
-            return unavailableGui();
-          }
-          if (verified.status !== "ok") {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason: verified.reason,
-              candidates: [],
-            };
-          }
-          if (
-            !verified.hasLiveMountSnapshot ||
-            !verified.liveMounts ||
-            !verified.liveTopology ||
-            verified.liveTopologyScanStatus !== "ok"
-          ) {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason:
-                verified.liveTopologyScanError ??
-                "Desktop host verifier did not report live OS mount identity; refusing launch",
-              candidates: [],
-            };
-          }
-
-          const normCanonTarget = normalizeLocalPathForMountCheck(verified.canonicalTarget, fullState.pathFlavor);
-          const normCanonPrefix = normalizeLocalPathForMountCheck(verified.canonicalPrefix, fullState.pathFlavor);
-          const normCanonMount = verified.canonicalMountpoint
-            ? normalizeLocalPathForMountCheck(verified.canonicalMountpoint, fullState.pathFlavor)
-            : null;
-          if (
-            !normCanonTarget ||
-            !normCanonPrefix ||
-            !isNormalizedPathWithin(normCanonPrefix, normCanonTarget) ||
-            (expectedMountpoint &&
-              (!normCanonMount ||
-                !isNormalizedPathWithin(normCanonMount, normCanonPrefix) ||
-                !isNormalizedPathWithin(normCanonMount, normCanonTarget)))
-          ) {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason: "Resolved canonical path escapes the expected mount or mapping prefix",
-              candidates: [],
-            };
-          }
-
           const lexTargetNorm = normalizeLocalPathForMountCheck(resolved.localPath, fullState.pathFlavor);
-          const isMountpointProvablyDisjoint = (mp: string): boolean => {
-            const origNorm = normalizeLocalPathForMountCheck(mp, fullState.pathFlavor);
-            if (
-              origNorm &&
-              (isNormalizedPathWithin(origNorm, normCanonTarget) ||
-                isNormalizedPathWithin(origNorm, normCanonPrefix) ||
-                (lexTargetNorm !== null && isNormalizedPathWithin(origNorm, lexTargetNorm)))
-            ) {
-              return false;
-            }
-            const ancRes = lookupUnresolvedAncestor(verified.unresolvedAncestorMap, mp, fullState.pathFlavor);
-            if (!ancRes.found || !ancRes.ancestor) return false;
-            const normAnc = normalizeLocalPathForMountCheck(ancRes.ancestor, fullState.pathFlavor);
-            if (!normAnc) return false;
-            return !isNormalizedPathWithin(normAnc, normCanonTarget);
-          };
+          const expectedMountpoint = expectedMountId
+            ? (fullState.mounts.find((m) => doesDiscoveredMountMatchIdentity(m, expectedMountId))?.localMountpoint ?? null)
+            : (resolved.matchedMount?.localMountpoint ?? null);
 
-          const validateSnapshotWithVerified = (
-            snapMounts: readonly DiscoveredMount[],
-            snapTopology: readonly LocalOsTopologyEntry[],
-          ): { ok: boolean; reason: string | null } => {
-            if (expectedMountId) {
-              const liveExpected = snapMounts.find(
-                (m) =>
-                  m.mountId === expectedMountId &&
-                  (!expectedLiveInstanceId || m.liveInstanceId === expectedLiveInstanceId),
-              );
-              if (!liveExpected || !liveExpected.localMountpoint) {
-                return {
-                  ok: false,
-                  reason: "Bound mount identity is offline or was remapped to a different share",
-                };
-              }
-              if (expectedMountpoint) {
-                const expNorm = normalizeLocalPathForMountCheck(expectedMountpoint, fullState.pathFlavor);
-                const liveNorm = normalizeLocalPathForMountCheck(liveExpected.localMountpoint, fullState.pathFlavor);
-                if (!expNorm || !liveNorm || expNorm !== liveNorm) {
-                  return { ok: false, reason: "Bound mountpoint changed after discovery; refusing launch" };
-                }
-              }
-              if (fullState.pathFlavor === "win32") {
-                if (
-                  verified.canonicalTarget.startsWith("\\\\") &&
-                  !doesCanonicalUncMatchWindowsMount(verified.canonicalTarget, liveExpected)
-                ) {
-                  return {
-                    ok: false,
-                    reason: "Verified Windows UNC target share does not match the expected mount identity",
-                  };
-                }
-                if (
-                  verified.canonicalMountpoint?.startsWith("\\\\") &&
-                  !doesCanonicalUncMatchWindowsMount(verified.canonicalMountpoint, liveExpected)
-                ) {
-                  return {
-                    ok: false,
-                    reason: "Verified Windows UNC mountpoint share does not match the expected mount identity",
-                  };
-                }
-              }
-            }
-
-            const canonicalMounts: DiscoveredMount[] = [];
-            for (const mnt of snapMounts) {
-              if (!mnt.localMountpoint) {
-                canonicalMounts.push(mnt);
-                continue;
-              }
-              if (hasCanonicalKey(verified.symlinkedMountpoints, mnt.localMountpoint, fullState.pathFlavor)) {
-                continue;
-              }
-              const canonMp = lookupCanonicalEntry(verified.canonicalMap, mnt.localMountpoint, fullState.pathFlavor);
-              if (canonMp === undefined) {
-                if (!isMountpointProvablyDisjoint(mnt.localMountpoint)) {
-                  return {
-                    ok: false,
-                    reason: `Unable to establish canonical path for potentially covering mountpoint: ${mnt.localMountpoint}`,
-                  };
-                }
-                continue;
-              }
-              if (
-                fullState.pathFlavor === "win32" &&
-                canonMp.startsWith("\\\\") &&
-                !doesCanonicalUncMatchWindowsMount(canonMp, mnt)
-              ) {
-                return {
-                  ok: false,
-                  reason: "Mapped drive resolved to a different UNC share than discovered; refusing launch",
-                };
-              }
-              canonicalMounts.push({ ...mnt, localMountpoint: canonMp });
-            }
-
-            const canonicalTopology: LocalOsTopologyEntry[] = [];
-            for (const entry of snapTopology) {
-              if (hasCanonicalKey(verified.symlinkedMountpoints, entry.mountpoint, fullState.pathFlavor)) {
-                continue;
-              }
-              const canonMp = lookupCanonicalEntry(verified.canonicalMap, entry.mountpoint, fullState.pathFlavor);
-              if (canonMp === undefined) {
-                if (!isMountpointProvablyDisjoint(entry.mountpoint)) {
-                  return {
-                    ok: false,
-                    reason: `Unable to establish canonical path for potentially covering OS mountpoint: ${entry.mountpoint}`,
-                  };
-                }
-                continue;
-              }
-              canonicalTopology.push({ ...entry, mountpoint: canonMp });
-            }
-
-            return verifyEffectiveMountForTarget({
-              localTargetPath: verified.canonicalTarget,
-              flavor: fullState.pathFlavor,
-              mounts: canonicalMounts,
-              allMountTopology: canonicalTopology,
-              expectedMountId,
-              expectedLiveInstanceId,
-              expectedLocalPrefix: verified.canonicalPrefix,
-            });
-          };
-
-          // Validate against the live OS mount snapshot captured DURING canonicalization (never stale discovery state!).
-          const canonicalMountCheck = validateSnapshotWithVerified(verified.liveMounts, verified.liveTopology);
-          if (!canonicalMountCheck.ok) {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason:
-                canonicalMountCheck.reason ??
-                "Resolved canonical path is shadowed by a nested or different filesystem mount",
-              candidates: [],
-            };
-          }
-
-          // Recheck live mount identity again right at launch so a remount after verification cannot proceed!
-          const atLaunchRefreshOk = await refreshProbe(authorizeOp).catch(() => false);
-          if (!atLaunchRefreshOk || !(await authorizeOp())) {
-            return unavailableGui();
-          }
-          if (fullState.topologyScanStatus !== "ok") {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason: "At-launch desktop OS mount topology scan failed; refusing mount-backed launch",
-              candidates: [],
-            };
-          }
-          const atLaunchLexicalCheck = verifyEffectiveMountForTarget({
-            localTargetPath: resolved.localPath,
-            flavor: fullState.pathFlavor,
-            mounts: fullState.mounts,
-            allMountTopology: fullState.allMountTopology,
-            expectedMountId,
-            expectedLiveInstanceId,
-            expectedLocalPrefix,
-          });
-          if (!atLaunchLexicalCheck.ok) {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason:
-                atLaunchLexicalCheck.reason ??
-                "Mount identity changed before launch; refusing to open replacement share",
-              candidates: [],
-            };
-          }
-          const atLaunchCanonicalCheck = validateSnapshotWithVerified(fullState.mounts, fullState.allMountTopology);
-          if (!atLaunchCanonicalCheck.ok) {
-            return {
-              status: "mount_offline",
-              effectiveAction: null,
-              targetLabel: null,
-              resolvedLocalPath: resolved.localPath,
-              detail: null,
-              reason:
-                atLaunchCanonicalCheck.reason ??
-                "Mount identity or topology changed before launch; refusing launch",
-              candidates: [],
-            };
-          }
-          // Derive the exact OS mount identity (liveInstanceId, sourceSpec/UNC share, fsType, mountpoint)
-          // covering the verified target so the daemon-side launch helper verifies mount identity directly
-          // against the kernel object it opens!
           let guardLexicalMountpoint = expectedMountpoint;
-          let guardCanonicalMountpoint = verified.canonicalMountpoint;
           let guardKernelMountpoint: string | null = null;
           let guardGvfsUri: string | null = null;
           let guardLiveInstanceId: string | null = expectedLiveInstanceId;
@@ -4538,7 +4761,7 @@ function createZeroInstallBridge(
           let guardMountFsType: string | null = null;
 
           if (fullState.pathFlavor === "win32") {
-            const shareMap = verified.liveWindowsShareTargets ?? fullState.windowsShareTargets;
+            const shareMap = fullState.windowsShareTargets;
             const lookupShare = (mp: string | null): string | null => {
               if (!mp) return null;
               const k1 = mp.replaceAll("/", "\\").toLowerCase();
@@ -4548,7 +4771,6 @@ function createZeroInstallBridge(
             if (guardLexicalMountpoint) {
               guardMountSource = lookupShare(guardLexicalMountpoint);
             } else {
-              // For manual mappings without explicit mountIdentity, find any covering drive/share!
               const coveringWin = fullState.mounts
                 .filter((m) => {
                   if (!m.localMountpoint) return false;
@@ -4558,34 +4780,29 @@ function createZeroInstallBridge(
                 .sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0))[0];
               if (coveringWin?.localMountpoint) {
                 guardLexicalMountpoint = coveringWin.localMountpoint;
-                guardCanonicalMountpoint =
-                  lookupCanonicalEntry(verified.canonicalMap, coveringWin.localMountpoint, "win32") ??
-                  coveringWin.localMountpoint;
                 guardMountSource = lookupShare(coveringWin.localMountpoint);
                 guardMountFsType = coveringWin.fsType;
               }
             }
             if (!guardMountSource) {
-              const uncBase = (guardCanonicalMountpoint ?? guardLexicalMountpoint ?? "").replaceAll("/", "\\");
+              const uncBase = (guardLexicalMountpoint ?? expectedLocalPrefix).replaceAll("/", "\\");
               const uncMatch = /^(\\\\[^\\]+\\[^\\]+)/.exec(uncBase);
               if (uncMatch) guardMountSource = uncMatch[1];
             }
           } else {
             const coveringTopo = fullState.allMountTopology
-              .map((entry) => {
-                const canonMp = lookupCanonicalEntry(verified.canonicalMap, entry.mountpoint, "posix");
-                const normMp = canonMp ? normalizeLocalPathForMountCheck(canonMp, "posix") : null;
-                return { entry, canonMp, normMp };
-              })
+              .map((entry) => ({
+                entry,
+                normMp: normalizeLocalPathForMountCheck(entry.mountpoint, "posix"),
+              }))
               .filter(
-                (x): x is { entry: LocalOsTopologyEntry; canonMp: string; normMp: string } =>
-                  Boolean(x.canonMp && x.normMp && isNormalizedPathWithin(x.normMp, normCanonTarget)),
+                (x): x is { entry: LocalOsTopologyEntry; normMp: string } =>
+                  Boolean(x.normMp && lexTargetNorm && isNormalizedPathWithin(x.normMp, lexTargetNorm)),
               )
               .sort((a, b) => b.normMp.length - a.normMp.length)[0];
             if (coveringTopo) {
-              guardKernelMountpoint = coveringTopo.canonMp;
+              guardKernelMountpoint = coveringTopo.entry.mountpoint;
               if (!guardLexicalMountpoint) guardLexicalMountpoint = coveringTopo.entry.mountpoint;
-              if (!guardCanonicalMountpoint) guardCanonicalMountpoint = coveringTopo.canonMp;
               if (!guardLiveInstanceId && coveringTopo.entry.liveInstanceId) {
                 guardLiveInstanceId = coveringTopo.entry.liveInstanceId;
               }
@@ -4593,43 +4810,39 @@ function createZeroInstallBridge(
               guardMountFsType = coveringTopo.entry.fsType || null;
               if (coveringTopo.entry.fsType.toLowerCase() === "fuse.gvfsd-fuse") {
                 const matchedGvfs =
-                  (expectedMountId ? fullState.mounts.find((m) => m.mountId === expectedMountId) : null) ??
+                  (expectedMountId ? fullState.mounts.find((m) => doesDiscoveredMountMatchIdentity(m, expectedMountId)) : null) ??
                   resolved.matchedMount ??
                   fullState.mounts
                     .filter((m) => {
                       if (!m.localMountpoint || m.fsType.toLowerCase() !== "gvfs-sftp") return false;
                       const nm = normalizeLocalPathForMountCheck(m.localMountpoint, "posix");
-                      return Boolean(nm && isNormalizedPathWithin(nm, normCanonTarget));
+                      return Boolean(nm && lexTargetNorm && isNormalizedPathWithin(nm, lexTargetNorm));
                     })
                     .sort((a, b) => (b.localMountpoint?.length ?? 0) - (a.localMountpoint?.length ?? 0))[0] ??
                   null;
                 if (matchedGvfs?.localMountpoint) {
                   guardLexicalMountpoint = matchedGvfs.localMountpoint;
-                  guardCanonicalMountpoint =
-                    lookupCanonicalEntry(verified.canonicalMap, matchedGvfs.localMountpoint, "posix") ??
-                    matchedGvfs.localMountpoint;
                 }
                 guardGvfsUri = matchedGvfs?.remoteUri ?? null;
               }
             }
           }
 
-          launchLocalPath = verified.canonicalTarget;
           launchVerifyGuard = {
             lexicalTarget: resolved.localPath,
-            expectedCanonicalTarget: verified.canonicalTarget,
+            expectedCanonicalTarget: "",
             lexicalPrefix: expectedLocalPrefix,
-            expectedCanonicalPrefix: verified.canonicalPrefix,
+            expectedCanonicalPrefix: "",
             lexicalMountpoint: guardLexicalMountpoint,
-            expectedCanonicalMountpoint: guardCanonicalMountpoint,
+            expectedCanonicalMountpoint: null,
             expectedKernelMountpoint: guardKernelMountpoint,
             expectedGvfsUri: guardGvfsUri,
             expectedLiveInstanceId: guardLiveInstanceId,
             expectedMountSource: guardMountSource,
             expectedMountFsType: guardMountFsType,
-            expectedTargetDev: verified.canonicalTargetDev,
-            expectedTargetVolSerial: verified.canonicalTargetVolSerial,
-            expectedTargetVolGuid: verified.canonicalTargetVolGuid,
+            expectedTargetDev: null,
+            expectedTargetVolSerial: null,
+            expectedTargetVolGuid: null,
           };
         }
 
@@ -4645,6 +4858,7 @@ function createZeroInstallBridge(
           action: req.action,
           localPath: launchLocalPath,
           remoteUri: resolved.remoteUri,
+          remoteMountBaseUri: resolved.matchedMount?.remoteUri ?? null,
           isDirectory,
           terminalId: req.terminalId,
           verifyGuard: launchVerifyGuard,
@@ -4665,7 +4879,20 @@ function createZeroInstallBridge(
             candidates: [],
           };
         }
+        if (launched.status === "pending") {
+          return {
+            status: "pending",
+            effectiveAction: req.action,
+            targetLabel: launched.targetLabel,
+            resolvedLocalPath: launchLocalPath ?? resolved.remoteUri,
+            detail: launched.detail,
+            reason: null,
+            candidates: [],
+          };
+        }
         if (launched.status !== "launched") {
+          // Live daemon verification detected a mount/share/target change -> force fresh probe next time!
+          fullState.scannedAtMs = 0;
           return {
             status: "mount_offline",
             effectiveAction: null,
@@ -5414,7 +5641,8 @@ async function ensureZeroInstallBridgeForCandidate(input: {
       return null;
     }
     if (Date.now() - cachedState.scannedAtMs >= PROBE_STALE_REFRESH_MS) {
-      void pickBridge(cachedState).discoverMounts(true, { authorize: verifyStillAllowed }).catch(() => {});
+      // Background stale refresh uses coalesced non-forced refresh (never bypassing inFlightRefreshPromise!).
+      void pickBridge(cachedState).discoverMounts(false, { authorize: verifyStillAllowed }).catch(() => {});
     }
     return cachedState;
   };
@@ -5547,24 +5775,61 @@ async function ensureZeroInstallBridgeForCandidate(input: {
       existing.topologyScanStatus = probe.topologyScanStatus;
       existing.sshAliases = probe.sshAliases;
       existing.scannedAtMs = Date.now();
+      existing.probeSeq = ++probeCommitSeq;
       syncZeroInstallBridgeSnapshots(existing);
       return existing;
     }
 
-    const refreshProbe = async (authorize?: () => Promise<boolean>): Promise<boolean> => {
-      return enqueueDaemonProbe(candidate.serverId, async (refreshGen, refreshEpoch): Promise<boolean> => {
+    let inFlightRefreshPromise: Promise<boolean> | null = null;
+    const refreshProbe = async (
+      authorize?: () => Promise<boolean>,
+      options?: { force?: boolean; minFreshMs?: number },
+    ): Promise<boolean> => {
+      const checkCallerAllowed = async (): Promise<boolean> => {
+        const curLive = stateByLocalServerId.get(candidate.serverId);
+        if (!curLive || curLive.revoked) return false;
+        if (authorize && !(await authorize())) return false;
+        const afterLive = stateByLocalServerId.get(candidate.serverId);
+        return Boolean(afterLive && !afterLive.revoked && afterLive.supportsNativeDesktopOpen);
+      };
+      if (!(await checkCallerAllowed())) return false;
+
+      // Coalesce concurrent non-forced probe refreshes (e.g., background stale refresh + immediate action click)
+      // while ALWAYS re-checking THIS caller's authorization after the shared probe finishes!
+      const isForce = Boolean(options?.force);
+      const minFreshMs = options?.minFreshMs;
+      if (!isForce && inFlightRefreshPromise) {
+        const sharedOk = await inFlightRefreshPromise.catch(() => false);
+        if (!(await checkCallerAllowed())) return false;
+        const afterShared = stateByLocalServerId.get(candidate.serverId);
+        if (
+          sharedOk &&
+          afterShared &&
+          !afterShared.revoked &&
+          afterShared.topologyScanStatus === "ok" &&
+          (minFreshMs === undefined || Date.now() - afterShared.scannedAtMs < minFreshMs)
+        ) {
+          return true;
+        }
+        // If the coalesced probe failed (e.g. another view lost authorization) or didn't refresh sufficiently,
+        // fall through to run this caller's own authorized probe.
+      }
+
+      const queuedTask = enqueueDaemonProbe(candidate.serverId, async (refreshGen, refreshEpoch): Promise<boolean> => {
         if (refreshEpoch !== cacheEpoch) return false;
         const live = stateByLocalServerId.get(candidate.serverId);
         if (!live || live.revoked) return false;
-        const checkAllowed = async (): Promise<boolean> => {
-          const curLive = stateByLocalServerId.get(candidate.serverId);
-          if (!curLive || curLive.revoked) return false;
-          if (authorize && !(await authorize())) return false;
-          const afterLive = stateByLocalServerId.get(candidate.serverId);
-          return Boolean(afterLive && !afterLive.revoked && afterLive.supportsNativeDesktopOpen);
-        };
         // Recheck per-operation authorization INSIDE the probe queue right BEFORE acquiring the daemon client!
-        if (!(await checkAllowed())) return false;
+        if (!(await checkCallerAllowed())) return false;
+        // Post-queue freshness check: if an earlier queued probe JUST updated live state, reuse it without re-probing!
+        if (
+          !isForce &&
+          minFreshMs !== undefined &&
+          live.topologyScanStatus === "ok" &&
+          Date.now() - live.scannedAtMs < minFreshMs
+        ) {
+          return true;
+        }
         let freshApi: ReturnType<typeof getPaseoClient>;
         try {
           freshApi = getPaseoClient(candidate.serverId);
@@ -5577,7 +5842,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
           live.workspaceId,
           live.cwd,
           live.os === "win32",
-          { verifyStillAllowed: checkAllowed },
+          { verifyStillAllowed: checkCallerAllowed },
         ).catch(() => null);
         if (
           !freshProbe ||
@@ -5587,7 +5852,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
           return false;
         }
         // Recheck authorization right BEFORE committing refreshed probe state!
-        if (!(await checkAllowed())) return false;
+        if (!(await checkCallerAllowed())) return false;
         lastCommittedProbeGen.set(candidate.serverId, refreshGen);
         live.os = freshProbe.os;
         live.pathFlavor = freshProbe.pathFlavor;
@@ -5599,6 +5864,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         live.topologyScanStatus = freshProbe.topologyScanStatus;
         live.sshAliases = freshProbe.sshAliases;
         live.scannedAtMs = Date.now();
+        live.probeSeq = ++probeCommitSeq;
         syncZeroInstallBridgeSnapshots(live);
         const prevRefreshInspect = hostInspectCache.get(candidate.serverId);
         hostInspectCache.set(candidate.serverId, {
@@ -5616,6 +5882,18 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         }
         return true;
       });
+
+      const prevTracked = inFlightRefreshPromise;
+      if (!prevTracked) {
+        inFlightRefreshPromise = queuedTask;
+      }
+      try {
+        return await queuedTask;
+      } finally {
+        if (inFlightRefreshPromise === queuedTask) {
+          inFlightRefreshPromise = null;
+        }
+      }
     };
 
     const created = createZeroInstallBridge(
@@ -5636,6 +5914,7 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         topologyScanStatus: probe.topologyScanStatus,
         sshAliases: probe.sshAliases,
         scannedAtMs: Date.now(),
+        probeSeq: ++probeCommitSeq,
       },
       refreshProbe,
     );
@@ -5901,14 +6180,36 @@ export type ResolvedDesktopTarget =
       sshTargetHint?: string;
       sshTargetAuthoritative?: boolean;
       remoteAddresses?: string[];
+      /** True when this resolution call just executed a fresh zero-install OS mount probe. */
+      freshlyProbedMounts?: boolean;
+      /** Timestamp (ms) of the last genuine mount scan on this bridge, if known. */
+      lastMountScanAtMs?: number;
+      /** Already-fetched authorized mounts discovered during resolution, reusable by Settings when !forceRefresh. */
+      preloadedMounts?: DiscoveredMount[];
+      /** Already-fetched authorized mappings read during resolution, reusable by Settings when !forceRefresh. */
+      preloadedMappings?: { revision: string; mappings: MountMapping[] };
     }
   | {
       kind: "local_self";
       bridge: RegisteredDesktopHostBridge | null;
+      freshlyProbedMounts?: boolean;
+      lastMountScanAtMs?: number;
+      preloadedMounts?: DiscoveredMount[];
+      preloadedMappings?: { revision: string; mappings: MountMapping[] };
     }
   | {
       kind: "none";
     };
+
+/** Returns the last genuine mount-scan timestamp (ms) for a zero-install bridge, or null if unknown / not scanned yet. */
+export function getBridgeLastMountScanAtMs(bridge: RegisteredDesktopHostBridge): number | null {
+  if (!bridge.key.startsWith("zero-install:")) return null;
+  const bid = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+  if (!bid) return null;
+  const st = stateByLocalServerId.get(bid);
+  if (!st || st.revoked || st.scannedAtMs <= 0) return null;
+  return st.scannedAtMs;
+}
 
 async function refreshRegisteredBridgeFresh(
   bridge: RegisteredDesktopHostBridge,
@@ -6017,6 +6318,7 @@ async function resolveDesktopInternal(input: {
   currentHostOs?: HostOs | null;
   currentHostHasGui?: boolean | null;
 }): Promise<ResolvedDesktopTarget> {
+  const probeSeqAtStart = probeCommitSeq;
   const bridges = listDesktopHostBridges();
   let managedLocalServerId = await readManagedLocalServerIdTracked();
   const isSameHost = (b: RegisteredDesktopHostBridge, targetId: string) =>
@@ -6157,6 +6459,12 @@ async function resolveDesktopInternal(input: {
     );
   };
 
+  const preloadedMountsByBridge = new Map<
+    RegisteredDesktopHostBridge,
+    { mounts: DiscoveredMount[]; scannedAtMs: number; forced: boolean }
+  >();
+  const preloadedMappingsByBridge = new Map<RegisteredDesktopHostBridge, { revision: string; mappings: MountMapping[] }>();
+
   const buildRemoteTarget = (
     bridge: RegisteredDesktopHostBridge,
     snapshotOverride?: DesktopInfoSnapshot | null,
@@ -6165,6 +6473,20 @@ async function resolveDesktopInternal(input: {
     const liveProfile = liveRegPresent ? (readPaseoHostEndpoints(input.hosts).get(input.currentHostId) ?? null) : null;
     const effectiveLive = liveRegPresent ? liveProfile : currentEndpoint;
     const sshTargetAuthoritative = Boolean(liveRegPresent && liveProfile !== null);
+    const bid = bridge.hostId ?? bridge.cachedInfo?.selfServerId ?? null;
+    const zeroState = bridge.key.startsWith("zero-install:") && bid ? (stateByLocalServerId.get(bid) ?? null) : null;
+    const preMountRec = preloadedMountsByBridge.get(bridge) ?? null;
+    const preMapRec = preloadedMappingsByBridge.get(bridge) ?? null;
+    const lastMountScanAtMs =
+      zeroState && !zeroState.revoked && zeroState.scannedAtMs > 0
+        ? zeroState.scannedAtMs
+        : preMountRec?.scannedAtMs;
+    const preloadedMounts =
+      zeroState && !zeroState.revoked && zeroState.scannedAtMs > 0
+        ? [...zeroState.mounts]
+        : preMountRec
+          ? [...preMountRec.mounts]
+          : undefined;
     return {
       kind: "remote_bridge",
       bridge,
@@ -6172,6 +6494,10 @@ async function resolveDesktopInternal(input: {
       sshTargetAuthoritative,
       remoteAddresses:
         effectiveLive && effectiveLive.addresses.length > 0 ? effectiveLive.addresses.slice(0, 16) : undefined,
+      freshlyProbedMounts: Boolean((zeroState && zeroState.probeSeq > probeSeqAtStart) || preMountRec?.forced),
+      ...(lastMountScanAtMs !== undefined ? { lastMountScanAtMs } : {}),
+      ...(preloadedMounts ? { preloadedMounts } : {}),
+      ...(preMapRec ? { preloadedMappings: { revision: preMapRec.revision, mappings: [...preMapRec.mappings] } } : {}),
     };
   };
 
@@ -6482,6 +6808,13 @@ async function resolveDesktopInternal(input: {
     const bid = b.hostId ?? b.cachedInfo?.selfServerId ?? "";
     if (!bid || !(await isCandidateStillLocalLive(bid))) continue;
     const mapRes = await b.listMappingsReadOnly().catch(() => null);
+    if (
+      mapRes &&
+      listUnsyncedClientMappingOpsForDesktop(bid).length === 0 &&
+      listPendingClientDeletesForDesktop(bid).length === 0
+    ) {
+      preloadedMappingsByBridge.set(b, mapRes);
+    }
     if (mapRes?.mappings.some((m) => m.enabled && m.remoteHostId === input.currentHostId)) {
       addMappedCandidate(bid);
     }
@@ -6526,11 +6859,29 @@ async function resolveDesktopInternal(input: {
       null;
 
     const mountWinnerById = new Map<string, RegisteredDesktopHostBridge>();
-    for (const b of otherGuiBridges) {
-      if (clientOs && b.cachedInfo?.capabilities.os && b.cachedInfo.capabilities.os !== clientOs) continue;
-      const bid = b.hostId ?? b.cachedInfo?.selfServerId ?? "";
-      if (!bid || !(await isCandidateStillLocalLive(bid))) continue;
-      const mRes = await b.discoverMounts(false).catch(() => null);
+    const forcedMountScan = Boolean(input.forceRefresh);
+    const tier4Results = await Promise.all(
+      otherGuiBridges.map(async (b) => {
+        if (clientOs && b.cachedInfo?.capabilities.os && b.cachedInfo.capabilities.os !== clientOs) {
+          return null;
+        }
+        const bid = b.hostId ?? b.cachedInfo?.selfServerId ?? "";
+        if (!bid || !(await isCandidateStillLocalLive(bid))) return null;
+        const mRes = await b.discoverMounts(forcedMountScan).catch(() => null);
+        return { b, bid, mRes };
+      }),
+    );
+    for (const item of tier4Results) {
+      if (!item) continue;
+      const { b, bid, mRes } = item;
+      if (mRes) {
+        const parsedScan = Date.parse(mRes.scannedAt);
+        preloadedMountsByBridge.set(b, {
+          mounts: mRes.mounts,
+          scannedAtMs: Number.isFinite(parsedScan) ? parsedScan : Date.now(),
+          forced: forcedMountScan,
+        });
+      }
       if (mRes && matchesRemoteHostByMounts(mRes.mounts, [], input.currentHostId, currentHostLabel, currentEndpoint)) {
         mountWinnerById.set(bid, b);
       }
@@ -6648,47 +6999,73 @@ function stripMdnsSuffix(host: string): string {
   return host.replace(/\.(local|lan)$/i, "");
 }
 
-async function probeFirstExistingPrefixOnDaemon(
+const WIN_AUTOMAP_STDIN_SCRIPT = [
+  "$ErrorActionPreference='SilentlyContinue';",
+  "Write-Output '===FP_AM_READY===';",
+  "$b='';$i=0;",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){",
+  "$ln=$ln.Trim();",
+  "if($ln -eq 'GO'){break}",
+  "elseif($ln.StartsWith('P+')){$b+=$ln.Substring(2)}",
+  "elseif($ln -eq 'P!'){",
+  "$p=if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''};",
+  "$b='';",
+  "if($p -and (Test-Path -LiteralPath $p)){Write-Output('===FP_HIT='+$i+'===')};",
+  "$i++",
+  "}",
+  "};",
+  "Write-Output '===FP_MATCH_DONE===';",
+  "Start-Sleep -Milliseconds 300",
+].join("\n");
+
+/**
+ * Probes ALL candidate local paths across one or more unknown-export mounts in a SINGLE bounded
+ * authorized daemon terminal (`FilePort AutoMap`), streaming candidate data over stdin on Windows
+ * (fixed-size command line immune to `CreateProcess` length caps) and emitting bounded per-hit
+ * frames (`===FP_HIT=<i>===`) immediately so earlier hits are preserved even if a later mount stalls.
+ */
+async function probeExistingPrefixesBatchOnDaemon(
   state: ZeroInstallLocalState,
   candidates: ReadonlyArray<{ remotePrefix: string; localTestPath: string }>,
   requireLocalTransport: boolean,
   authorize?: () => Promise<boolean>,
-): Promise<string | null> {
-  if (candidates.length === 0) return null;
-  if (authorize && !(await authorize())) return null;
+): Promise<Set<number>> {
+  const hits = new Set<number>();
+  if (candidates.length === 0) return hits;
+  if (authorize && !(await authorize())) return hits;
   if (requireLocalTransport && !(await isDaemonStillLocalLive(state.localServerId))) {
-    return null;
+    return hits;
   }
   let api: ReturnType<typeof getPaseoClient>;
   try {
     api = getPaseoClient(state.localServerId);
   } catch {
-    return null;
+    return hits;
   }
 
   let command: string;
   let args: string[];
+  let stdinInput: string | undefined;
   if (state.os === "win32") {
-    const jsonB64 = encodeUtf8Base64(JSON.stringify(candidates.map((c) => c.localTestPath.replaceAll("/", "\\"))));
-    const script =
-      `$paths = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${jsonB64}')) | ConvertFrom-Json; ` +
-      "$hit = -1; " +
-      "for ($i = 0; $i -lt $paths.Count; $i++) { if (Test-Path -LiteralPath $paths[$i]) { $hit = $i; break } }; " +
-      "if ($hit -ge 0) { Write-Output ('===FP_MATCH_IDX=' + $hit + '===') } else { Write-Output '===FP_MATCH_NONE===' }; " +
-      "Start-Sleep -Milliseconds 400";
-    command = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(script)];
+    const stdinLines: string[] = [];
+    for (const cand of candidates) {
+      stdinLines.push(...encodeStdinChunkLines("P+", cand.localTestPath.replaceAll("/", "\\")), "P!");
+    }
+    stdinLines.push("GO");
+    stdinInput = `${stdinLines.join("\n")}\n`;
+    command = WIN_PS_EXE;
+    args = ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellEncodedCommand(WIN_AUTOMAP_STDIN_SCRIPT)];
   } else {
     command = "/bin/sh";
     args = [
       "-c",
-      'i=0; for p in "$@"; do if [ -e "$p" ]; then printf "===FP_MATCH_IDX=%s===\\n" "$i"; sleep 1; exit 0; fi; i=$((i+1)); done; echo "===FP_MATCH_NONE==="; sleep 1',
+      'i=0; for p in "$@"; do if [ -e "$p" ]; then printf "===FP_HIT=%d===\\n" "$i"; fi; i=$((i+1)); done; echo "===FP_MATCH_DONE==="; sleep 0.3 2>/dev/null || sleep 1',
       "fp",
       ...candidates.map((c) => c.localTestPath),
     ];
   }
 
-  const deadline = Date.now() + PATH_VERIFY_TIMEOUT_MS;
+  const deadline = Date.now() + PREFIX_PROBE_TIMEOUT_MS;
   const handle = await createBoundedTerminal(
     api,
     {
@@ -6697,16 +7074,53 @@ async function probeFirstExistingPrefixOnDaemon(
       name: "FilePort AutoMap",
       command,
       args,
-      size: { rows: 16, cols: 240 },
+      size: { rows: 64, cols: 240 },
     },
     Math.max(50, deadline - Date.now()),
   );
   if (!handle) {
-    return null;
+    return hits;
   }
 
+  let writeStarted = !stdinInput;
+  let writeOutcome: "pending" | "ok" | "timeout" | "unauthorized" | "failed" = stdinInput ? "pending" : "ok";
+  const sender = stdinInput ? resolveTerminalSender(handle) : null;
+  let lastSig = "";
+  let unchangedPolls = 0;
+  const parseCompactHits = (compact: string): boolean => {
+    const hitRe = /===FP_HIT=(\d+)===/g;
+    let hm: RegExpExecArray | null;
+    while ((hm = hitRe.exec(compact)) !== null) {
+      const idx = Number.parseInt(hm[1], 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length) {
+        hits.add(idx);
+      }
+    }
+    const setMatch = /===FP_MATCH_SET=([0-9,]+)===/.exec(compact);
+    if (setMatch) {
+      for (const part of setMatch[1].split(",")) {
+        const idx = Number.parseInt(part, 10);
+        if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length) {
+          hits.add(idx);
+        }
+      }
+      return true;
+    }
+    const matchIdx = /===FP_MATCH_IDX=(\d+)===/.exec(compact);
+    if (matchIdx) {
+      const idx = Number.parseInt(matchIdx[1], 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length) {
+        hits.add(idx);
+      }
+      return true;
+    }
+    return compact.includes("===FP_MATCH_DONE===") || compact.includes("===FP_MATCH_NONE===");
+  };
   try {
     while (true) {
+      if (writeOutcome === "unauthorized") {
+        return new Set<number>();
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const cap = await withTimeout(
@@ -6714,22 +7128,62 @@ async function probeFirstExistingPrefixOnDaemon(
         remaining,
         null,
       );
+      if (writeOutcome === "unauthorized") {
+        return new Set<number>();
+      }
       if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
-        const joined = cap.lines.join("\n");
-        const matchIdx = /===FP_MATCH_IDX=(\d+)===/.exec(joined);
-        if (matchIdx) {
-          const idx = Number.parseInt(matchIdx[1], 10);
-          return candidates[idx]?.remotePrefix ?? null;
+        // Compact out PTY wrapping newlines/whitespace so markers wrapped across rows ALWAYS parse!
+        const compact = cap.lines.join("").replace(/\s+/g, "");
+        if (!writeStarted && stdinInput && compact.includes("===FP_AM_READY===")) {
+          if (!sender) {
+            return hits;
+          }
+          writeStarted = true;
+          unchangedPolls = 0;
+          // Stream stdin concurrently WITHOUT pausing the writer for captures, while this polling loop
+          // continues harvesting live `===FP_HIT=<i>===` frames in parallel even if a later write stalls (#12)!
+          void writeChunkedStdinToTerminal(sender, stdinInput, true, deadline, authorize)
+            .then((st) => {
+              writeOutcome = st;
+            })
+            .catch(() => {
+              writeOutcome = "failed";
+            });
         }
-        if (joined.includes("===FP_MATCH_NONE===")) {
-          return null;
+        // Incrementally harvest bounded per-hit frames on EVERY poll so earlier hits survive later timeouts!
+        if (parseCompactHits(compact)) {
+          return writeOutcome === "unauthorized" ? new Set<number>() : hits;
         }
+        const sig = `${compact.length}:${compact.slice(-128)}`;
+        if (sig !== lastSig) {
+          lastSig = sig;
+          unchangedPolls = 0;
+        } else {
+          unchangedPolls += 1;
+        }
+      } else {
+        unchangedPolls += 1;
+      }
+      if (writeOutcome === "unauthorized") {
+        return new Set<number>();
+      }
+      if (writeOutcome === "failed" || writeOutcome === "timeout") {
+        break;
       }
       const afterWait = deadline - Date.now();
       if (afterWait <= 0) break;
-      await delayMs(Math.min(PATH_VERIFY_POLL_MS, afterWait));
+      const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
+      await delayMs(Math.min(stepDelay, afterWait));
     }
-    return null;
+    if (writeOutcome === "unauthorized") {
+      return new Set<number>();
+    }
+    // One bounded final capture to pick up any hit emitted right before timeout/writer exit.
+    const finalCap = await withTimeout(handle.capture({ stripAnsi: true }).catch(() => null), 100, null);
+    if (finalCap && Array.isArray(finalCap.lines) && finalCap.lines.length > 0) {
+      parseCompactHits(finalCap.lines.join("").replace(/\s+/g, ""));
+    }
+    return writeOutcome === "unauthorized" ? new Set<number>() : hits;
   } finally {
     await withTimeout(handle.kill().catch(() => undefined), PROBE_KILL_TIMEOUT_MS, undefined);
   }
@@ -6751,6 +7205,12 @@ export async function autoMaterializeMountMappings(input: {
   sshTargetHint?: string | null;
   remoteFlavor?: PlatformFlavor;
   clearSuppressed?: boolean;
+  /** Optional already-discovered mounts to reuse without triggering a duplicate OS scan! */
+  preloadedMounts?: readonly DiscoveredMount[];
+  /** Optional already-loaded mapping snapshot to reuse without triggering a duplicate listMappings call! */
+  preloadedMappings?: { revision: string; mappings: MountMapping[] };
+  /** Optional surface-scoped tag forwarded to `saveMapping` so only self-originated notifications are ignored. */
+  originTag?: string;
   /** Optional caller-side validity predicate rechecked before every state-mutating step. */
   isStillValid?: () => boolean;
   /** Optional async live authorization check revalidated immediately before dispatching reads/writes. */
@@ -6781,12 +7241,19 @@ export async function autoMaterializeMountMappings(input: {
     return { revision: "rev-0-empty", mappings: [], addedCount: 0 };
   }
   const [mountsRes, mapRes] = await Promise.all([
-    input.bridge
-      .discoverMounts(Boolean(input.clearSuppressed), { authorize: authorizeOp })
-      .catch(() => ({ mounts: [] as DiscoveredMount[] })),
-    input.bridge
-      .listMappings({ isStillValid: stillValid, authorize: authorizeOp })
-      .catch(() => ({ revision: "rev-0-empty", mappings: [] as MountMapping[] })),
+    input.preloadedMounts
+      ? Promise.resolve({ mounts: [...input.preloadedMounts] })
+      : input.bridge
+          .discoverMounts(Boolean(input.clearSuppressed), { authorize: authorizeOp })
+          .catch(() => ({ mounts: [] as DiscoveredMount[] })),
+    input.preloadedMappings
+      ? Promise.resolve({
+          revision: input.preloadedMappings.revision,
+          mappings: [...input.preloadedMappings.mappings],
+        })
+      : input.bridge
+          .listMappings({ isStillValid: stillValid, authorize: authorizeOp })
+          .catch(() => ({ revision: "rev-0-empty", mappings: [] as MountMapping[] })),
   ]);
 
   let revision = mapRes.revision;
@@ -6839,6 +7306,18 @@ export async function autoMaterializeMountMappings(input: {
     return candidateHosts.has(lower) || candidateHosts.has(stripMdnsSuffix(lower));
   };
 
+  // Pass 1: identify eligible mounts and batch all unknown-export fallback candidates into ONE single daemon probe!
+  interface PendingAutoMount {
+    mount: DiscoveredMount;
+    localMountpoint: string;
+    chosenPrefix: string | null;
+    probeSliceStart: number;
+    probeSliceEnd: number;
+    staleAutosAtSameLocal: MountMapping[];
+  }
+  const pendingMounts: PendingAutoMount[] = [];
+  const batchedProbes: Array<{ remotePrefix: string; localTestPath: string }> = [];
+
   for (const mount of mountsRes.mounts) {
     if (!mount.localMountpoint) continue;
     if (!hostMatches(mount.remoteHost)) continue;
@@ -6846,7 +7325,10 @@ export async function autoMaterializeMountMappings(input: {
 
     const normMountLocal = normalizeLocalPrefixKey(mount.localMountpoint);
     const sameIdentityAlreadyMapped = mappings.some(
-      (m) => m.remoteHostId === input.remoteHostId && m.mountIdentity === mount.mountId,
+      (m) =>
+        m.remoteHostId === input.remoteHostId &&
+        Boolean(m.mountIdentity) &&
+        doesDiscoveredMountMatchIdentity(mount, m.mountIdentity!),
     );
     if (sameIdentityAlreadyMapped) continue;
 
@@ -6865,7 +7347,7 @@ export async function autoMaterializeMountMappings(input: {
         m.remoteHostId === input.remoteHostId &&
         m.id.startsWith("map-auto-") &&
         normalizeLocalPrefixKey(m.localPrefix) === normMountLocal &&
-        m.mountIdentity !== mount.mountId,
+        (!m.mountIdentity || !doesDiscoveredMountMatchIdentity(mount, m.mountIdentity)),
     );
 
     if (isAutoMountSuppressed(input.remoteHostId, mount.mountId, mount.localMountpoint, desktopHostId)) {
@@ -6890,10 +7372,10 @@ export async function autoMaterializeMountMappings(input: {
     if (staleAutosAtSameLocal.length > 0 && !exactPrefix) {
       continue;
     }
-    let chosenPrefix: string | null = exactPrefix;
 
+    const probeSliceStart = batchedProbes.length;
     if (
-      !chosenPrefix &&
+      !exactPrefix &&
       !mount.remotePrefix &&
       zeroState &&
       !zeroState.revoked &&
@@ -6901,29 +7383,72 @@ export async function autoMaterializeMountMappings(input: {
       sampleRemotePath &&
       isAbsolutePathForFlavor(sampleRemotePath, remoteFlavor)
     ) {
-      const probeItems: Array<{ remotePrefix: string; localTestPath: string }> = [];
       for (const cand of eligibleCandidates) {
         if (cand.confidence !== "fallback") continue;
         const m = matchRemotePrefix(cand.remotePrefix, sampleRemotePath, remoteFlavor, localFlavor);
         if (!m.matched || m.relativeSegments.length === 0) continue;
-        probeItems.push({
+        batchedProbes.push({
           remotePrefix: cand.remotePrefix,
           localTestPath: joinPathForFlavor(mount.localMountpoint, m.relativeSegments, localFlavor),
         });
       }
-      if (probeItems.length > 0) {
-        if (!(await authorizeOp())) break;
-        chosenPrefix = await probeFirstExistingPrefixOnDaemon(
-          zeroState,
-          probeItems,
-          bridgeRequiresLocal,
-          authorizeOp,
-        );
-        if (!(await authorizeOp())) break;
+    }
+    const probeSliceEnd = batchedProbes.length;
+
+    if (exactPrefix || probeSliceEnd > probeSliceStart) {
+      pendingMounts.push({
+        mount,
+        localMountpoint: mount.localMountpoint,
+        chosenPrefix: exactPrefix,
+        probeSliceStart,
+        probeSliceEnd,
+        staleAutosAtSameLocal,
+      });
+    }
+  }
+
+  // Execute AT MOST ONE batched daemon probe across ALL unknown-export mounts!
+  if (batchedProbes.length > 0 && zeroState) {
+    if (!(await authorizeOp())) {
+      return { revision, mappings, addedCount };
+    }
+    const hitIndices = await probeExistingPrefixesBatchOnDaemon(
+      zeroState,
+      batchedProbes,
+      bridgeRequiresLocal,
+      authorizeOp,
+    );
+    if (!(await authorizeOp())) {
+      return { revision, mappings, addedCount };
+    }
+    for (const pm of pendingMounts) {
+      if (pm.chosenPrefix) continue;
+      for (let i = pm.probeSliceStart; i < pm.probeSliceEnd; i += 1) {
+        if (hitIndices.has(i)) {
+          pm.chosenPrefix = batchedProbes[i].remotePrefix;
+          break;
+        }
       }
     }
+  }
 
+  // Pass 2: revision-checked saves with canonical Windows drive-root normalization (`Z:` -> `Z:\`)!
+  for (const pm of pendingMounts) {
+    const { mount, localMountpoint, chosenPrefix, staleAutosAtSameLocal } = pm;
     if (!chosenPrefix || !(await authorizeOp())) continue;
+
+    // Recheck against latest `mappings` after earlier saves in this loop!
+    const normMountLocal = normalizeLocalPrefixKey(localMountpoint);
+    if (
+      mappings.some(
+        (m) =>
+          m.remoteHostId === input.remoteHostId &&
+          ((Boolean(m.mountIdentity) && doesDiscoveredMountMatchIdentity(mount, m.mountIdentity!)) ||
+            (!m.id.startsWith("map-auto-") && normalizeLocalPrefixKey(m.localPrefix) === normMountLocal)),
+      )
+    ) {
+      continue;
+    }
 
     // Always preserve user-confirmed manual bindings covering the same remote prefix, even on another local drive!
     // Reuse the resolver's exact remote-prefix equality rules (case-insensitive on Windows, case-sensitive on POSIX).
@@ -6939,6 +7464,11 @@ export async function autoMaterializeMountMappings(input: {
     );
     if (manualForSameRemotePrefix) continue;
 
+    const normalizedLocalPrefix =
+      localFlavor === "win32" && /^[a-zA-Z]:$/.test(localMountpoint.trim())
+        ? `${localMountpoint.trim()}\\`
+        : localMountpoint;
+
     const isSshProto =
       mount.protocol === "sshfs" || mount.protocol === "sftp" || mount.protocol === "fuse-t";
     // Include remoteHostId in generated auto-mapping IDs so multiple Paseo profiles sharing one export never collide!
@@ -6951,7 +7481,7 @@ export async function autoMaterializeMountMappings(input: {
       remotePrefix: chosenPrefix,
       remoteFlavor,
       remoteShellFlavor: remoteFlavor === "posix" ? "posix" : "unknown",
-      localPrefix: mount.localMountpoint,
+      localPrefix: normalizedLocalPrefix,
       protocol: mount.protocol,
       mountIdentity: mount.mountId,
       sshHost: isSshProto ? (mount.remoteHost ?? parsedHint?.host ?? null) : (parsedHint?.host ?? null),
@@ -6970,6 +7500,7 @@ export async function autoMaterializeMountMappings(input: {
         isStillValid: stillValid,
         authorize: authorizeOp,
         ...(replaceMappingIds.length > 0 ? { replaceMappingIds } : {}),
+        ...(input.originTag ? { originTag: input.originTag } : {}),
       })
       .catch(() => null);
     if (saved && saved.status === "saved") {

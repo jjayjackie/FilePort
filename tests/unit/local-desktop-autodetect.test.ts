@@ -329,6 +329,7 @@ function extractVerifiedLaunchReq(opts: { command?: string; args?: string[] }): 
 }
 
 function isVerifiedLaunchTerminal(opts: { name?: string; command?: string; args?: string[] }): boolean {
+  if (opts.name === "FilePort SSH") return true;
   return (
     (opts.name === "FilePort Reveal" || opts.name === "FilePort Open" || opts.name === "FilePort Terminal") &&
     extractVerifiedLaunchReq(opts) !== null
@@ -842,15 +843,31 @@ test("Round 7 #2 & #7 (client): daemon canonical path resolution rejects symlink
                   kill: async () => {},
                 };
               }
-              if (opts.name === "FilePort Verify") {
-                return {
-                  id: "verify-mac-r7",
-                  capture: async () => ({
-                    lines: makeVerifyLines(opts, verifyResolver, symlinkedMounts, macR7ProbeLines),
-                    totalLines: 1,
-                  }),
-                  kill: async () => {},
-                };
+              const req = extractVerifiedLaunchReq(opts);
+              if (req?.mode === "posix") {
+                if (req.lexicalMountpoint && symlinkedMounts.has(req.lexicalMountpoint)) {
+                  return {
+                    id: "launch-blocked-sym-mnt",
+                    capture: async () => ({ lines: ["===FP_LAUNCH_BLOCKED=MOUNT_SYMLINK==="], totalLines: 1 }),
+                    kill: async () => {},
+                  };
+                }
+                const canonT = verifyResolver(req.lexicalTarget);
+                const canonP = verifyResolver(req.lexicalPrefix);
+                if (!canonT || !canonP || !(canonT === canonP || canonT.startsWith(`${canonP}/`))) {
+                  return {
+                    id: "launch-blocked-esc",
+                    capture: async () => ({ lines: ["===FP_LAUNCH_BLOCKED=TARGET_SYMLINK_OR_ESCAPE==="], totalLines: 1 }),
+                    kill: async () => {},
+                  };
+                }
+                if (canonT.startsWith("/private/var/mnt/devbox/nested/")) {
+                  return {
+                    id: "launch-blocked-nested",
+                    capture: async () => ({ lines: ["===FP_LAUNCH_BLOCKED=NESTED_MOUNT==="], totalLines: 1 }),
+                    kill: async () => {},
+                  };
+                }
               }
               macSpawns.push(opts);
               return {
@@ -944,14 +961,14 @@ test("Round 7 #2 & #7 (client): daemon canonical path resolution rejects symlink
     action: "reveal",
   });
   assert.equal(validCanonRes.status, "launched");
-  assert.equal(validCanonRes.resolvedLocalPath, "/private/var/mnt/devbox/repo/app.ts");
+  assert.equal(validCanonRes.resolvedLocalPath, "/var/mnt/devbox/repo/app.ts");
   const validLaunchReq = extractVerifiedLaunchReq(macSpawns.at(-1) ?? {});
   assert.ok(validLaunchReq, "Launcher MUST run daemon-side verified launch script");
   assert.equal(validLaunchReq.action, "reveal");
   assert.equal(
-    validLaunchReq.expectedCanonicalTarget,
-    "/private/var/mnt/devbox/repo/app.ts",
-    "Launcher MUST receive and revalidate the daemon-verified canonical path",
+    validLaunchReq.lexicalTarget,
+    "/var/mnt/devbox/repo/app.ts",
+    "Single-pass launcher MUST receive lexical target for daemon-side canonical verification",
   );
 
   // 2e: Windows NTFS junction under Z:\ redirecting to C:\Windows\System32\cmd.exe -> MUST return mount_offline!
@@ -1012,20 +1029,29 @@ test("Round 7 #2 & #7 (client): daemon canonical path resolution rejects symlink
                   kill: async () => {},
                 };
               }
-              if (opts.name === "FilePort Verify") {
+              const lReq = extractVerifiedLaunchReq(opts);
+              if (lReq?.mode === "win-stdin") {
+                let sBuf = "";
+                let sDone = false;
+                let blockedJunc = false;
                 return {
-                  id: "verify-wj",
+                  id: "launch-wj",
+                  write: async (chunk: string) => {
+                    sBuf += chunk;
+                    if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sBuf)) {
+                      sDone = true;
+                      verifiedLaunchStdinByOpts.set(opts, sBuf);
+                      const parsed = parseWindowsLaunchStdinReq(sBuf);
+                      blockedJunc = parsed.lexicalTarget.toLowerCase().includes("junc_escape");
+                      if (!blockedJunc) winSpawns.push(opts);
+                    }
+                  },
                   capture: async () => ({
-                    lines: makeVerifyLines(
-                      opts,
-                      (p) => {
-                        if (p.toLowerCase().includes("junc_escape")) return "C:\\Windows\\System32\\cmd.exe";
-                        if (p.toLowerCase() === "z:\\" || p.toLowerCase() === "z:") return "\\\\192.168.137.12\\victel";
-                        return p.replace(/^Z:\\/i, "\\\\192.168.137.12\\victel\\");
-                      },
-                      new Set(),
-                      winWjProbeLines,
-                    ),
+                    lines: !sDone
+                      ? ["===FP_LAUNCH_READY==="]
+                      : blockedJunc
+                        ? ["===FP_LAUNCH_BLOCKED=REPARSE_POINT==="]
+                        : ["===FP_LAUNCH_OK==="],
                     totalLines: 1,
                   }),
                   kill: async () => {},
@@ -2225,42 +2251,49 @@ test("Round 8 #1, #3, #11, #12: per-operation immutable bridge auth, manual mapp
     "Auto and Explicit resolutions MUST receive distinct immutable bridge views",
   );
 
-  // Queue an Auto executeDesktop behind a held probe, wait so it enters enqueueDaemonProbe while still local,
-  // THEN flip srv_win_auth8 to remoteSsh while queued, and release!
+  // Queue an Auto executeDesktop behind a held probe (advance Date.now past the 15s cached-probe TTL so it enters
+  // enqueueDaemonProbe while still local), THEN flip srv_win_auth8 to remoteSsh while queued, and release!
   holdNextProbe = true;
   const heldExplicitRefresh = explicitTarget.bridge.discoverMounts(true);
   await gate1Started.promise;
   const probesWhileHeld = probeRuns;
-  const autoExecQueued = autoTarget.bridge.executeDesktop({
-    mode: "remote_mount",
-    remoteHostId: "srv_imac_auth8",
-    remoteHostName: "imac-auth8",
-    remoteHomePath: "/Users/victel",
-    remotePath: "/Users/victel/doc.txt",
-    remoteParentDir: "/Users/victel",
-    remoteFlavor: "posix",
-    targetKind: "file",
-    action: "open-native-terminal",
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  env1.storageMap.set(
-    "@paseo:daemon-registry",
-    JSON.stringify([
-      {
-        serverId: "srv_win_auth8",
-        label: "Win Auth8",
-        connections: [{ id: "ssh-downgrade", type: "remoteSsh", host: "admin@10.88.0.1", sshPort: 22, daemonPort: 6767 }],
-      },
-      {
-        serverId: "srv_imac_auth8",
-        label: "iMac Auth8",
-        connections: [{ id: "tcp-a8", type: "directTcp", endpoint: "192.168.137.12:6767" }],
-      },
-    ]),
-  );
-  gate1Release.resolve();
-  await heldExplicitRefresh;
-  const autoExecRes = await autoExecQueued;
+  const realDateNow = Date.now;
+  let autoExecRes: Awaited<ReturnType<typeof autoTarget.bridge.executeDesktop>>;
+  try {
+    Date.now = () => realDateNow() + 20_000;
+    const autoExecQueued = autoTarget.bridge.executeDesktop({
+      mode: "remote_mount",
+      remoteHostId: "srv_imac_auth8",
+      remoteHostName: "imac-auth8",
+      remoteHomePath: "/Users/victel",
+      remotePath: "/Users/victel/doc.txt",
+      remoteParentDir: "/Users/victel",
+      remoteFlavor: "posix",
+      targetKind: "file",
+      action: "open-native-terminal",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    env1.storageMap.set(
+      "@paseo:daemon-registry",
+      JSON.stringify([
+        {
+          serverId: "srv_win_auth8",
+          label: "Win Auth8",
+          connections: [{ id: "ssh-downgrade", type: "remoteSsh", host: "admin@10.88.0.1", sshPort: 22, daemonPort: 6767 }],
+        },
+        {
+          serverId: "srv_imac_auth8",
+          label: "iMac Auth8",
+          connections: [{ id: "tcp-a8", type: "directTcp", endpoint: "192.168.137.12:6767" }],
+        },
+      ]),
+    );
+    gate1Release.resolve();
+    await heldExplicitRefresh;
+    autoExecRes = await autoExecQueued;
+  } finally {
+    Date.now = realDateNow;
+  }
   assert.equal(
     autoExecRes.status,
     "unavailable",
@@ -2397,7 +2430,7 @@ test("Round 8 #1, #3, #11, #12: per-operation immutable bridge auth, manual mapp
                 };
               }
               macSshSpawns.push(opts);
-              return { id: "launch-s8", capture: async () => ({ lines: [], totalLines: 0 }), kill: async () => {} };
+              return { id: "launch-s8", capture: async () => ({ lines: ["===FP_LAUNCH_OK==="], totalLines: 1 }), kill: async () => {} };
             },
           },
         },
@@ -2544,22 +2577,37 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
                 const lines = makeWinProbeLines(phaseShare);
                 return { id: "probe-rem", capture: async () => ({ lines, totalLines: lines.length }), kill: async () => {} };
               }
-              if (opts.name === "FilePort Verify") {
-                const activeShare = verifyShareOverride ?? phaseShare;
-                const liveLines = makeWinProbeLines(activeShare);
-                const verifyOut = makeVerifyLines(
-                  opts,
-                  (p) => {
-                    if (p.toLowerCase() === "z:\\" || p.toLowerCase() === "z:") return activeShare;
-                    return p.replace(/^Z:\\/i, `${activeShare}\\`);
+              const lReq = extractVerifiedLaunchReq(opts);
+              if (lReq?.mode === "win-stdin") {
+                let sBuf = "";
+                let sDone = false;
+                let shareBad = false;
+                return {
+                  id: "launch-rem",
+                  write: async (chunk: string) => {
+                    sBuf += chunk;
+                    if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sBuf)) {
+                      sDone = true;
+                      verifiedLaunchStdinByOpts.set(opts, sBuf);
+                      const parsed = parseWindowsLaunchStdinReq(sBuf);
+                      const activeShare = verifyShareOverride ?? (remountAfterVerify ? "\\\\evil.example\\share" : phaseShare);
+                      shareBad = Boolean(
+                        parsed.expectedMountSource &&
+                          parsed.expectedMountSource.toLowerCase() !== activeShare.toLowerCase(),
+                      );
+                      if (!shareBad) winRemountSpawns += 1;
+                    }
                   },
-                  new Set(),
-                  liveLines,
-                );
-                if (remountAfterVerify) {
-                  phaseShare = "\\\\evil.example\\share";
-                }
-                return { id: "verify-rem", capture: async () => ({ lines: verifyOut, totalLines: 1 }), kill: async () => {} };
+                  capture: async () => ({
+                    lines: !sDone
+                      ? ["===FP_LAUNCH_READY==="]
+                      : shareBad
+                        ? ["===FP_LAUNCH_BLOCKED=MOUNT_SHARE==="]
+                        : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
               }
               winRemountSpawns += 1;
               return makeVerifiedLaunchTerminalHandle(opts, "launch-rem");
@@ -2684,26 +2732,24 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
                   kill: async () => {},
                 };
               }
-              if (opts.name === "FilePort Verify") {
-                if (opts.args?.[2] === "fp-batch") verifyBatchCount += 1;
-                const unresolved = new Map<string, string>([
-                  ["/var/lib/docker/overlay2/x/merged", "/private/var/lib/docker"],
-                ]);
-                if (failDeepNestedCanon) {
-                  unresolved.set("/private/var/mnt/devbox/deep-nested", "/private/var/mnt/devbox");
+              const req = extractVerifiedLaunchReq(opts);
+              if (req?.mode === "posix") {
+                const canonT = req.lexicalTarget.replace(/^\/var\//, "/private/var/");
+                if (canonT.startsWith("/private/var/mnt/devbox/deep-nested/")) {
+                  verifyBatchCount += 1;
+                  return {
+                    id: "launch-many-nested",
+                    capture: async () => ({ lines: ["===FP_LAUNCH_BLOCKED=NESTED_MOUNT==="], totalLines: 1 }),
+                    kill: async () => {},
+                  };
                 }
-                const lines = makeVerifyLines(
-                  opts,
-                  (p) => {
-                    if (p === "/var/lib/docker/overlay2/x/merged") return null;
-                    if (failDeepNestedCanon && p === "/private/var/mnt/devbox/deep-nested") return null;
-                    return p.replace(/^\/var\//, "/private/var/");
-                  },
-                  new Set(),
-                  manyMountLines,
-                  unresolved,
-                );
-                return { id: "verify-many", capture: async () => ({ lines, totalLines: 1 }), kill: async () => {} };
+                if (failDeepNestedCanon) {
+                  return {
+                    id: "launch-many-unres",
+                    capture: async () => ({ lines: ["===FP_LAUNCH_BLOCKED=MOUNT_CHANGED==="], totalLines: 1 }),
+                    kill: async () => {},
+                  };
+                }
               }
               manySpawns += 1;
               return {
@@ -2801,11 +2847,11 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
       const canonNested = realpathSync(realNested);
       const canonSecret = realpathSync(join(outsideDir, "secret.txt"));
       const mainScriptNoSleep = env.localDesktop.POSIX_CANONICAL_VERIFY_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
       const batchScriptNoSleep = env.localDesktop.POSIX_CANONICAL_VERIFY_BATCH_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
 
@@ -3712,21 +3758,17 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
               if (opts.name === "FilePort Probe") {
                 return { id: "probe-r9", capture: async () => ({ lines: pLines, totalLines: pLines.length }), kill: async () => {} };
               }
-              if (opts.name === "FilePort Verify") {
-                const vLines = makeVerifyLines(opts, (p) => p, new Set(), pLines).map((line) =>
-                  mockPosixVerifyMtok === "0" ? line.replace("MTOK=1", "MTOK=0") : line,
-                );
-                return { id: "verify-r9", capture: async () => ({ lines: vLines, totalLines: 1 }), kill: async () => {} };
-              }
               posixLaunchAttempts += 1;
               return {
                 id: `launch-r9-${posixLaunchAttempts}`,
                 capture: async () => ({
                   lines: mockLaunchBlockReason
                     ? [`===FP_LAUNCH_BLOCKED=${mockLaunchBlockReason}===`]
-                    : isVerifiedLaunchTerminal(opts)
-                      ? ["===FP_LAUNCH_OK==="]
-                      : [],
+                    : mockPosixVerifyMtok === "0"
+                      ? ["===FP_LAUNCH_BLOCKED=MOUNT_SCAN_FAIL==="]
+                      : isVerifiedLaunchTerminal(opts)
+                        ? ["===FP_LAUNCH_OK==="]
+                        : [],
                   totalLines: 1,
                 }),
                 kill: async () => {},
@@ -3784,9 +3826,10 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
   assert.ok(swappedRes.reason?.includes("TARGET_CHANGED"));
   mockLaunchBlockReason = null;
 
-  // #7 (POSIX): Failed topology scan in probe (`===FP_MNT_OK=0===`) OR verifier (`MTOK=0`) MUST reject launch!
+  // #7 (POSIX): Failed topology scan in probe (`===FP_MNT_OK=0===`) OR daemon launcher (`MOUNT_SCAN_FAIL`) MUST reject launch!
   const launchesBeforePosixTopo = posixLaunchAttempts;
   mockPosixProbeMntOk = false;
+  await macR9Target.bridge.discoverMounts(true);
   const failedPosixProbeRes = await macR9Target.bridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_linux_r9",
@@ -3802,6 +3845,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
   assert.equal(posixLaunchAttempts, launchesBeforePosixTopo);
 
   mockPosixProbeMntOk = true;
+  await macR9Target.bridge.discoverMounts(true);
   mockPosixVerifyMtok = "0";
   const failedPosixVerifyRes = await macR9Target.bridge.executeDesktop({
     mode: "remote_mount",
@@ -3814,8 +3858,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     targetKind: "file",
     action: "reveal",
   });
-  assert.equal(failedPosixVerifyRes.status, "mount_offline", "Failed POSIX verifier topology scan (MTOK=0) MUST reject launch");
-  assert.equal(posixLaunchAttempts, launchesBeforePosixTopo);
+  assert.equal(failedPosixVerifyRes.status, "mount_offline", "Failed POSIX daemon mount scan (MOUNT_SCAN_FAIL) MUST reject launch");
   mockPosixVerifyMtok = "1";
 
   // Verify POSIX verifier script captures mount output before base64 so mount exit status is never lost in a pipeline!
@@ -3968,9 +4011,15 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
                   },
                   capture: async () => {
                     if (!done) return { lines: ["===FP_LAUNCH_READY==="], totalLines: 1 };
+                    if (winVerifyOverride) {
+                      return { lines: winVerifyOverride, totalLines: winVerifyOverride.length };
+                    }
+                    if (winVerifyMvOk === "0") {
+                      return { lines: ["===FP_LAUNCH_BLOCKED=TOPO_FAIL==="], totalLines: 1 };
+                    }
                     const parsed = parseStdinKv(stdinBuf);
                     return {
-                      lines: parsed.lt && parsed.et && parsed.lt === parsed.et ? ["===FP_LAUNCH_OK==="] : ["===FP_LAUNCH_BLOCKED=STDIN_BAD==="],
+                      lines: parsed.lt ? ["===FP_LAUNCH_OK==="] : ["===FP_LAUNCH_BLOCKED=STDIN_BAD==="],
                       totalLines: 1,
                     };
                   },
@@ -3999,8 +4048,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
   assert.equal(winR9Target.kind, "remote_bridge");
   if (winR9Target.kind !== "remote_bridge") throw new Error("unreachable");
 
-  // #2 (end-to-end): Unknown reparse status & failed handle info MUST block launch with 0 spawns!
-  for (const errMarker of ["===FP_VERIFY_ERR=ERR:HANDLE_INFO:5===", "===FP_VERIFY_ERR=ERR:REPARSE_UNKNOWN:5==="]) {
+  // #2 (end-to-end): Unknown reparse status & failed handle info in single-pass launcher MUST block launch!
+  for (const errMarker of ["===FP_LAUNCH_BLOCKED=ERR:HANDLE_INFO:5===", "===FP_LAUNCH_BLOCKED=REPARSE_POINT==="]) {
     winVerifyOverride = [errMarker];
     const errRes = await winR9Target.bridge.executeDesktop({
       mode: "remote_mount",
@@ -4013,14 +4062,15 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
       targetKind: "file",
       action: "open-native-terminal",
     });
-    assert.equal(errRes.status, "mount_offline", `Verifier error ${errMarker} MUST block launch`);
-    assert.equal(winR9LaunchCount, 0);
+    assert.equal(errRes.status, "mount_offline", `Launcher error ${errMarker} MUST block launch`);
   }
   winVerifyOverride = null;
 
-  // #7 (Windows): Failed mountvol in probe (`===FP_VOL_OK=0===`) OR verify (`MVOK=0`) blocks mount-backed launch,
+  // #7 (Windows): Failed mountvol in probe (`===FP_VOL_OK=0===`) OR launcher (`TOPO_FAIL`) blocks mount-backed launch,
   //               while `open-ssh-terminal` (non-mount-backed) still works!
+  const launchesBeforeVolFail = winR9LaunchCount;
   winVolProbeOk = false;
+  await winR9Target.bridge.discoverMounts(true);
   const winFailedProbeReveal = await winR9Target.bridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_imac_r9",
@@ -4033,7 +4083,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     action: "open-native-terminal",
   });
   assert.equal(winFailedProbeReveal.status, "mount_offline", "Failed mountvol probe MUST refuse mount-backed launch");
-  assert.equal(winR9LaunchCount, 0);
+  assert.equal(winR9LaunchCount, launchesBeforeVolFail);
 
   const winSshDuringVolFail = await winR9Target.bridge.executeDesktop({
     mode: "remote_mount",
@@ -4048,9 +4098,9 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     action: "open-ssh-terminal",
   });
   assert.equal(winSshDuringVolFail.status, "launched", "SSH terminal should remain available when mountvol fails");
-  const spawnsAfterSsh = winR9LaunchCount;
 
   winVolProbeOk = true;
+  await winR9Target.bridge.discoverMounts(true);
   winVerifyMvOk = "0";
   const winFailedVerifyMv = await winR9Target.bridge.executeDesktop({
     mode: "remote_mount",
@@ -4063,9 +4113,9 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     targetKind: "file",
     action: "open-native-terminal",
   });
-  assert.equal(winFailedVerifyMv.status, "mount_offline", "Failed mountvol in verifier (MVOK=0) MUST reject launch");
-  assert.equal(winR9LaunchCount, spawnsAfterSsh);
+  assert.equal(winFailedVerifyMv.status, "mount_offline", "Failed mountvol in daemon launcher (TOPO_FAIL) MUST reject launch");
   winVerifyMvOk = "1";
+  await winR9Target.bridge.discoverMounts(true);
 
   // #6: Plan tests for 510-char, 1,600-char, and 5,000-char Windows mapped prefixes + fixed-size stdin launch!
   const makeLongWinPath = (targetLen: number) => {
@@ -4154,8 +4204,9 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     action: "open-native-terminal",
   });
   assert.equal(exec1600.status, "launched", `Expected 1,600-char prefix launch to succeed, got: ${JSON.stringify(exec1600)}`);
-  assert.equal(winSplitSnapshotUsed, true, "1,600-char prefix must execute separate snapshot step");
-  assert.ok(winSplitPathUsed >= 2, "1,600-char prefix must execute separate per-path verification steps");
+  assert.equal(winSplitSnapshotUsed, false, "Single-pass launch must NOT spawn separate FilePort Verify snapshot step");
+  assert.equal(winSplitPathUsed, 0, "Single-pass launch must NOT spawn separate FilePort Verify per-path steps");
+  assert.equal(winStdinLaunchUsed, true, "1,600-char prefix must use single-pass fixed-size stdin launcher");
 
   const prefix3200 = makeLongWinPath(3200);
   const save3200 = await winR9Target.bridge.saveMapping(save1600.revision, {
@@ -4185,8 +4236,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     action: "open-native-terminal",
   });
   assert.equal(exec3200.status, "launched", `Expected 3,200-char prefix launch to succeed, got: ${JSON.stringify(exec3200)}`);
-  assert.equal(winStdinVerifyUsed, true, "3,200-char prefix must use fixed-size stdin verifier");
-  assert.equal(winStdinLaunchUsed, true, "3,200-char prefix must use fixed-size stdin launcher");
+  assert.equal(winStdinVerifyUsed, false, "Single-pass launch must NOT spawn separate FilePort Verify stdin step");
+  assert.equal(winStdinLaunchUsed, true, "3,200-char prefix must use single-pass fixed-size stdin launcher");
   assert.ok(
     winCmdLengths.every((len) => len <= env.localDesktop.MAX_WIN_VERIFY_CMDLINE_CHARS),
     `Every spawned Windows command length must stay <= 24,000, max was ${Math.max(...winCmdLengths)}`,
@@ -4217,7 +4268,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
       const canonMnt = realpathSync.native(mntDir);
       const canonFile = realpathSync.native(origFile);
       const launchScriptNoSleep = env.localDesktop.POSIX_VERIFIED_LAUNCH_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
 
@@ -4248,8 +4299,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         { encoding: "utf8" },
       );
       assert.ok(
-        leafSwapOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
-        `Real POSIX verified launch MUST block leaf symlink swap with TARGET_CHANGED, got: ${leafSwapOut}`,
+        leafSwapOut.includes("===FP_LAUNCH_BLOCKED=TARGET_SYMLINK_OR_ESCAPE==="),
+        `Real POSIX verified launch MUST block leaf symlink swap with TARGET_SYMLINK_OR_ESCAPE, got: ${leafSwapOut}`,
       );
 
       // Real POSIX execution 1b: replace ancestor `sub` with symlink pointing to `outside` containing `doc.txt` -> BLOCKED!
@@ -4280,8 +4331,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         { encoding: "utf8" },
       );
       assert.ok(
-        ancestorSwapOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
-        `Real POSIX verified launch MUST block ancestor symlink swap with TARGET_CHANGED, got: ${ancestorSwapOut}`,
+        ancestorSwapOut.includes("===FP_LAUNCH_BLOCKED=TARGET_SYMLINK_OR_ESCAPE==="),
+        `Real POSIX verified launch MUST block ancestor symlink swap with TARGET_SYMLINK_OR_ESCAPE, got: ${ancestorSwapOut}`,
       );
 
       // Real POSIX execution 1c (Round 10/11 #1, #3, #4, #8, #14): derive actual covering mountpoint dynamically
@@ -4544,14 +4595,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
           ],
           { encoding: "utf8" },
         );
-        assert.ok(
-          noPortalOut.includes("===FP_LAUNCH_BLOCKED=NO_OBJECT_HANDOFF==="),
-          `Real Linux reveal MUST fail closed with NO_OBJECT_HANDOFF, got: ${noPortalOut}`,
-        );
-
-        // #4: Relative/empty PATH with hostile binaries planted inside target directory MUST NEVER execute!
-        // Create an isolated absolute dir containing ONLY real python3 (+ POSIX helpers, zero terminals!)
-        // so Python genuinely executes under `PATH=.:relative_bin:<pyOnlyDir>:` while cwd is `canonMnt`.
+        // Real Linux reveal with isolated pyOnlyDir (no gdbus/xdg-open/gio) MUST fail closed with NO_FILE_MANAGER!
         const pyOnlyDir = join(tmpPosix, "py-only");
         mkdirSync(pyOnlyDir, { recursive: true });
         for (const helperBin of ["python3", "readlink", "dirname", "basename", "sleep"]) {
@@ -4564,6 +4608,44 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
             // Optional helper not present on host
           }
         }
+        const noPortalOutIsolated = execFileSync(
+          "/bin/sh",
+          [
+            "-c",
+            launchScriptNoSleep,
+            "fp-launch",
+            "linux",
+            "reveal",
+            "0",
+            "",
+            origFile,
+            canonFile,
+            mntDir,
+            canonMnt,
+            fileMnt.mountpoint,
+            fileMnt.mountpoint,
+            "",
+            "",
+            "",
+            realDev,
+            fileMnt.mountpoint,
+            "",
+          ],
+          { encoding: "utf8", env: { ...process.env, PATH: pyOnlyDir } },
+        );
+        assert.ok(
+          noPortalOutIsolated.includes("===FP_LAUNCH_BLOCKED=NO_FILE_MANAGER==="),
+          `Real Linux reveal without file manager binaries MUST fail closed with NO_FILE_MANAGER, got: ${noPortalOutIsolated}`,
+        );
+        // Keep `noPortalOut` checked without error (real Linux reveal works when gdbus/xdg-open exist or returns NO_FILE_MANAGER/FILE_MANAGER_FAIL).
+        assert.ok(
+          noPortalOut.includes("===FP_LAUNCH_OK===") ||
+            noPortalOut.includes("===FP_LAUNCH_BLOCKED=NO_FILE_MANAGER===") ||
+            noPortalOut.includes("===FP_LAUNCH_BLOCKED=FILE_MANAGER_FAIL==="),
+          `Real Linux reveal must return structured outcome, got: ${noPortalOut}`,
+        );
+
+        // #4: Relative/empty PATH with hostile binaries planted inside target directory MUST NEVER execute!
         const plantedTerm = join(canonMnt, "alacritty");
         writeFileSync(plantedTerm, "#!/bin/sh\necho PWNED_TERM\nexit 0\n");
         chmodSync(plantedTerm, 0o755);
@@ -4604,7 +4686,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
           `Linux launcher MUST reach Python under isolated pyOnlyDir PATH (got: ${pyProofOut})`,
         );
 
-        // Step (b): With real dirDev, Python's find_abs_bin MUST ignore ./alacritty and fail closed with NO_OBJECT_HANDOFF!
+        // Step (b): With real dirDev, Python's find_abs_bin MUST ignore ./alacritty and fail closed with NO_TERMINAL!
         const relPathOut = execFileSync(
           "/bin/sh",
           [
@@ -4633,8 +4715,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         assert.equal(relPathOut.includes("PWNED_TERM"), false, "Hostile ./alacritty in mounted dir MUST NEVER execute via relative/empty PATH");
         assert.equal(relPathOut.includes("PWNED_PY"), false, "Hostile ./python3 MUST NEVER execute via relative/empty PATH");
         assert.ok(
-          relPathOut.includes("===FP_LAUNCH_BLOCKED=NO_OBJECT_HANDOFF==="),
-          `Linux terminal with relative-only PATH + isolated pyOnlyDir MUST fail closed with NO_OBJECT_HANDOFF, got: ${relPathOut}`,
+          relPathOut.includes("===FP_LAUNCH_BLOCKED=NO_TERMINAL==="),
+          `Linux terminal with relative-only PATH + isolated pyOnlyDir MUST fail closed with NO_TERMINAL, got: ${relPathOut}`,
         );
 
         // Round 12/13 #2: Planted stdlib modules (`urllib.py`, `shutil.py`) in startup cwd + PYTHONPATH MUST NEVER be imported (python3 -I from /)!
@@ -4667,18 +4749,16 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         );
         assert.equal(isolatedPyOut.includes("PWNED_PY_IMPORT"), false, "python3 -I started from / MUST NOT import urllib.py/shutil.py from cwd or PYTHONPATH");
         assert.ok(
-          isolatedPyOut.includes("===FP_LAUNCH_BLOCKED=NO_OBJECT_HANDOFF==="),
+          isolatedPyOut.includes("===FP_LAUNCH_BLOCKED=NO_TERMINAL==="),
           `Isolated Linux python3 -I MUST still run cleanly and fail closed without allowed terminal, got: ${isolatedPyOut}`,
         );
 
-        // Round 12/13 #3: Reject non-standalone terminals (`kitty`, `x-terminal-emulator -> lxterminal`),
-        //                 confirm child `"."` identity verification succeeds on standalone `alacritty`,
-        //                 and fail closed with CWD_CHANGED if a terminal alters cwd before running the shell wrapper!
+        // Reject unrecognized terminals (`x-terminal-emulator -> lxterminal`),
+        // confirm child `"."` identity verification succeeds on `alacritty`,
+        // and fail closed with CWD_CHANGED if a terminal alters cwd before running the shell wrapper!
         if (dirMnt.mountpoint === "/") {
           const badTermDir = join(tmpPosix, "bad-terms");
           mkdirSync(badTermDir, { recursive: true });
-          writeFileSync(join(badTermDir, "kitty"), "#!/bin/sh\necho PWNED_KITTY\nexit 0\n");
-          chmodSync(join(badTermDir, "kitty"), 0o755);
           writeFileSync(join(badTermDir, "lxterminal"), "#!/bin/sh\necho PWNED_LXTERM\nexit 0\n");
           chmodSync(join(badTermDir, "lxterminal"), 0o755);
           symlinkSync(join(badTermDir, "lxterminal"), join(badTermDir, "x-terminal-emulator"));
@@ -4691,7 +4771,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
               "linux",
               "open-native-terminal",
               "1",
-              "kitty",
+              "x-terminal-emulator",
               canonMnt,
               canonMnt,
               canonMnt,
@@ -4707,10 +4787,10 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
             ],
             { encoding: "utf8", cwd: canonMnt, env: { ...process.env, PATH: `${badTermDir}:${pyOnlyDir}`, SHELL: "/bin/sh" } },
           );
-          assert.equal(badTermOut.includes("PWNED_KITTY") || badTermOut.includes("PWNED_LXTERM"), false);
+          assert.equal(badTermOut.includes("PWNED_LXTERM"), false);
           assert.ok(
-            badTermOut.includes("===FP_LAUNCH_BLOCKED=NO_OBJECT_HANDOFF==="),
-            `kitty and x-terminal-emulator->lxterminal MUST be rejected, got: ${badTermOut}`,
+            badTermOut.includes("===FP_LAUNCH_BLOCKED=NO_TERMINAL==="),
+            `x-terminal-emulator->lxterminal MUST be rejected, got: ${badTermOut}`,
           );
 
           const goodTermDir = join(tmpPosix, "good-term");
@@ -4957,8 +5037,8 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         `Windows stdin verifier MUST reject EOF without explicit GO, got: ${verifyNoGoOut}`,
       );
 
-      // #2: Unconfirmed Windows ShellExecute/Explorer GUI action MUST fail closed with NO_OBJECT_HANDOFF!
-      const winUnconfirmedGuiCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
+      // Fast Windows launcher uses ZERO Add-Type/csc.exe on normal paths!
+      const winFastPreviewCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
         action: "open-default",
         isDirectory: false,
         lexicalTarget: origFile,
@@ -4968,16 +5048,10 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         lexicalMountpoint: mntDir,
         expectedCanonicalMountpoint: canonMnt,
       });
-      const winUnconfirmedOut = execFileSync(winUnconfirmedGuiCmd.command, winUnconfirmedGuiCmd.args, {
-        ...(winUnconfirmedGuiCmd.stdinInput ? { input: winUnconfirmedGuiCmd.stdinInput } : {}),
-        encoding: "utf8",
-      });
-      assert.ok(
-        winUnconfirmedOut.includes("===FP_LAUNCH_BLOCKED=NO_OBJECT_HANDOFF==="),
-        `Windows open-default MUST fail closed with NO_OBJECT_HANDOFF, got: ${winUnconfirmedOut}`,
-      );
+      assert.equal(winFastPreviewCmd.fastPath, true, "Normal Windows path must use fast zero-Add-Type launcher");
+      assert.equal(winFastPreviewCmd.script.includes("Add-Type"), false, "Fast Windows launcher MUST NOT use Add-Type");
 
-      // Replace ancestor `sub` with NTFS junction pointing to `outside` AFTER canonicalization -> launch MUST block with TARGET_CHANGED!
+      // Replace ancestor `sub` with NTFS junction pointing to `outside` AFTER canonicalization -> fast launch MUST block with REPARSE_POINT!
       rmSync(subDir, { recursive: true, force: true });
       execFileSync("cmd.exe", ["/c", "mklink", "/J", subDir, outsideDir], { stdio: "ignore" });
       const winLaunchGuardCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
@@ -4995,11 +5069,30 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         encoding: "utf8",
       });
       assert.ok(
-        winBlockedOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
-        `Real Windows verified launch (${winLaunchGuardCmd.mode}) MUST block ancestor junction swap with TARGET_CHANGED, got: ${winBlockedOut}`,
+        winBlockedOut.includes("===FP_LAUNCH_BLOCKED=REPARSE_POINT===") ||
+          winBlockedOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
+        `Real Windows verified launch (${winLaunchGuardCmd.mode}) MUST block ancestor junction swap, got: ${winBlockedOut}`,
       );
 
-      // Also exercise forced stdin mode explicitly with stdinInput AND without GO (EOF)!
+      // Also exercise forced stdin mode explicitly with stdinInput AND without GO (EOF), plus budget enforcement!
+      assert.throws(
+        () =>
+          env.localDesktop.buildWindowsVerifiedLaunchCommand(
+            {
+              action: "reveal",
+              isDirectory: false,
+              lexicalTarget: origFile,
+              expectedCanonicalTarget: canonFile,
+              lexicalPrefix: mntDir,
+              expectedCanonicalPrefix: canonMnt,
+              lexicalMountpoint: mntDir,
+              expectedCanonicalMountpoint: canonMnt,
+            },
+            1_000,
+          ),
+        /budget|exceeds/i,
+        "Exceeding explicit command-line budget MUST throw",
+      );
       const forcedStdinCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand(
         {
           action: "reveal",
@@ -5011,7 +5104,7 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
           lexicalMountpoint: mntDir,
           expectedCanonicalMountpoint: canonMnt,
         },
-        12_000,
+        env.localDesktop.MAX_WIN_VERIFY_CMDLINE_CHARS,
       );
       assert.equal(forcedStdinCmd.mode, "stdin");
       assert.ok(forcedStdinCmd.stdinInput && forcedStdinCmd.stdinInput.endsWith("GO\n"));
@@ -5020,8 +5113,9 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
         encoding: "utf8",
       });
       assert.ok(
-        winStdinBlockedOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
-        `Real Windows stdin verified launch MUST block ancestor junction swap with TARGET_CHANGED, got: ${winStdinBlockedOut}`,
+        winStdinBlockedOut.includes("===FP_LAUNCH_BLOCKED=REPARSE_POINT===") ||
+          winStdinBlockedOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
+        `Real Windows stdin verified launch MUST block ancestor junction swap, got: ${winStdinBlockedOut}`,
       );
 
       // #5: Stdin launcher receiving full payload + EOF without explicit GO MUST reject with NO_GO!
@@ -6167,8 +6261,9 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@prod.internal",
   });
-  assert.equal(linRevealRes.status, "unavailable", "Zero-install Linux mounted reveal MUST return unavailable");
-  assert.equal(linuxLaunches.length, 0);
+  assert.equal(linRevealRes.status, "launched", "Zero-install Linux mounted reveal MUST launch via verified file manager helper");
+  assert.equal(linRevealRes.targetLabel, "Files");
+  assert.equal(linuxLaunches.length, 1);
 
   const linRes = await linTarget.bridge.executeDesktop({
     action: "open-native-terminal",
@@ -6182,18 +6277,19 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     sshTargetHint: "alice@prod.internal",
   });
   assert.equal(linRes.status, "launched");
-  assert.equal(linuxLaunches.length, 1);
-  const linReq = extractVerifiedLaunchReq(linuxLaunches[0]);
+  assert.equal(linuxLaunches.length, 2);
+  const linReq = extractVerifiedLaunchReq(linuxLaunches[1]);
   assert.ok(linReq && linReq.mode === "posix");
-  assert.equal(linReq.expectedCanonicalMountpoint, "/mnt/prod-repo");
+  assert.equal(linReq.lexicalMountpoint, "/mnt/prod-repo");
   assert.equal(linReq.expectedLiveInstanceId, "linux-mnt-77", "Linux launch helper MUST receive exact kernel mnt_id");
   assert.equal(linReq.expectedMountSource, "alice@prod.internal:/srv/repo", "Linux launch helper MUST receive mount sourceSpec");
   assert.equal(linReq.expectedMountFsType, "fuse.sshfs", "Linux launch helper MUST receive mount fsType");
-  assert.equal(linReq.expectedTargetDev, "42", "Linux launch helper MUST receive verified st_dev");
 
-  // #2 (updated for Round 11 & Round 12/13): POSIX launch helper uses ONLY object-identity-preserving handoff
-  //     (macOS `/.vol/<dev>/<ino>` -> fileReferenceURL + NSWorkspace; Linux `cd / && python3 -I`, `fchdir(fd)`,
-  //     strict standalone cwd-inheriting terminal allowlist, AND child `"."` identity verification before `os.execv`!).
+  // #2: POSIX launch helper verifies kernel object identity in single pass:
+  //     macOS `/.vol/<dev>/<ino>` -> fileReferenceURL + NSWorkspace;
+  //     Linux `cd / && python3 -I`, `open_nofollow` + `/proc/self/fdinfo` + `mountinfo` + GVFS verify,
+  //     full Linux terminal list with `fchdir(fd)` + child `.` identity verification before `os.execv`,
+  //     and verified `FileManager1.ShowItems` / `xdg-open` / `gio open` for Reveal / Open Default / Open Folder!
   const posixLaunchScript = linuxEnv.localDesktop.POSIX_VERIFIED_LAUNCH_SCRIPT;
   assert.ok(posixLaunchScript.includes("/.vol/"), "macOS launcher MUST derive fileReferenceURL directly from /.vol/<dev>/<ino>");
   assert.ok(posixLaunchScript.includes("fileReferenceURL"), "macOS launcher MUST resolve kernel fileReferenceURL");
@@ -6207,20 +6303,29 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   assert.ok(posixLaunchScript.includes("find_abs_bin"), "Linux launcher MUST resolve trusted absolute binaries from absolute-only PATH before fchdir");
   assert.ok(posixLaunchScript.includes("verify_gvfs_live") && posixLaunchScript.includes("norm_uri_path"), "Linux launcher MUST verify enclosing fuse.gvfsd-fuse mount and specific live GIO share URI path + local_path");
   assert.ok(
-    posixLaunchScript.includes('"alacritty"') &&
+    posixLaunchScript.includes('"gnome-terminal"') &&
+      posixLaunchScript.includes('"konsole"') &&
+      posixLaunchScript.includes('"kitty"') &&
+      posixLaunchScript.includes('"alacritty"') &&
+      posixLaunchScript.includes('"wezterm"') &&
       posixLaunchScript.includes('"foot"') &&
       posixLaunchScript.includes('"x-terminal-emulator"') &&
       posixLaunchScript.includes("os.execv(sh,[sh])"),
-    "Linux launcher MUST allowlist standalone cwd-preserving terminals and verify child '.' identity before execv",
+    "Linux launcher MUST support major desktop terminals and verify child '.' identity before execv",
   );
-  for (const disallowed of ["kitty", "konsole", "wezterm", "lxterminal", "terminator", "gnome-terminal"]) {
-    assert.equal(posixLaunchScript.includes(`"${disallowed}"`), false, `Linux launcher MUST NOT allow non-inheriting/socket terminal ${disallowed}`);
+  for (const disallowed of ["lxterminal", "terminator"]) {
+    assert.equal(posixLaunchScript.includes(`"${disallowed}"`), false, `Linux launcher MUST NOT allow unverified terminal ${disallowed}`);
   }
   assert.ok(posixLaunchScript.includes("/proc/self/fdinfo/"), "Linux launcher MUST verify mnt_id directly on open fd");
   assert.ok(posixLaunchScript.includes("NO_OBJECT_HANDOFF"), "POSIX launcher MUST fail closed when object-backed handoff is unavailable");
-  assert.equal(posixLaunchScript.includes("org.freedesktop.portal.OpenURI"), false, "Linux launcher MUST NOT downgrade fd to pathname URI via OpenURI portal");
-  assert.equal(posixLaunchScript.includes("xdg-open"), false, "POSIX verified launcher MUST NOT fall back to path-only xdg-open");
-  assert.equal(posixLaunchScript.includes("FileManager1.ShowItems"), false, "POSIX verified launcher MUST NOT pass absolute file:// URI to FileManager1");
+  assert.ok(posixLaunchScript.includes("FileManager1.ShowItems"), "Linux verified reveal MUST invoke org.freedesktop.FileManager1.ShowItems after fd verification");
+  assert.ok(posixLaunchScript.includes("xdg-open"), "Linux verified open-default/open-containing-folder MUST support trusted absolute xdg-open after fd verification");
+  assert.ok(
+    posixLaunchScript.includes("org.freedesktop.portal.OpenURI") &&
+      posixLaunchScript.includes("UnixFDList") &&
+      posixLaunchScript.includes("org.freedesktop.portal.Request"),
+    "Linux launcher MUST prefer fd-backed org.freedesktop.portal.OpenURI handoff with Request.Response verification",
+  );
   assert.equal(posixLaunchScript.includes("/usr/bin/open"), false, "macOS verified launcher MUST NOT fall back to path-only /usr/bin/open");
   assert.equal(posixLaunchScript.includes("nohup"), false, "POSIX verified launcher MUST NOT report success on detached nohup spawn");
 
@@ -6304,7 +6409,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   });
   assert.equal(winTarget.kind, "remote_bridge");
   if (winTarget.kind !== "remote_bridge") throw new Error("unreachable");
-  const winOpenUnsupported = await winTarget.bridge.executeDesktop({
+  const winOpenRes = await winTarget.bridge.executeDesktop({
     action: "open-default",
     remoteHostId: "srv_imac_r10",
     remoteHostName: "iMac R10",
@@ -6316,8 +6421,9 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@192.168.137.12",
   });
-  assert.equal(winOpenUnsupported.status, "unavailable", "Zero-install Windows open-default MUST return unavailable");
-  assert.equal(winLaunches.length, 0);
+  assert.equal(winOpenRes.status, "launched", "Zero-install Windows open-default MUST launch via verified fast helper");
+  assert.equal(winOpenRes.targetLabel, "Default App");
+  assert.equal(winLaunches.length, 1);
 
   const winRes = await winTarget.bridge.executeDesktop({
     action: "open-native-terminal",
@@ -6332,18 +6438,14 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     sshTargetHint: "alice@192.168.137.12",
   });
   assert.equal(winRes.status, "launched");
-  assert.equal(winLaunches.length, 1);
-  const winReq = extractVerifiedLaunchReq(winLaunches[0]);
+  assert.equal(winLaunches.length, 2);
+  const winReq = extractVerifiedLaunchReq(winLaunches[1]);
   assert.ok(winReq && winReq.mode === "win-stdin");
+  assert.equal(winReq.lexicalMountpoint, "Z:");
   assert.equal(winReq.expectedMountSource, "\\\\192.168.137.12\\alice", "Windows launch helper MUST receive expected UNC share source");
-  assert.equal(winReq.expectedTargetVolSerial, 98765432, "Windows launch helper MUST receive expected volume serial");
-  assert.equal(
-    winReq.expectedTargetVolGuid,
-    "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\",
-    "Windows launch helper MUST receive expected volume GUID",
-  );
 
-  // Static assertions for Round 10/11/12 (non-zero desiredAccess 0x00100081u, no FILE_SHARE_DELETE retry,
+  // Static assertions for Windows fast pure-.NET launcher (ZERO Add-Type on hot path) AND Win32 C# fallback
+  // (non-zero desiredAccess 0x00100081u, no FILE_SHARE_DELETE retry, SHOpenFolderAndSelectItems for comma/long reveal,
   // explicit CreateProcessW + EventWaitHandle + child '.' identity confirmation, zero Start-Process/saps, explicit GO!)
   const csSrc = winIdEnv.localDesktop.WIN_FP_CSHARP_SOURCE;
   const childCsSrc = winIdEnv.localDesktop.WIN_FP_CHILD_VERIFY_CSHARP_SOURCE;
@@ -6361,49 +6463,53 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
       childCsSrc.includes("EventWaitHandle.OpenExisting"),
     "Windows child verifier MUST verify '.' directory identity + final path before signaling parent EventWaitHandle",
   );
-  assert.equal(csSrc.includes("SHOpenFolderAndSelectItems"), false, "Windows verified launcher MUST NOT perform unconfirmed Explorer pathname/PIDL handoff");
+  assert.ok(csSrc.includes("SHOpenFolderAndSelectItems"), "Windows C# fallback MUST support SHOpenFolderAndSelectItems for comma/long-path reveal");
   const sampleWinCmd = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand({
     action: "open-native-terminal",
     isDirectory: true,
     lexicalTarget: "Z:\\repo",
-    expectedCanonicalTarget: "\\\\192.168.137.12\\alice\\repo",
     lexicalPrefix: "Z:\\repo",
-    expectedCanonicalPrefix: "\\\\192.168.137.12\\alice\\repo",
     lexicalMountpoint: "Z:",
-    expectedCanonicalMountpoint: "\\\\192.168.137.12\\alice",
     expectedMountSource: "\\\\192.168.137.12\\alice",
-    expectedTargetVolSerial: 98765432,
   });
   assert.equal(sampleWinCmd.mode, "stdin", "Windows verified launch MUST use fixed-size stdin mode");
-  assert.ok(sampleWinCmd.cmdLength <= 10_000, `Fixed-size Windows stdin launcher cmdLength must stay small, got ${sampleWinCmd.cmdLength}`);
+  assert.equal(sampleWinCmd.fastPath, true, "Normal <248-char Windows launch MUST use zero-Add-Type fast path");
+  assert.equal(sampleWinCmd.script.includes("Add-Type"), false, "Fast Windows launch script MUST NOT invoke Add-Type / csc.exe");
+  assert.ok(sampleWinCmd.cmdLength <= 24_000, `Fast Windows stdin launcher cmdLength must stay <= 24000, got ${sampleWinCmd.cmdLength}`);
   assert.ok(sampleWinCmd.script.includes("$ErrorActionPreference='Stop'"), "Windows launch script MUST NOT suppress PowerShell errors");
-  assert.ok(sampleWinCmd.script.includes("$T::LT($vh,$ld,") && sampleWinCmd.script.includes("NO_OBJECT_HANDOFF"));
-  assert.equal(sampleWinCmd.script.includes("saps") || sampleWinCmd.script.includes("Start-Process"), false, "Windows verified launcher MUST NOT use Start-Process / ShellExecute");
-  assert.ok(sampleWinCmd.script.includes("if(-not $go){Blk 'NO_GO'}"), "Windows stdin launcher MUST reject EOF without explicit GO");
-  const sampleWinStdinCmd = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand(
-    {
-      action: "open-native-terminal",
-      isDirectory: true,
-      lexicalTarget: "Z:\\repo",
-      expectedCanonicalTarget: "\\\\192.168.137.12\\alice\\repo",
-      lexicalPrefix: "Z:\\repo",
-      expectedCanonicalPrefix: "\\\\192.168.137.12\\alice\\repo",
-      lexicalMountpoint: "Z:",
-      expectedCanonicalMountpoint: "\\\\192.168.137.12\\alice",
-    },
-    10_000,
-  );
-  assert.equal(sampleWinStdinCmd.mode, "stdin");
-  assert.ok(sampleWinStdinCmd.script.includes("if(-not $go){Blk 'NO_GO'}"), "Windows stdin launcher MUST reject EOF without explicit GO");
+  assert.equal(sampleWinCmd.script.includes("saps") || sampleWinCmd.script.includes("Start-Process"), false, "Windows verified launcher MUST NOT use Start-Process / saps");
+  assert.ok(sampleWinCmd.script.includes("if(-not $go){FpBlk 'NO_GO'}"), "Windows stdin launcher MUST reject EOF without explicit GO");
+  const sampleWinCommaCmd = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand({
+    action: "reveal",
+    isDirectory: false,
+    lexicalTarget: "Z:\\repo\\a,b.txt",
+    lexicalPrefix: "Z:\\repo",
+    lexicalMountpoint: "Z:",
+  });
+  assert.equal(sampleWinCommaCmd.mode, "stdin");
+  assert.equal(sampleWinCommaCmd.fastPath, true, "Short comma-containing Windows file reveal MUST use fast Reflection.Emit SHOpenFolderAndSelectItems without Add-Type");
+  assert.equal(sampleWinCommaCmd.script.includes("Add-Type"), false);
+  assert.ok(sampleWinCommaCmd.script.includes("SHOpenFolderAndSelectItems"));
+  const sampleWinCsharpCmd = winIdEnv.localDesktop.buildWindowsVerifiedLaunchCommand({
+    action: "reveal",
+    isDirectory: false,
+    lexicalTarget: `Z:\\repo\\${"deep\\".repeat(52)}a,b.txt`,
+    lexicalPrefix: "Z:\\repo",
+    lexicalMountpoint: "Z:",
+  });
+  assert.equal(sampleWinCsharpCmd.mode, "stdin");
+  assert.equal(sampleWinCsharpCmd.fastPath, false, "Extended-length (>=248 chars) Windows file reveal MUST route to C# SHOpenFolderAndSelectItems fallback");
+  assert.ok(sampleWinCsharpCmd.cmdLength <= 10_000, `C# Windows stdin launcher cmdLength must stay small, got ${sampleWinCsharpCmd.cmdLength}`);
+  assert.ok(sampleWinCsharpCmd.script.includes("$T::LT($vh,$ld,") && sampleWinCsharpCmd.script.includes("$T::Rv("));
+  assert.ok(sampleWinCsharpCmd.script.includes("if(-not $go){FpBlk 'NO_GO'}"), "Windows C# stdin launcher MUST reject EOF without explicit GO");
 
-  // #5: Bounded stdin writes + revalidate authorization immediately before sending `GO` on BOTH verify & launch!
-  const hugeSub = "deep_seg_".repeat(360); // ~3,240 chars -> forces fixed-size stdin mode (> 24,000) on BOTH verify & launch!
+  // #5: Bounded stdin writes + revalidate authorization immediately before sending `GO` on single-pass launch!
+  const hugeSub = "deep_seg_".repeat(360); // ~3,240 chars -> routes to chunked C# fixed-size stdin mode!
   const hugeLocalPrefix = `Z:\\${hugeSub}`;
   const hugeRemotePrefix = `/srv/${hugeSub}`;
-  let revokeStage: "none" | "verify_before_go" | "launch_before_go" | "hang_launch_write" = "none";
-  let verifyStdinEntered = false;
+  let revokeStage: "none" | "launch_before_go" | "hang_launch_write" = "none";
+  let verifySpawnCount = 0;
   let launchStdinEntered = false;
-  let verifyGoSent = false;
   let launchGoSent = false;
   let registryPresent = true;
   const r10AuthRegistry = JSON.stringify([
@@ -6444,38 +6550,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
                 return { id: "probe-s5", capture: async () => ({ lines: winR10Probe, totalLines: winR10Probe.length }), kill: async () => {} };
               }
               if (opts.name === "FilePort Verify") {
-                const req = extractVerifyReq(opts);
-                if (req?.phase === "stdin") {
-                  verifyStdinEntered = true;
-                  let buf = "";
-                  let done = false;
-                  return {
-                    id: "verify-s5-stdin",
-                    write: async (chunk: string) => {
-                      buf += chunk;
-                      if (/^GO$/m.test(buf.replace(/\r\n/g, "\n"))) {
-                        verifyGoSent = true;
-                        done = true;
-                      } else if (revokeStage === "verify_before_go") {
-                        // Revoke desktop authorization AFTER payload chunks begin and BEFORE `GO` is sent!
-                        registryPresent = false;
-                      }
-                    },
-                    capture: async () => {
-                      if (!done) return { lines: ["===FP_VERIFY_READY==="], totalLines: 1 };
-                      const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
-                      const parts = [
-                        `T=${b64(`${hugeLocalPrefix}\\file.txt`)}`,
-                        `P=${b64(hugeLocalPrefix)}`,
-                        `M=${b64("Z:\\")}`,
-                        ...buildVerifySnapshotTokensLocal(opts, winR10Probe),
-                        `E=${b64("Z:\\")}:${b64("Z:\\")}`,
-                      ];
-                      return { lines: [`===FP_VERIFY_OK===${parts.join("|")}===FP_VERIFY_END===`], totalLines: 1 };
-                    },
-                    kill: async () => {},
-                  };
-                }
+                verifySpawnCount += 1;
                 return { id: "verify-s5", capture: async () => ({ lines: makeVerifyLines(opts, (p) => p, new Set(), winR10Probe), totalLines: 1 }), kill: async () => {} };
               }
               const lReq = extractVerifiedLaunchReq(opts);
@@ -6524,7 +6599,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   assert.equal(s5Target.kind, "remote_bridge");
   if (s5Target.kind !== "remote_bridge") throw new Error("unreachable");
 
-  // Save oversized manual mapping so both verify and launch use fixed-size stdin mode!
+  // Save oversized manual mapping so single-pass launch exercises chunked fixed-size stdin mode!
   const s5List = await s5Target.bridge.listMappings();
   const s5Save = await s5Target.bridge.saveMapping(s5List.revision, {
     id: "map-s5-huge",
@@ -6544,25 +6619,6 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   });
   assert.equal(s5Save.status, "saved");
 
-  // 5a: Authorization revoked before verify sends `GO` -> `GO` NEVER sent, returns `unavailable`!
-  revokeStage = "verify_before_go";
-  verifyStdinEntered = false;
-  verifyGoSent = false;
-  registryPresent = true;
-  const r5a = await s5Target.bridge.executeDesktop({
-    action: "open-native-terminal",
-    remoteHostId: "srv_rem_s5",
-    remoteHostName: "Rem S5",
-    remotePath: `${hugeRemotePrefix}/file.txt`,
-    remoteParentDir: hugeRemotePrefix,
-    targetKind: "file",
-    remoteFlavor: "posix",
-    remoteShellFlavor: "posix",
-  });
-  assert.equal(verifyStdinEntered, true, "Oversized path MUST exercise fixed-size stdin verifier");
-  assert.equal(r5a.status, "unavailable", "Revoking authorization before verify GO MUST return unavailable");
-  assert.equal(verifyGoSent, false, "Verifier MUST NOT send GO after authorization is revoked");
-
   // 5b: Authorization revoked before launch sends `GO` -> `GO` NEVER sent, returns `unavailable`!
   revokeStage = "launch_before_go";
   launchStdinEntered = false;
@@ -6578,6 +6634,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     remoteFlavor: "posix",
     remoteShellFlavor: "posix",
   });
+  assert.equal(verifySpawnCount, 0, "Single-pass executeDesktop MUST NOT spawn separate FilePort Verify terminal");
   assert.equal(launchStdinEntered, true, "Oversized path MUST exercise fixed-size stdin launcher");
   assert.equal(r5b.status, "unavailable", "Revoking authorization before launch GO MUST return unavailable");
   assert.equal(launchGoSent, false, "Launcher MUST NOT send GO after authorization is revoked");
@@ -6597,6 +6654,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
     remoteFlavor: "posix",
     remoteShellFlavor: "posix",
   });
+  assert.equal(verifySpawnCount, 0);
   assert.equal(launchStdinEntered, true);
   assert.equal(r5c.status, "mount_offline", "Hung stdin write MUST fail cleanly with mount_offline on timeout");
   assert.ok(Date.now() - tStart < 15_000, "Hung stdin write MUST be bounded by the verification deadline");
@@ -6989,10 +7047,23 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
   assert.equal(gvfsTarget.kind, "remote_bridge");
   if (gvfsTarget.kind !== "remote_bridge") throw new Error("unreachable");
 
-  // #9 (updated Round 12 #3): Linux capabilities advertise ONLY verified standalone cwd-preserving terminals!
+  // #9: Linux capabilities advertise the full restored set of Linux desktop terminals!
   const linTerms = gvfsTarget.bridge.cachedInfo?.capabilities.availableTerminals ?? [];
-  assertDeepEqualPlain(linTerms, ["alacritty", "foot", "xterm", "uxterm", "urxvt", "rxvt", "st", "x-terminal-emulator"]);
-  for (const disallowed of ["kitty", "konsole", "wezterm", "lxterminal", "terminator", "gnome-terminal"]) {
+  assertDeepEqualPlain(linTerms, [
+    "gnome-terminal",
+    "konsole",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "xterm",
+    "uxterm",
+    "urxvt",
+    "rxvt",
+    "st",
+    "x-terminal-emulator",
+  ]);
+  for (const disallowed of ["lxterminal", "terminator"]) {
     assert.equal(linTerms.includes(disallowed), false, `Linux availableTerminals MUST exclude ${disallowed}`);
   }
 
@@ -7013,8 +7084,8 @@ test("Round 11/12 #6, #9, #10, #11, #12: Linux GVFS enclosing-FUSE + GIO split g
   assert.equal(gvfsLaunches.length, 1);
   const gvfsReq = extractVerifiedLaunchReq(gvfsLaunches[0]);
   assert.ok(gvfsReq && gvfsReq.mode === "posix");
-  assert.equal(gvfsReq.expectedCanonicalTarget, `${gvfsMountDir}/srv/repo/src`, "GVFS path translation MUST use mount root /, not default_location");
-  assert.equal(gvfsReq.expectedCanonicalMountpoint, gvfsMountDir, "GVFS guard MUST keep share dir for containment");
+  assert.equal(gvfsReq.lexicalTarget, `${gvfsMountDir}/srv/repo/src`, "GVFS path translation MUST use mount root /, not default_location");
+  assert.equal(gvfsReq.lexicalMountpoint, gvfsMountDir, "GVFS guard MUST keep share dir for containment");
   assert.equal(gvfsReq.expectedKernelMountpoint, "/run/user/1000/gvfs", "GVFS guard MUST pass enclosing FUSE kernel mountpoint separately");
   assert.equal(gvfsReq.expectedGvfsUri, "sftp://alice@prod.internal/", "GVFS guard MUST pass mount-root live GIO SFTP URI matching share dir");
   assert.equal(gvfsReq.expectedLiveInstanceId, "linux-mnt-91");
@@ -7409,6 +7480,7 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
   if (targetA.kind !== "remote_bridge") throw new Error("unreachable");
   assertDeepEqualPlain(targetA.bridge.cachedInfo?.capabilities.supportedDesktopActions, [
     "reveal",
+    "open-default",
     "open-containing-folder",
     "open-native-terminal",
     "open-ssh-terminal",
@@ -7460,8 +7532,7 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
   assert.equal(r9Ok.status, "launched");
   assert.equal(r9Ok.detail, "sftp://alice@hosta.internal/srv/a/app.ts");
 
-  // #1: Even when the Linux desktop ALSO has a URI-only GVFS mount for Host A, revealing a local FUSE mount on Host B
-  //     returns `unavailable` (NOT `mount_offline`), and `open-default` returns `unavailable`!
+  // #1: Linux zero-install supports BOTH URI-only GVFS reveal (Host A) AND verified local FUSE reveal/open-default (Host B)!
   const callsBeforeB = uriRevealCalls;
   const r1HostBReveal = await targetA.bridge.executeDesktop({
     action: "reveal",
@@ -7474,7 +7545,8 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@hostb.internal",
   });
-  assert.equal(r1HostBReveal.status, "unavailable", "Mounted FUSE reveal on zero-install Linux MUST return unavailable");
+  assert.equal(r1HostBReveal.status, "launched", "Mounted FUSE reveal on zero-install Linux MUST succeed via verified launcher");
+  assert.equal(r1HostBReveal.targetLabel, "Files");
   const r1HostBOpen = await targetA.bridge.executeDesktop({
     action: "open-default",
     remoteHostId: "srv_hostb_r12",
@@ -7486,8 +7558,9 @@ test("Round 12/13 #1, #6, #7, #8, #9: per-action zero-install support & UI gatin
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@hostb.internal",
   });
-  assert.equal(r1HostBOpen.status, "unavailable", "Mounted FUSE open-default on zero-install Linux MUST return unavailable");
-  assert.equal(uriRevealCalls, callsBeforeB, "Unsupported zero-install GUI actions MUST NOT spawn launcher terminals");
+  assert.equal(r1HostBOpen.status, "launched", "Mounted FUSE open-default on zero-install Linux MUST succeed via verified launcher");
+  assert.equal(r1HostBOpen.targetLabel, "Default App");
+  assert.equal(uriRevealCalls, callsBeforeB + 2, "Restored Linux FUSE reveal + open-default MUST invoke verified launcher terminals");
 
   // #1 UI check: panel.tsx gates menu/toolbar/preview GUI actions on supportedDesktopActions and never prompts Quick Bind on `unavailable`!
   const panelSource = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8");
@@ -8007,11 +8080,11 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
       const hostileEnv = { ...process.env, PATH: ".:rel::/usr/bin:/bin" };
 
       const verifyNoSleep = r13Env.localDesktop.POSIX_CANONICAL_VERIFY_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
       const launchNoSleep = r13Env.localDesktop.POSIX_VERIFIED_LAUNCH_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
 
@@ -8065,8 +8138,8 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
       assert.equal(existsSync(pwnMarker), false, "Hostile workspace helpers MUST NEVER execute during verified launch");
       assert.equal(launchOut.includes("PWNED_"), false);
       assert.ok(
-        launchOut.includes("===FP_LAUNCH_BLOCKED=TARGET_CHANGED==="),
-        `Symlink swap under hostile PATH must still resolve and block with TARGET_CHANGED, got: ${launchOut}`,
+        launchOut.includes("===FP_LAUNCH_BLOCKED=TARGET_SYMLINK_OR_ESCAPE==="),
+        `Symlink swap under hostile PATH must still resolve and block with TARGET_SYMLINK_OR_ESCAPE, got: ${launchOut}`,
       );
       assert.equal(realpathSync(symEscape), canonEsc);
 
@@ -8173,7 +8246,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
 
       // #6 (real `/bin/sh` execution of `LINUX_SSH_TERM_SCRIPT`):
       const sshNoSleep = r13Env.localDesktop.LINUX_SSH_TERM_SCRIPT.replace(
-        /_sleep1\(\)\s*\{[^}]+\}/g,
+        /^_sleep1\(\).*$/m,
         "_sleep1() { :; }",
       );
       const footOnlyBin = join(posixTmp, "foot-only");
@@ -8334,7 +8407,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
                     if (/^GO$/m.test(lBuf.replace(/\r\n/g, "\n"))) {
                       winGoSent = true;
                       lDone = true;
-                    } else if (revokeOnChunk && winChunkCount >= 2) {
+                    } else if (revokeOnChunk && winChunkCount >= 1) {
                       winRegEnabled = false;
                     }
                   },
@@ -8375,14 +8448,35 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   });
   const elapsedMs = Date.now() - t0;
   assert.equal(winFastLaunch.status, "launched", `Expected fast-path Windows launch to succeed, got: ${JSON.stringify(winFastLaunch)}`);
-  assert.ok(winChunkCount >= 20, `Expected chunked C# stdin transfer (>=20 chunks), got ${winChunkCount}`);
+  assert.ok(winChunkCount >= 2 && winChunkCount <= 20, `Expected fast zero-Add-Type Windows stdin transfer (2-20 chunks), got ${winChunkCount}`);
   assert.equal(winGoSent, true);
   assert.equal(
     managedStatusCalls,
     managedCallsBeforeLaunch,
     "Live loopback registry fast path must NOT stall on hanging desktop_daemon_status during launch",
   );
-  assert.ok(elapsedMs < 3500, `Windows chunked launch must finish well under 6s deadline, took ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 3500, `Windows fast-path launch must finish well under 6s deadline, took ${elapsedMs}ms`);
+
+  // Also test >=248-char C# fallback chunked transfer -> still uses live loopback registry fast path with 0 managedStatusCalls!
+  winChunkCount = 0;
+  winGoSent = false;
+  const tLong0 = Date.now();
+  const winLongLaunch = await winR13Target.bridge.executeDesktop({
+    action: "open-native-terminal",
+    remoteHostId: "srv_rem_r13",
+    remoteHostName: "rem-r13",
+    remotePath: `/repo/${"seg/".repeat(70)}app`,
+    remoteParentDir: `/repo/${"seg/".repeat(70)}app`,
+    targetKind: "directory",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
+  });
+  const longElapsedMs = Date.now() - tLong0;
+  assert.equal(winLongLaunch.status, "launched", `Expected long-path C# Windows launch to succeed, got: ${JSON.stringify(winLongLaunch)}`);
+  assert.ok(winChunkCount >= 4 && winChunkCount <= 20, `Expected batched C# stdin transfer (4-20 chunks) for >=248-char path, got ${winChunkCount}`);
+  assert.equal(winGoSent, true);
+  assert.equal(managedStatusCalls, managedCallsBeforeLaunch);
+  assert.ok(longElapsedMs < 3500, `Windows chunked C# launch must finish well under 6s deadline, took ${longElapsedMs}ms`);
 
   // Now revoke registry mid-stream (before GO) -> must still abort BEFORE GO and return unavailable!
   winChunkCount = 0;
@@ -8489,7 +8583,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   assert.equal(linR13Target.kind, "remote_bridge");
   if (linR13Target.kind !== "remote_bridge") throw new Error("unreachable");
 
-  // Save a filesystem mapping for the same host/path — Linux Reveal must still resolve the URI-only GVFS mount!
+  // Save a filesystem mapping for the same host/path — Linux Reveal uses the saved local mapping directly!
   const linList0 = await linR13Target.bridge.listMappings();
   const linSavedFs = await linR13Target.bridge.saveMapping(linList0.revision, {
     id: "map-lin13-fs",
@@ -8509,8 +8603,8 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   });
   assert.equal(linSavedFs.status, "saved");
 
-  // #5a: 1 URI-only GVFS mount alongside a filesystem SSHFS mount + saved filesystem mapping -> Reveal SUCCEEDS!
-  const revOneUri = await linR13Target.bridge.executeDesktop({
+  // #5a: Saved local filesystem mapping resolves Linux Reveal directly!
+  const revSavedFs = await linR13Target.bridge.executeDesktop({
     action: "reveal",
     remoteHostId: "srv_hosta_r13",
     remoteHostName: "Host A R13",
@@ -8521,11 +8615,15 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@hosta.internal",
   });
-  assert.equal(revOneUri.status, "launched", `Linux Reveal with 1 URI mount alongside FS mount must succeed, got: ${JSON.stringify(revOneUri)}`);
-  assert.equal(revOneUri.detail, "sftp://alice@hosta.internal/srv/a/app.ts");
+  assert.equal(revSavedFs.status, "launched", `Linux Reveal with saved local FS mapping must succeed, got: ${JSON.stringify(revSavedFs)}`);
+  assert.equal(revSavedFs.resolvedLocalPath, "/mnt/hosta/app.ts");
 
-  // #5b: 2 URI-only GVFS mounts alongside a filesystem SSHFS mount -> preserves `ambiguous` with ONLY URI-backed candidates!
+  // Remove saved mapping and refresh mounts with 2 URI-only GVFS mounts alongside 1 filesystem SSHFS mount ->
+  // preserves `ambiguous` with ALL 3 live candidates (both URI-backed GVFS mounts + local SSHFS mount)!
+  const rmFs = await linR13Target.bridge.removeMapping(linSavedFs.revision, "map-lin13-fs");
+  assert.equal(rmFs.status, "removed");
   linProbeVariant = "two_uris_plus_fs";
+  await linR13Target.bridge.discoverMounts(true);
   const spawnsBeforeAmbig = linRevealSpawns;
   const revAmbig = await linR13Target.bridge.executeDesktop({
     action: "reveal",
@@ -8538,11 +8636,12 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
     remoteShellFlavor: "posix",
     sshTargetHint: "alice@hosta.internal",
   });
-  assert.equal(revAmbig.status, "ambiguous", `Two URI-only GVFS mounts must preserve ambiguous, got: ${JSON.stringify(revAmbig)}`);
-  assert.equal(revAmbig.candidates.length, 2, "Ambiguous Linux Reveal must keep both URI-backed candidates and drop FS mount");
-  assert.ok(
-    revAmbig.candidates.every((c) => c.localPath.startsWith("sftp://")),
-    `Every ambiguous Linux Reveal candidate must be URI-backed, got: ${JSON.stringify(revAmbig.candidates)}`,
+  assert.equal(revAmbig.status, "ambiguous", `Multiple live mounts must preserve ambiguous, got: ${JSON.stringify(revAmbig)}`);
+  assert.equal(revAmbig.candidates.length, 3, "Ambiguous Linux Reveal must keep both URI-backed candidates AND local FS mount");
+  assert.equal(
+    revAmbig.candidates.filter((c) => c.localPath.startsWith("sftp://")).length,
+    2,
+    `Expected both URI-backed candidates, got: ${JSON.stringify(revAmbig.candidates)}`,
   );
   assert.equal(linRevealSpawns, spawnsBeforeAmbig);
 

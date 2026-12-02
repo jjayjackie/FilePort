@@ -224,6 +224,7 @@ function extractVerifiedLaunchDetails(opts: { command?: string; args?: string[] 
 }
 
 function isMockVerifiedLaunchTerminal(opts: { name?: string; command?: string; args?: string[] }): boolean {
+  if (opts.name === "FilePort SSH") return true;
   return (
     (opts.name === "FilePort Reveal" || opts.name === "FilePort Open" || opts.name === "FilePort Terminal") &&
     extractVerifiedLaunchDetails(opts) !== null
@@ -1750,9 +1751,9 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     .filter((d): d is NonNullable<typeof d> => d !== null);
   assert.equal(macOpenCalls1.length, 1);
   assert.equal(macOpenCalls1[0].action, "reveal");
-  assert.equal(macOpenCalls1[0].expectedCanonicalTarget, "/Volumes/devbox/repo/src/main.c");
+  assert.equal(macOpenCalls1[0].lexicalTarget, "/Volumes/devbox/repo/src/main.c");
 
-  // Second click verifies mount freshness before launching Finder on the second path!
+  // Second click reuses fresh cached probe and runs ONE single daemon verify-and-launch invocation!
   const macReveal2 = await macBridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_ssh_linux",
@@ -1770,10 +1771,10 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     .filter((d): d is NonNullable<typeof d> => d !== null);
   assert.equal(macOpenCalls2.length, 2);
   assert.equal(macOpenCalls2[1].action, "reveal");
-  assert.equal(macOpenCalls2[1].expectedCanonicalTarget, "/Volumes/devbox/repo/README.md");
-  assert.equal(macProbeKills, 5, "Every fresh mount verification probe must be killed cleanly");
+  assert.equal(macOpenCalls2[1].lexicalTarget, "/Volumes/devbox/repo/README.md");
+  assert.equal(macProbeKills, 1, "Fresh cached probe must be reused across rapid launches without duplicate probes");
 
-  // 3. Windows Zero-Install Bridge: discovers Z:\ SSHFS-Win share, launches verified Explorer /select, AND supports custom saved mappings!
+  // 3. Windows Zero-Install Bridge: discovers Z:\ SSHFS-Win share, supports ALL 5 desktop actions including File Explorer reveal!
   const winBridge = await localDesktop.warmZeroInstallLocalDesktop({
     currentHostId: "srv_ssh_win_target",
     hosts: [
@@ -1784,7 +1785,7 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
   assert.ok(winBridge, "Expected zero-install Windows bridge");
   assert.equal(winProbeKills, 1);
 
-  const winRevealUnsupported = await winBridge.executeDesktop({
+  const winReveal = await winBridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_ssh_win_target",
     remoteHostName: "prod-box",
@@ -1794,11 +1795,19 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     targetKind: "file",
     action: "reveal",
   });
-  assert.equal(winRevealUnsupported.status, "unavailable");
+  assert.equal(winReveal.status, "launched");
+  assert.equal(winReveal.targetLabel, "File Explorer");
   assertDeepEqualPlain(winBridge.cachedInfo?.capabilities.supportedDesktopActions, [
+    "reveal",
+    "open-default",
+    "open-containing-folder",
     "open-native-terminal",
     "open-ssh-terminal",
   ]);
+  const winRevealLaunch = extractVerifiedLaunchDetails(winTerminalCalls.at(-1) ?? {});
+  assert.ok(winRevealLaunch, "Expected daemon-side fast Windows File Explorer launch");
+  assert.equal(winRevealLaunch.action, "reveal");
+  assert.equal(winRevealLaunch.lexicalTarget, "Z:\\src\\app.ts");
 
   const winTerm = await winBridge.executeDesktop({
     mode: "remote_mount",
@@ -1811,11 +1820,11 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
     action: "open-native-terminal",
   });
   assert.equal(winTerm.status, "launched");
-  assert.equal(winTerm.targetLabel, "PowerShell");
+  assert.equal(winTerm.targetLabel, "Windows Terminal");
   const winLaunch1 = extractVerifiedLaunchDetails(winTerminalCalls.at(-1) ?? {});
   assert.ok(winLaunch1, "Expected daemon-side verified Windows launch");
   assert.equal(winLaunch1.action, "open-native-terminal");
-  assert.equal(winLaunch1.expectedCanonicalTarget, "Z:\\src\\app.ts");
+  assert.equal(winLaunch1.lexicalTarget, "Z:\\src\\app.ts");
 
   // Custom saved mapping override (`saveMapping`) resolves immediately without local plugin!
   const listBefore = await winBridge.listMappings();
@@ -1849,7 +1858,7 @@ test("shared pure SHA-256 matches node:crypto and zero-install local desktop bri
   const winLaunch2 = extractVerifiedLaunchDetails(winTerminalCalls.at(-1) ?? {});
   assert.ok(winLaunch2, "Expected daemon-side verified Windows launch for custom mapping");
   assert.equal(winLaunch2.action, "open-native-terminal");
-  assert.equal(winLaunch2.expectedCanonicalTarget, "Y:\\custom\\data\\config.json");
+  assert.equal(winLaunch2.lexicalTarget, "Y:\\custom\\data\\config.json");
 });
 
 test("consecutive right-click suppresses native menu and retargets cleanly, and native multi-file anchor click opens multiple files", async () => {
@@ -2015,33 +2024,47 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
           create: async (opts: { command?: string; args?: string[]; name?: string }) => {
             winCalls.push(opts);
             const isProbe = opts.name === "FilePort Probe";
-            const isVerify = opts.name === "FilePort Verify";
-            let verifyLines: string[] = ["===FP_PATH_MISSING==="];
-            if (isVerify) {
+            if (!isProbe) {
               verifyCount += 1;
-              verifyLines = buildMockCanonicalVerifyLines(opts, (p) =>
-                p.toLowerCase().startsWith("z:\\valid_mount") ? p : null,
-              );
-            }
-            if (!isProbe && !isVerify) {
-              return makeMockVerifiedLaunchHandle(opts, `term-sync-${winCalls.length}`);
+              let stdinBuf = "";
+              let done = false;
+              let blocked = false;
+              return {
+                id: `term-sync-${winCalls.length}`,
+                write: async (chunk: string) => {
+                  stdinBuf += chunk;
+                  if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(stdinBuf)) {
+                    done = true;
+                    mockVerifiedLaunchStdinByOpts.set(opts, stdinBuf);
+                    const parsed = parseMockWindowsLaunchStdin(stdinBuf);
+                    blocked = !parsed.lexicalTarget.toLowerCase().startsWith("z:\\valid_mount");
+                  }
+                },
+                capture: async () => ({
+                  lines: !done
+                    ? ["===FP_LAUNCH_READY==="]
+                    : blocked
+                      ? ["===FP_LAUNCH_BLOCKED=TARGET_MISSING==="]
+                      : ["===FP_LAUNCH_OK==="],
+                  totalLines: 1,
+                }),
+                kill: async () => {},
+              };
             }
             return {
               id: `term-sync-${winCalls.length}`,
               capture: async () => ({
-                lines: isProbe
-                  ? [
-                      "WIN32",
-                      "HOME=C:\\Users\\victel",
-                      "GUI=1",
-                      "===FP_SMB===",
-                      "===FP_NET===",
-                      "===FP_VOL_OK=1===",
-                      "===FP_VOL===",
-                      "===FP_SSH===",
-                      "===FP_END===",
-                    ]
-                  : verifyLines,
+                lines: [
+                  "WIN32",
+                  "HOME=C:\\Users\\victel",
+                  "GUI=1",
+                  "===FP_SMB===",
+                  "===FP_NET===",
+                  "===FP_VOL_OK=1===",
+                  "===FP_VOL===",
+                  "===FP_SSH===",
+                  "===FP_END===",
+                ],
                 totalLines: 9,
               }),
               kill: async () => {},
@@ -2164,7 +2187,7 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
     assert.equal(settingsView.mappings.length, 1);
     assert.equal(settingsView.mappings[0].localPrefix, "X:\\wrong_folder");
 
-    // 3. Clicking Open External Terminal on the wrong mapping detects `===FP_PATH_MISSING===` and returns `mount_offline`!
+    // 3. Clicking Open External Terminal on the wrong mapping detects `TARGET_MISSING` in single-pass launch and returns `mount_offline`!
     const wrongReveal = await resolved.bridge.executeDesktop({
       mode: "remote_mount",
       remoteHostId: "srv_imac_ssh",
@@ -2175,7 +2198,6 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
       action: "open-native-terminal",
     });
     assert.equal(wrongReveal.status, "mount_offline");
-    assert.equal(winCalls.some((c) => extractVerifiedLaunchDetails(c) !== null), false);
 
     // 4. User fixes the mapping in place (`Z:\valid_mount`, same remotePrefix) -> overwrites old broken mapping!
     const saveFixed = await resolved.bridge.saveMapping(
@@ -2192,7 +2214,7 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
     assert.equal(saveFixed.mappings[0].localPrefix, "Z:\\valid_mount");
     assert.equal(changeEvents, 2);
 
-    // 5. First launch verifies `Z:\valid_mount` once and launches verified terminal; second re-verifies canonically!
+    // 5. First launch verifies `Z:\valid_mount` in ONE single-pass daemon invocation; second verifies second target in ONE pass!
     const countBeforeFixed = verifyCount;
     const okReveal1 = await resolved.bridge.executeDesktop({
       mode: "remote_mount",
@@ -2208,7 +2230,7 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
     const fixedLaunch = extractVerifiedLaunchDetails(winCalls.at(-1) ?? {});
     assert.ok(fixedLaunch, "Expected daemon-side verified launch");
     assert.equal(fixedLaunch.action, "open-native-terminal");
-    assert.equal(fixedLaunch.expectedCanonicalTarget, "Z:\\valid_mount\\repo\\app.ts");
+    assert.equal(fixedLaunch.lexicalTarget, "Z:\\valid_mount\\repo\\app.ts");
 
     const okReveal2 = await resolved.bridge.executeDesktop({
       mode: "remote_mount",
@@ -2220,7 +2242,7 @@ test("resolveUnifiedDesktopBridge routes GUI SSH host to local desktop, syncs si
       action: "open-native-terminal",
     });
     assert.equal(okReveal2.status, "launched");
-    assert.equal(verifyCount, countBeforeFixed + 2, "Every launch target path must be canonically verified on daemon");
+    assert.equal(verifyCount, countBeforeFixed + 2, "Every launch target path must be verified in one pass on daemon");
 
     // 6. Removing mapping deletes it and notifies subscribers
     const removed = await resolved.bridge.removeMapping(saveFixed.revision, saveFixed.mappings[0].id);
@@ -2365,7 +2387,7 @@ test("autoMaterializeMountMappings auto-saves SMB /Users/victel -> Z:\\, reveals
   const autoWinLaunch = extractVerifiedLaunchDetails(winCalls.at(-1) ?? {});
   assert.ok(autoWinLaunch, "Expected daemon-side verified Windows launch");
   assert.equal(autoWinLaunch.action, "open-native-terminal");
-  assert.equal(autoWinLaunch.expectedCanonicalTarget, "Z:\\Downloads\\File\\README.md");
+  assert.equal(autoWinLaunch.lexicalTarget, "Z:\\Downloads\\File\\README.md");
 
   // 3. Explicit user deletion suppresses passive auto-recreation...
   const delRes = await resolved.bridge.removeMapping(mat1.revision, mat1.mappings[0].id);
@@ -3659,9 +3681,9 @@ test("resolveUnifiedDesktopBridge requires positive locality evidence, supports 
       assert.ok(
         winLaunchCalls.some((c) => {
           const d = extractVerifiedLaunchDetails(c);
-          return d !== null && d.action === "open-native-terminal" && d.expectedCanonicalTarget === "Z:\\Downloads\\File\\README.md";
+          return d !== null && d.action === "open-native-terminal" && d.lexicalTarget === "Z:\\Downloads\\File\\README.md";
         }),
-        "Expected daemon-side verified PowerShell launch for Z:\\Downloads\\File\\README.md",
+        "Expected daemon-side verified Windows terminal launch for Z:\\Downloads\\File\\README.md",
       );
 
       // Auto-materialize also discovers & saves `/Users/victel -> Z:\` via host endpoint address `192.168.137.12`!
@@ -4383,11 +4405,11 @@ test("zero-install discovery validates GUI sessions, probe completion, OS-guarde
         }
         if (isMockWindowsStdinLaunch(opts)) {
           return makeMockVerifiedLaunchHandle(opts, `run_${id}`, (d) => {
-            launches.push(`${d.action}:${d.expectedCanonicalTarget}`);
+            launches.push(`${d.action}:${d.lexicalTarget}`);
           });
         }
         const launchDetails = extractVerifiedLaunchDetails(opts);
-        launches.push(launchDetails ? `${launchDetails.action}:${launchDetails.expectedCanonicalTarget}` : (opts.args ?? []).join(" "));
+        launches.push(launchDetails ? `${launchDetails.action}:${launchDetails.lexicalTarget}` : (opts.args ?? []).join(" "));
         return makeMockVerifiedLaunchHandle(opts, `run_${id}`);
       },
     },
@@ -7636,6 +7658,39 @@ test("Round 4 client hardening: positive locality in all auto tiers, mountIdenti
                 };
               }
               zeroSpawns.push(opts);
+              if (isMockWindowsStdinLaunch(opts)) {
+                let stdinBuf = "";
+                let done = false;
+                let shareMismatch = false;
+                return {
+                  id: "term-z4-action",
+                  write: async (chunk: string) => {
+                    stdinBuf += chunk;
+                    if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(stdinBuf)) {
+                      done = true;
+                      mockVerifiedLaunchStdinByOpts.set(opts, stdinBuf);
+                      const esChunks = stdinBuf
+                        .replace(/\r\n/g, "\n")
+                        .split("\n")
+                        .filter((l) => l.startsWith("ES+"))
+                        .map((l) => l.slice(3))
+                        .join("");
+                      const expectedShare = esChunks ? Buffer.from(esChunks, "base64").toString("utf8") : "";
+                      const liveShare = `\\\\192.168.137.12\\${smbShareName}`;
+                      shareMismatch = Boolean(expectedShare && expectedShare.toLowerCase() !== liveShare.toLowerCase());
+                    }
+                  },
+                  capture: async () => ({
+                    lines: !done
+                      ? ["===FP_LAUNCH_READY==="]
+                      : shareMismatch
+                        ? ["===FP_LAUNCH_BLOCKED=MOUNT_SHARE==="]
+                        : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               return makeMockVerifiedLaunchHandle(opts, "term-z4-action");
             },
           },
@@ -7737,7 +7792,8 @@ test("Round 4 client hardening: positive locality in all auto tiers, mountIdenti
   });
   assert.equal(matZ4.addedCount, 1);
   // Finding #2 & #3: Remounting Z:\ to a different share (`other-share`) on the same 192.168.137.12 server
-  // MUST be caught immediately by executeDesktop WITHOUT calling discoverMounts(true) first!
+  // MUST be caught immediately by single-pass daemon live share check (`MOUNT_SHARE` -> `mount_offline`),
+  // invalidating cached mounts so subsequent calls re-probe and reject `map-auto-*` as `unbound`!
   smbShareName = "other-share";
   const remountedZeroReveal = await zTarget.bridge.executeDesktop({
     mode: "remote_mount",
@@ -7752,8 +7808,24 @@ test("Round 4 client hardening: positive locality in all auto tiers, mountIdenti
   });
   assert.equal(
     remountedZeroReveal.status,
+    "mount_offline",
+    "Remounting Z:\\ to another share on the same server must fail closed immediately via daemon live share check",
+  );
+  const remountedAfterInvalidation = await zTarget.bridge.executeDesktop({
+    mode: "remote_mount",
+    remoteHostId: "srv_imac_z4",
+    remoteHostName: "iMac Z4",
+    remoteHomePath: "/Users/victel",
+    remotePath: "/Users/victel/a.txt",
+    remoteParentDir: "/Users/victel",
+    remoteFlavor: "posix",
+    targetKind: "file",
+    action: "open-native-terminal",
+  });
+  assert.equal(
+    remountedAfterInvalidation.status,
     "unbound",
-    "Remounting Z:\\ to another share on the same server must reject map-auto-* immediately on executeDesktop without prior discoverMounts",
+    "After live share mismatch invalidates probe cache, map-auto-* must re-probe and reject as unbound",
   );
 
   // Finding #4 & #5: Zero-install `open-ssh-terminal` skips SMB mapping without `sshHost` (NEVER launches local terminal!)
@@ -8732,7 +8804,7 @@ test("Round 5 client hardening: live locality revalidation before provisioning, 
                   kill: async () => {},
                 };
               }
-              return { id: "term-r5-ssh", capture: async () => ({ lines: [], totalLines: 0 }), kill: async () => {} };
+              return { id: "term-r5-ssh", capture: async () => ({ lines: ["===FP_LAUNCH_OK==="], totalLines: 1 }), kill: async () => {} };
             },
           },
         },

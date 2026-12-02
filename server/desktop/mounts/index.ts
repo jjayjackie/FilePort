@@ -1,12 +1,32 @@
 import { access, constants, lstat, realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { DiscoveredMount } from "../../../shared/schemas";
+import { doesDiscoveredMountMatchIdentity } from "../../../shared/mount-parsers";
+import type { DiscoveredMount, EntryKind } from "../../../shared/schemas";
 import { isPathWithin } from "../../roots";
-import { discoverAllDarwinMountpoints, discoverDarwinMounts } from "./darwin";
-import { discoverAllLinuxMountpoints, discoverLinuxMounts } from "./linux";
-import { discoverWindowsMounts } from "./win32";
+import {
+  discoverAllDarwinMountpoints,
+  discoverDarwinMounts,
+  discoverDarwinMountsAndTopology,
+  verifySingleDarwinMountLive,
+} from "./darwin";
+import {
+  discoverAllLinuxMountpoints,
+  discoverLinuxMounts,
+  discoverLinuxMountsAndTopology,
+  verifySingleLinuxMountLive,
+} from "./linux";
+import { discoverWindowsMounts, verifySingleWindowsMountLive } from "./win32";
 
 export type MountDiscoveryFn = () => Promise<DiscoveredMount[]>;
+
+export type TargetedMountVerifyFn = (
+  mount: DiscoveredMount,
+  expectedMountId: string,
+  expectedLiveInstanceId?: string | null,
+  localTargetPath?: string,
+  originalDrivePath?: string,
+  uriTargetCheck?: { uri: string; requiredKind?: EntryKind | null },
+) => Promise<{ live: boolean; reason: string | null }>;
 
 export interface OsMountTopologyEntry {
   mountpoint: string;
@@ -24,6 +44,9 @@ export type OsTopologyScanResult =
 export interface FreshMountTopologySnapshot {
   mounts: DiscoveredMount[];
   topology: OsTopologyScanResult;
+  capturedAtMs: number;
+  /** Per-snapshot memoization of `lstat`+`realpath` canonical mountpoints (avoids repeated serial FS calls across verification passes). */
+  canonicalMountpointCache: Map<string, string | null>;
 }
 
 const CACHE_TTL_MS = 30_000;
@@ -44,6 +67,7 @@ export class MountDiscoveryService {
   constructor(
     private readonly customDiscover?: MountDiscoveryFn,
     private readonly customTopology?: OsTopologyFn,
+    private readonly customTargetedVerify?: TargetedMountVerifyFn,
   ) {}
 
   hasCustomDiscover(): boolean {
@@ -94,14 +118,31 @@ export class MountDiscoveryService {
     }
   }
 
+  /** Captures mounts + full OS topology in ONE single OS read on Linux/macOS (avoiding double `/proc/self/mountinfo` or `/sbin/mount`). */
+  private async discoverMountsAndTopology(): Promise<{
+    mounts: DiscoveredMount[];
+    topology: OsTopologyScanResult;
+  }> {
+    if (!this.hasCustomDiscover()) {
+      if (process.platform === "linux") {
+        return discoverLinuxMountsAndTopology();
+      }
+      if (process.platform === "darwin") {
+        return discoverDarwinMountsAndTopology();
+      }
+    }
+    const [mounts, topology] = await Promise.all([
+      this.discoverUnbounded(),
+      this.scanFullTopology(),
+    ]);
+    return { mounts, topology };
+  }
+
   private triggerBackgroundRefresh(): void {
     if (this.hasCustomDiscover() || this.bgRefreshInFlight) return;
     this.bgRefreshInFlight = (async () => {
       try {
-        const [unboundedMounts, topology] = await Promise.all([
-          this.discoverUnbounded(),
-          this.scanFullTopology(),
-        ]);
+        const { mounts: unboundedMounts, topology } = await this.discoverMountsAndTopology();
         const now = Date.now();
         this.cached = {
           unboundedMounts,
@@ -129,9 +170,9 @@ export class MountDiscoveryService {
       };
     }
 
-    const [mounts, topology] = this.hasCustomDiscover()
-      ? [await this.discoverUnbounded(), undefined]
-      : await Promise.all([this.discoverUnbounded(), this.scanFullTopology()]);
+    const { mounts, topology } = this.hasCustomDiscover()
+      ? { mounts: await this.discoverUnbounded(), topology: undefined }
+      : await this.discoverMountsAndTopology();
     // Cap ONLY the UI-facing RPC list to 128; authorization (`verifyLiveMount`) inspects ALL mounts + full OS topology!
     const bounded = mounts.slice(0, 128);
     if (!this.hasCustomDiscover()) {
@@ -150,19 +191,67 @@ export class MountDiscoveryService {
 
   /** Captures a single fresh, unbounded mount + OS topology snapshot reusable across one resolution pass. */
   async captureFreshSnapshot(): Promise<FreshMountTopologySnapshot> {
-    const [mounts, topology] = await Promise.all([
-      this.discoverUnbounded(),
-      this.scanFullTopology(),
-    ]);
+    const { mounts, topology } = await this.discoverMountsAndTopology();
+    const capturedAtMs = Date.now();
     if (!this.hasCustomDiscover()) {
       this.cached = {
         unboundedMounts: mounts,
         boundedMounts: mounts.slice(0, 128),
         topology,
-        scannedAtMs: Date.now(),
+        scannedAtMs: capturedAtMs,
       };
     }
-    return { mounts, topology };
+    return { mounts, topology, capturedAtMs, canonicalMountpointCache: new Map<string, string | null>() };
+  }
+
+  /**
+   * Lightweight targeted live check of ONLY the selected mount or GVFS URI (+ optional final target path) right before dispatch,
+   * avoiding a full OS mount table scan while still catching same-path remounts, nested bind mounts, or disconnected GVFS shares.
+   */
+  async verifySelectedMountLive(
+    mount: DiscoveredMount,
+    expectedMountId: string,
+    expectedLiveInstanceId?: string | null,
+    localTargetPath?: string,
+    originalDrivePath?: string,
+    uriTargetCheck?: { uri: string; requiredKind?: EntryKind | null },
+  ): Promise<{ live: boolean; reason: string | null }> {
+    if (this.customTargetedVerify) {
+      return this.customTargetedVerify(
+        mount,
+        expectedMountId,
+        expectedLiveInstanceId,
+        localTargetPath,
+        originalDrivePath,
+        uriTargetCheck,
+      );
+    }
+    if (this.hasCustomDiscover()) {
+      // Custom unit/integration mock discovery without real host mounts: verify identity directly on the snapshot mount.
+      if (!doesDiscoveredMountMatchIdentity(mount, expectedMountId)) {
+        return { live: false, reason: "Expected mount identity does not match selected mount" };
+      }
+      if (expectedLiveInstanceId && mount.liveInstanceId !== expectedLiveInstanceId) {
+        return { live: false, reason: "Expected mount instance changed before launch" };
+      }
+      return { live: true, reason: null };
+    }
+    if (process.platform === "win32") {
+      return verifySingleWindowsMountLive(mount, expectedMountId, undefined, localTargetPath, originalDrivePath);
+    }
+    if (process.platform === "linux") {
+      return verifySingleLinuxMountLive(
+        mount,
+        expectedMountId,
+        expectedLiveInstanceId,
+        localTargetPath,
+        uriTargetCheck,
+      );
+    }
+    if (process.platform === "darwin") {
+      return verifySingleDarwinMountLive(mount, expectedMountId, localTargetPath);
+    }
+    return { live: true, reason: null };
   }
 
   /**
@@ -209,9 +298,13 @@ export class MountDiscoveryService {
     const normalizedLocal = resolve(localTargetPath);
     const canonicalLocal = await realpath(normalizedLocal).catch(() => normalizedLocal);
 
+    const snapCache = options?.snapshot?.canonicalMountpointCache;
     const resolveValidMountpoint = async (mountpoint: string): Promise<string | null> => {
       if (!mountpoint.startsWith("/") && !/^[a-zA-Z]:\\|^\\\\/.test(mountpoint)) {
         return null;
+      }
+      if (snapCache && snapCache.has(mountpoint)) {
+        return snapCache.get(mountpoint) ?? null;
       }
       if (useCache) {
         const hit = this.mountpointRealpathCache.get(mountpoint);
@@ -224,35 +317,124 @@ export class MountDiscoveryService {
       // a single canonical coordinate space for accurate nested-mount specificity ordering.
       const mountLstat = await lstat(mountpoint).catch(() => null);
       if (mountLstat?.isSymbolicLink()) {
+        if (snapCache) snapCache.set(mountpoint, null);
         if (useCache) this.mountpointRealpathCache.set(mountpoint, { canonical: null, atMs: now });
         return null;
       }
       const canonical = mountLstat ? await realpath(mountpoint).catch(() => resolve(mountpoint)) : resolve(mountpoint);
+      if (snapCache) snapCache.set(mountpoint, canonical);
       if (useCache) {
         this.mountpointRealpathCache.set(mountpoint, { canonical, atMs: now });
       }
       return canonical;
     };
 
-    const covering: Array<{ mount: DiscoveredMount; specificity: number; canonicalMountpoint: string }> = [];
+    const mountTopSegCache = new Map<string, string>();
+    const resolveMountTopSeg = async (mp: string): Promise<string | null> => {
+      if (!mp.startsWith("/") || mp === "/") return null;
+      const slash2 = mp.indexOf("/", 1);
+      const top = slash2 > 0 ? mp.slice(0, slash2) : mp;
+      const hit = mountTopSegCache.get(top);
+      if (hit !== undefined) return hit;
+      const resolvedTop = await realpath(top).catch(() => top);
+      mountTopSegCache.set(top, resolvedTop);
+      return resolvedTop;
+    };
+
+    // Fast lexical & known-alias pre-filter BEFORE any filesystem `lstat`/`realpath` I/O on discovered mounts (#19),
+    // so an unrelated slow/stalled SMB/SSHFS share NEVER stalls launch while preserving OS ancestor symlinks & UNC aliases!
+    const candidateMounts: DiscoveredMount[] = [];
     for (const mount of mounts) {
       const mountpoint = mount.localMountpoint;
       if (!mountpoint) continue;
-      const canonicalMountpoint = await resolveValidMountpoint(mountpoint);
+      const uncSource = mount.windowsUncSource?.trim() ?? "";
+      if (
+        isPathWithin(mountpoint, normalizedLocal) ||
+        isPathWithin(mountpoint, canonicalLocal) ||
+        (uncSource && (isPathWithin(uncSource, normalizedLocal) || isPathWithin(uncSource, canonicalLocal)))
+      ) {
+        candidateMounts.push(mount);
+        continue;
+      }
+      if (mountpoint.startsWith("/")) {
+        const resolvedTop = await resolveMountTopSeg(mountpoint);
+        if (resolvedTop) {
+          const slash2 = mountpoint.indexOf("/", 1);
+          const aliasedMp = slash2 > 0 ? `${resolvedTop}${mountpoint.slice(slash2)}` : resolvedTop;
+          if (isPathWithin(aliasedMp, normalizedLocal) || isPathWithin(aliasedMp, canonicalLocal)) {
+            candidateMounts.push(mount);
+          }
+        }
+      } else if (/^[a-zA-Z]:\\/.test(mountpoint)) {
+        // On Windows, a mountpoint on drive `X:` can only cover a path on the SAME drive letter
+        // (short-path 8.3 aliases stay on the same drive letter; UNC aliases are handled above!).
+        const drivePrefix = mountpoint.slice(0, 2).toLowerCase();
+        if (
+          normalizedLocal.slice(0, 2).toLowerCase() === drivePrefix ||
+          canonicalLocal.slice(0, 2).toLowerCase() === drivePrefix
+        ) {
+          candidateMounts.push(mount);
+        }
+      }
+    }
+
+    const normalizeOrigMountpoint = (mp: string): string => {
+      if (process.platform === "win32" || /^[a-zA-Z]:/.test(mp) || mp.startsWith("\\\\")) {
+        const cleaned = mp.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+        return /^[a-z]:$/.test(cleaned) ? `${cleaned}\\` : cleaned;
+      }
+      const norm = resolve(mp);
+      return norm.length > 1 ? norm.replace(/\/+$/, "") : norm;
+    };
+
+    const covering: Array<{
+      mount: DiscoveredMount;
+      specificity: number;
+      canonicalMountpoint: string;
+      originalMountpoint: string;
+    }> = [];
+    const resolvedCandidates = await Promise.all(
+      candidateMounts.map(async (mount) => {
+        const mountpoint = mount.localMountpoint!;
+        const canonicalMountpoint = await resolveValidMountpoint(mountpoint);
+        return { mount, mountpoint, canonicalMountpoint };
+      }),
+    );
+    for (const { mount, mountpoint, canonicalMountpoint } of resolvedCandidates) {
       if (!canonicalMountpoint) continue;
+      const uncSource = mount.windowsUncSource?.trim() ?? "";
       const lexicalMatch = isPathWithin(mountpoint, normalizedLocal);
       const canonicalMatch = isPathWithin(canonicalMountpoint, canonicalLocal);
-      if (lexicalMatch || canonicalMatch) {
+      const uncAliasMatch = Boolean(
+        uncSource && (isPathWithin(uncSource, canonicalLocal) || isPathWithin(uncSource, normalizedLocal)),
+      );
+      if (lexicalMatch || canonicalMatch || uncAliasMatch) {
         covering.push({
           mount,
-          specificity: canonicalMountpoint.length,
+          specificity:
+            uncAliasMatch && !lexicalMatch && !canonicalMatch
+              ? Math.max(canonicalMountpoint.length, uncSource.length)
+              : canonicalMountpoint.length,
           canonicalMountpoint,
+          originalMountpoint: normalizeOrigMountpoint(mountpoint),
         });
       }
     }
 
     // Select the most specific (longest) effective mount covering the FINAL target path FIRST!
-    covering.sort((a, b) => b.specificity - a.specificity);
+    // When multiple distinct drive aliases share equal specificity (e.g. Y:\ and Z:\ both mapping to \\server\share,
+    // even when both canonicalize to the same SMB UNC path), prefer the alias matching `expectedMountIdentity`
+    // while strictly preserving same-mountpoint overmount rejection below (#2).
+    covering.sort((a, b) => {
+      const diff = b.specificity - a.specificity;
+      if (diff !== 0) return diff;
+      if (expectedMountIdentity && a.originalMountpoint !== b.originalMountpoint) {
+        const aMatch = doesDiscoveredMountMatchIdentity(a.mount, expectedMountIdentity) ? 1 : 0;
+        const bMatch = doesDiscoveredMountMatchIdentity(b.mount, expectedMountIdentity) ? 1 : 0;
+        if (bMatch !== aMatch) return bMatch - aMatch;
+      }
+      return 0;
+    });
     const winner = covering[0];
     const best = winner?.mount;
     if (!best || !winner) {
@@ -266,8 +448,14 @@ export class MountDiscoveryService {
       };
     }
 
-    // Fail closed if multiple discovered mounts occupy the exact same winning mountpoint (same-path overmount)!
-    const tiedWinners = covering.filter((c) => c.canonicalMountpoint === winner.canonicalMountpoint);
+    // Fail closed if multiple discovered mounts occupy the exact same mountpoint (same-path overmount),
+    // while allowing distinct Windows drive-letter aliases (e.g. Y:\ and Z:\) that canonicalize to the same SMB UNC (#2)!
+    const tiedWinners = covering.filter(
+      (c) =>
+        c.canonicalMountpoint === winner.canonicalMountpoint &&
+        (c.originalMountpoint === winner.originalMountpoint ||
+          (!c.mount.windowsUncSource && !winner.mount.windowsUncSource)),
+    );
     if (tiedWinners.length > 1) {
       return {
         live: false,
@@ -301,7 +489,35 @@ export class MountDiscoveryService {
 
     if (topology.status === "ok") {
       let samePathTopologyCount = 0;
+      const topSegCache = new Map<string, string>();
+      const resolveTopSeg = async (mp: string): Promise<string | null> => {
+        if (!mp.startsWith("/") || mp === "/") return null;
+        const slash2 = mp.indexOf("/", 1);
+        const top = slash2 > 0 ? mp.slice(0, slash2) : mp;
+        const hit = topSegCache.get(top);
+        if (hit !== undefined) return hit;
+        const resolvedTop = await realpath(top).catch(() => top);
+        topSegCache.set(top, resolvedTop);
+        return resolvedTop;
+      };
       for (const entry of topology.entries) {
+        // Fast lexical pre-filter: skip unrelated OS mountpoints (e.g. /proc, /sys, /dev, /snap/*)
+        // whose top-level directory is not a symlink and cannot cover normalizedLocal or canonicalLocal!
+        const lexicalHit =
+          isPathWithin(entry.mountpoint, normalizedLocal) || isPathWithin(entry.mountpoint, canonicalLocal);
+        if (!lexicalHit && entry.mountpoint.startsWith("/") && entry.mountpoint !== "/") {
+          const slash2 = entry.mountpoint.indexOf("/", 1);
+          const top = slash2 > 0 ? entry.mountpoint.slice(0, slash2) : entry.mountpoint;
+          const canonTop = await resolveTopSeg(entry.mountpoint);
+          if (
+            canonTop &&
+            canonTop === top &&
+            !isPathWithin(top, canonicalLocal) &&
+            !isPathWithin(top, normalizedLocal)
+          ) {
+            continue;
+          }
+        }
         const topoCanonical = await resolveValidMountpoint(entry.mountpoint);
         if (!topoCanonical) continue;
         const coversTarget =
@@ -345,7 +561,7 @@ export class MountDiscoveryService {
       }
     }
 
-    if (expectedMountIdentity && best.mountId !== expectedMountIdentity) {
+    if (expectedMountIdentity && !doesDiscoveredMountMatchIdentity(best, expectedMountIdentity)) {
       return {
         live: false,
         mount: best,

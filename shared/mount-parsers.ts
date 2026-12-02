@@ -729,6 +729,85 @@ export function parseSshfsWinUnc(remotePath: string): {
   };
 }
 
+/** Canonical Windows mount identity shared identically by `Get-PSDrive`, `Get-SmbMapping`, and `net use`. */
+export function computeWindowsMountId(
+  localMountpoint: string,
+  remotePath: string,
+  info: { remoteUser: string | null; remoteHost: string | null; remotePort: number | null },
+): string {
+  const normLocal = (/^[a-zA-Z]:$/.test(localMountpoint.trim())
+    ? `${localMountpoint.trim()}\\`
+    : localMountpoint.trim()
+  ).toLowerCase();
+  const normRemote = remotePath.trim().replace(/\\+$/, "").toLowerCase();
+  const identityMaterial = `win32|${normLocal}|${normRemote}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
+  return sha256HexPure(identityMaterial).slice(0, 32);
+}
+
+/**
+ * Checks whether a live `DiscoveredMount` matches a persisted `expectedMountId`,
+ * recognizing BOTH current canonical `win32|...` IDs and legacy `win32-netuse|...` IDs
+ * saved before Windows mountId normalization so existing manual bindings keep working seamlessly.
+ */
+export function doesDiscoveredMountMatchIdentity(
+  mount: DiscoveredMount,
+  expectedMountId: string,
+  rawRemotePath?: string | null,
+): boolean {
+  if (mount.mountId === expectedMountId) return true;
+  const mp = mount.localMountpoint?.trim() ?? "";
+  if (!mp || (!/^[a-zA-Z]:/.test(mp) && !mp.startsWith("\\\\"))) {
+    return false;
+  }
+  const normLocal = (/^[a-zA-Z]:$/.test(mp) ? `${mp}\\` : mp).toLowerCase();
+  const rawObserved = (rawRemotePath ?? mount.windowsUncSource ?? "").trim().toLowerCase();
+  const strippedObserved = rawObserved.replace(/\\+$/, "");
+  const candidateRemotes = new Set<string>();
+  if (rawObserved) {
+    // Keep BOTH the exact observed UNC spelling (including any trailing `\` hashed verbatim by old serializers)
+    // AND the normalized trailing-backslash-stripped spelling (plus single trailing `\` form for cross-source matching).
+    candidateRemotes.add(rawObserved);
+    if (strippedObserved) {
+      candidateRemotes.add(strippedObserved);
+      candidateRemotes.add(`${strippedObserved}\\`);
+    }
+  } else if (mount.protocol === "smb" && mount.remoteHost && mount.remotePrefix) {
+    // SMB shares have a single canonical UNC shape (`\\host\share`), unlike SSHFS-Win providers
+    // (`sshfs` home-relative vs `sshfs.r` root-relative) which MUST NOT be guessed across providers!
+    const shareTail = mount.remotePrefix.replaceAll("/", "\\").replace(/^\\+/, "").replace(/\\+$/, "");
+    if (shareTail) {
+      const baseUnc = `\\\\${mount.remoteHost}\\${shareTail}`.toLowerCase();
+      candidateRemotes.add(baseUnc);
+      candidateRemotes.add(`${baseUnc}\\`);
+    }
+  }
+  const suffix = `|${mount.remoteUser ?? ""}|${mount.remoteHost ?? ""}|${mount.remotePort ?? ""}`;
+  const candidateLocals = new Set<string>([normLocal]);
+  if (mp.startsWith("\\\\")) {
+    // Legacy direct-UNC serializers hashed the observed UNC verbatim as BOTH local and remote components;
+    // test matching normalized and trailing-backslash spellings for direct UNC mounts too (#22).
+    const strippedLocal = normLocal.replace(/\\+$/, "");
+    if (strippedLocal) {
+      candidateLocals.add(strippedLocal);
+      candidateLocals.add(`${strippedLocal}\\`);
+    }
+    for (const rem of candidateRemotes) {
+      candidateLocals.add(rem);
+    }
+  }
+  for (const loc of candidateLocals) {
+    for (const rem of candidateRemotes) {
+      if (sha256HexPure(`win32-netuse|${loc}|${rem}${suffix}`).slice(0, 32) === expectedMountId) {
+        return true;
+      }
+      if (sha256HexPure(`win32|${loc}|${rem}${suffix}`).slice(0, 32) === expectedMountId) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Pure parser for PowerShell `Get-SmbMapping | Select-Object LocalPath,RemotePath,Status | ConvertTo-Json`. */
 export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[] {
   const trimmed = jsonText.trim();
@@ -755,10 +834,10 @@ export function parseWindowsSmbMappingsJson(jsonText: string): DiscoveredMount[]
 
     const info = parseSshfsWinUnc(remotePath);
     const localMountpoint = /^[a-zA-Z]:$/.test(localPath) ? `${localPath}\\` : localPath;
-    const identityMaterial = `win32|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
-      mountId: sha256HexPure(identityMaterial).slice(0, 32),
+      mountId: computeWindowsMountId(localMountpoint, remotePath, info),
       liveInstanceId: undefined,
+      windowsUncSource: remotePath,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,
@@ -817,10 +896,10 @@ export function parseWindowsNetUseOutput(output: string): DiscoveredMount[] {
 
     const localMountpoint = drive ?? remotePath;
     const info = parseSshfsWinUnc(remotePath);
-    const identityMaterial = `win32-netuse|${localMountpoint.toLowerCase()}|${remotePath.toLowerCase()}|${info.remoteUser ?? ""}|${info.remoteHost ?? ""}|${info.remotePort ?? ""}`;
     mounts.push({
-      mountId: sha256HexPure(identityMaterial).slice(0, 32),
+      mountId: computeWindowsMountId(localMountpoint, remotePath, info),
       liveInstanceId: undefined,
+      windowsUncSource: remotePath,
       protocol: info.protocol,
       localMountpoint,
       remoteUri: null,

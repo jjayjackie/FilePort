@@ -67,6 +67,7 @@ import { randomUuidClient } from "./crypto";
 import { setSharedCompareSource, setWorkspaceCompareRequest, useSharedCompareSource } from "./editor";
 import {
   autoMaterializeMountMappings,
+  getBridgeLastMountScanAtMs,
   hasPositiveDesktopLocalitySync,
   isDesktopTargetLocallyAuthorizedLive,
   resolveDesktopExecutionTarget,
@@ -953,6 +954,11 @@ export function FilePortPanel({
     forPreferredHostId: string;
     remotePrefix: string;
     sshTargetHint?: string;
+    sshTargetAuthoritative?: boolean;
+    remoteAddresses?: string[];
+    freshlyProbedMounts?: boolean;
+    /** Timestamp (ms) of the last full `resolveDesktopExecutionTarget` validation (NOT extended by locality-only checks!). */
+    lastFullResolveAtMs: number;
     pending: PendingDesktopRequest | null;
   } | null>(null);
   const activeQuickBindState = useMemo(() => {
@@ -2249,6 +2255,7 @@ export function FilePortPanel({
           sshTargetAuthoritative: target.sshTargetAuthoritative,
           remoteAddresses: target.remoteAddresses,
         });
+        const latestScanAtMs = getBridgeLastMountScanAtMs(target.bridge) ?? target.lastMountScanAtMs ?? null;
         setQuickBindState({
           instanceId: ++quickBindInstanceSeqRef.current,
           bridge: target.bridge,
@@ -2256,6 +2263,12 @@ export function FilePortPanel({
           forPreferredHostId: preferredDesktopHostId,
           remotePrefix: workspaceRoot?.displayPath ?? targetDirPath ?? currentDir?.displayPath ?? "/",
           sshTargetHint: target.sshTargetHint,
+          sshTargetAuthoritative: target.sshTargetAuthoritative,
+          remoteAddresses: target.remoteAddresses,
+          freshlyProbedMounts: Boolean(
+            target.freshlyProbedMounts || (latestScanAtMs !== null && Date.now() - latestScanAtMs < 10_000),
+          ),
+          lastFullResolveAtMs: Date.now(),
           pending: null,
         });
       } else {
@@ -2282,7 +2295,17 @@ export function FilePortPanel({
   const triggerDesktopAction = useCallback(
     async (
       req: PendingDesktopRequest,
-      override?: { preferredMappingId?: string; preferredLocalPath?: string; fallbackSshTried?: boolean },
+      override?: {
+        preferredMappingId?: string;
+        preferredLocalPath?: string;
+        fallbackSshTried?: boolean;
+        prevalidatedTarget?: {
+          bridge: RegisteredDesktopHostBridge;
+          sshTargetHint?: string;
+          sshTargetAuthoritative?: boolean;
+          remoteAddresses?: string[];
+        };
+      },
     ) => {
       if (!sessionId || !currentDir) return;
       if (devicePrefsLoading) {
@@ -2297,13 +2320,40 @@ export function FilePortPanel({
       const remoteFlavor = capabilities?.pathFlavor ?? "posix";
 
       try {
-        const target = await resolveDesktopExecutionTarget({
-          currentHostId: host.id,
-          hosts: stableHosts,
-          preferredDesktopHostId,
-          currentHostOs: capabilities?.os ?? null,
-          currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
-        });
+        let target: Awaited<ReturnType<typeof resolveDesktopExecutionTarget>> | null = null;
+        if (override?.prevalidatedTarget) {
+          const pv = override.prevalidatedTarget;
+          const bid = pv.bridge.hostId ?? pv.bridge.cachedInfo?.selfServerId ?? null;
+          const summary = bid ? hostsRef.current.find((h) => h.serverId === bid) : null;
+          const stillRegistered =
+            pv.bridge.key.startsWith("zero-install:") || listDesktopHostBridges().includes(pv.bridge);
+          const authOk =
+            Boolean(bid && summary && summary.status === "online" && stillRegistered) &&
+            pv.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen !== false &&
+            (Boolean(preferredDesktopHostId && preferredDesktopHostId === bid) ||
+              (await isDesktopTargetLocallyAuthorizedLive(bid!, hostsRef.current)));
+          if (authOk && mountedRef.current && desktopSelectionKeyRef.current === expectedSelectionKey) {
+            const pvScanAtMs = getBridgeLastMountScanAtMs(pv.bridge);
+            target = {
+              kind: "remote_bridge",
+              bridge: pv.bridge,
+              sshTargetHint: pv.sshTargetHint,
+              sshTargetAuthoritative: pv.sshTargetAuthoritative,
+              remoteAddresses: pv.remoteAddresses,
+              freshlyProbedMounts: false,
+              ...(pvScanAtMs !== null ? { lastMountScanAtMs: pvScanAtMs } : {}),
+            };
+          }
+        }
+        if (!target) {
+          target = await resolveDesktopExecutionTarget({
+            currentHostId: host.id,
+            hosts: stableHosts,
+            preferredDesktopHostId,
+            currentHostOs: capabilities?.os ?? null,
+            currentHostHasGui: capabilities?.supportsNativeDesktopOpen ?? null,
+          });
+        }
         if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
           return;
         }
@@ -2361,8 +2411,16 @@ export function FilePortPanel({
           toast.show(result.detail ?? result.targetLabel ?? t("menu.desktopLaunched"), { variant: "success" });
           return;
         }
+        if (result.status === "pending") {
+          toast.show(
+            t("menu.desktopPending", { target: result.detail ?? result.targetLabel ?? t("menu.desktopLaunched") }),
+            { variant: "info" },
+          );
+          return;
+        }
 
-        // For "Open in External Terminal" on an unmounted SSH host, seamlessly fall back to native SSH terminal!
+        // For "Open in External Terminal" on an unmounted SSH host, seamlessly fall back to native SSH terminal
+        // reusing the already-validated bridge & endpoint metadata (with live auth check, zero duplicate full resolution!).
         if (
           result.status === "unbound" &&
           req.action === "open-native-terminal" &&
@@ -2371,7 +2429,16 @@ export function FilePortPanel({
         ) {
           await triggerDesktopAction(
             { ...req, action: "open-ssh-terminal" },
-            { ...override, fallbackSshTried: true },
+            {
+              ...override,
+              fallbackSshTried: true,
+              prevalidatedTarget: {
+                bridge: target.bridge,
+                sshTargetHint: target.sshTargetHint,
+                sshTargetAuthoritative: target.sshTargetAuthoritative,
+                remoteAddresses: target.remoteAddresses,
+              },
+            },
           );
           return;
         }
@@ -2397,6 +2464,13 @@ export function FilePortPanel({
                 : t("connections.handoffOffline"),
             );
           }
+          // Only skip Quick Bind's initial forced mount scan when mounts were genuinely scanned recently
+          // (never after an SSH-only action or a registered bridge that performed no mount scan!).
+          const latestScanAtMs = getBridgeLastMountScanAtMs(target.bridge) ?? target.lastMountScanAtMs ?? null;
+          const mountsRecentlyScanned = Boolean(
+            req.action !== "open-ssh-terminal" &&
+              (target.freshlyProbedMounts || (latestScanAtMs !== null && Date.now() - latestScanAtMs < 10_000)),
+          );
           setQuickBindState({
             instanceId: ++quickBindInstanceSeqRef.current,
             bridge: target.bridge,
@@ -2404,6 +2478,10 @@ export function FilePortPanel({
             forPreferredHostId: preferredDesktopHostId,
             remotePrefix: workspaceRoot?.displayPath ?? dirPath,
             sshTargetHint: target.sshTargetHint,
+            sshTargetAuthoritative: target.sshTargetAuthoritative,
+            remoteAddresses: target.remoteAddresses,
+            freshlyProbedMounts: mountsRecentlyScanned,
+            lastFullResolveAtMs: Date.now(),
             pending: req,
           });
           return;
@@ -3603,7 +3681,16 @@ export function FilePortPanel({
     [visibleNodes],
   );
 
-  const revealLabel = isMac ? t("menu.showInFinder") : t("menu.showInExplorer");
+  const activeDesktopOs =
+    remoteDesktopBridge?.cachedInfo?.capabilities.os ??
+    (capabilities?.supportsNativeDesktopOpen ? capabilities.os : null) ??
+    (isMac ? "darwin" : null);
+  const revealLabel =
+    activeDesktopOs === "darwin"
+      ? t("menu.showInFinder")
+      : activeDesktopOs === "linux"
+        ? t("menu.showInFiles")
+        : t("menu.showInExplorer");
   const activeDesktopSupportedActions = remoteDesktopBridge
     ? remoteDesktopBridge.cachedInfo?.capabilities.supportedDesktopActions
     : capabilities?.supportsNativeDesktopOpen
@@ -3613,10 +3700,13 @@ export function FilePortPanel({
     !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("reveal");
   const supportsOpenDefaultAction =
     !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-default");
+  const supportsOpenContainingFolderAction =
+    !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-containing-folder");
   const supportsExternalTerminalAction =
-    !activeDesktopSupportedActions ||
-    activeDesktopSupportedActions.includes("open-native-terminal") ||
-    activeDesktopSupportedActions.includes("open-ssh-terminal");
+    !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-native-terminal");
+  const supportsSshTerminalAction =
+    Boolean(remoteDesktopBridge) &&
+    (!activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-ssh-terminal"));
 
   // Scoped VS Code keyboard shortcuts inside the Explorer tree
   useEffect(() => {
@@ -3773,20 +3863,6 @@ export function FilePortPanel({
         shortcut: isMac ? "⌘Enter" : "Ctrl+Enter",
         onPress: () => openFileDirectly(target),
       });
-      if (supportsOpenDefaultAction) {
-        items.push({
-          id: "open-with",
-          group: "open",
-          label: t("menu.openWith"),
-          onPress: () =>
-            void triggerDesktopAction({
-              target,
-              action: "open-default",
-              parentPath,
-              parentCap,
-            }),
-        });
-      }
     } else if (target && isDir) {
       items.push({
         id: "enter-folder",
@@ -3794,6 +3870,20 @@ export function FilePortPanel({
         label: t("menu.openFolderRoot"),
         shortcut: "Enter",
         onPress: () => void loadDirectory(sessionId, target.id),
+      });
+    }
+    if (supportsOpenDefaultAction) {
+      items.push({
+        id: "open-with",
+        group: "open",
+        label: t("menu.openWith"),
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "open-default",
+            parentPath,
+            parentCap,
+          }),
       });
     }
 
@@ -3807,6 +3897,20 @@ export function FilePortPanel({
           void triggerDesktopAction({
             target,
             action: "reveal",
+            parentPath,
+            parentCap,
+          }),
+      });
+    }
+    if (supportsOpenContainingFolderAction) {
+      items.push({
+        id: "open-containing-folder",
+        group: "open",
+        label: t("menu.openContainingFolder"),
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "open-containing-folder",
             parentPath,
             parentCap,
           }),
@@ -3827,6 +3931,20 @@ export function FilePortPanel({
           void triggerDesktopAction({
             target,
             action: "open-native-terminal",
+            parentPath,
+            parentCap,
+          }),
+      });
+    }
+    if (supportsSshTerminalAction) {
+      items.push({
+        id: "open-ssh-terminal",
+        group: "open",
+        label: t("menu.openSshTerminal"),
+        onPress: () =>
+          void triggerDesktopAction({
+            target,
+            action: "open-ssh-terminal",
             parentPath,
             parentCap,
           }),
@@ -4068,8 +4186,10 @@ export function FilePortPanel({
     revealLabel,
     sessionId,
     supportsExternalTerminalAction,
+    supportsOpenContainingFolderAction,
     supportsOpenDefaultAction,
     supportsRevealAction,
+    supportsSshTerminalAction,
     t,
     toast,
     toggleExpandDir,
@@ -4135,6 +4255,22 @@ export function FilePortPanel({
         disabled: currentDir.mode !== "write",
         onPress: () => void handlePickUpload(true),
       },
+      ...(supportsOpenDefaultAction
+        ? [
+            {
+              id: "tb-open-with",
+              group: "desktop",
+              label: t("menu.openWith"),
+              onPress: () =>
+                void triggerDesktopAction({
+                  target: selectedEntry,
+                  action: "open-default",
+                  parentPath: selectedParentPath ?? currentDir.displayPath,
+                  parentCap: selectedParentCap ?? currentDir.dir,
+                }),
+            },
+          ]
+        : []),
       ...(supportsRevealAction
         ? [
             {
@@ -4144,10 +4280,26 @@ export function FilePortPanel({
               shortcut: isMac ? "⌥⌘R" : "Shift+Alt+R",
               onPress: () =>
                 void triggerDesktopAction({
-                  target: null,
+                  target: selectedEntry,
                   action: "reveal",
-                  parentPath: currentDir.displayPath,
-                  parentCap: currentDir.dir,
+                  parentPath: selectedParentPath ?? currentDir.displayPath,
+                  parentCap: selectedParentCap ?? currentDir.dir,
+                }),
+            },
+          ]
+        : []),
+      ...(supportsOpenContainingFolderAction
+        ? [
+            {
+              id: "tb-open-containing-folder",
+              group: "desktop",
+              label: t("menu.openContainingFolder"),
+              onPress: () =>
+                void triggerDesktopAction({
+                  target: selectedEntry,
+                  action: "open-containing-folder",
+                  parentPath: selectedParentPath ?? currentDir.displayPath,
+                  parentCap: selectedParentCap ?? currentDir.dir,
                 }),
             },
           ]
@@ -4156,15 +4308,57 @@ export function FilePortPanel({
         id: "tb-terminal",
         group: "desktop",
         label: t("menu.openIntegratedTerminal"),
-        onPress: () => void openPaseoTerminal(currentDir.displayPath),
+        onPress: () =>
+          void openPaseoTerminal(
+            selectedEntry && isFolderLikeEntry(selectedEntry)
+              ? selectedEntry.displayPath
+              : (selectedParentPath ?? currentDir.displayPath),
+          ),
       },
+      ...(supportsExternalTerminalAction
+        ? [
+            {
+              id: "tb-external-terminal",
+              group: "desktop",
+              label: t("menu.openExternalTerminal"),
+              onPress: () =>
+                void triggerDesktopAction({
+                  target: selectedEntry,
+                  action: "open-native-terminal",
+                  parentPath: selectedParentPath ?? currentDir.displayPath,
+                  parentCap: selectedParentCap ?? currentDir.dir,
+                }),
+            },
+          ]
+        : []),
+      ...(supportsSshTerminalAction
+        ? [
+            {
+              id: "tb-ssh-terminal",
+              group: "desktop",
+              label: t("menu.openSshTerminal"),
+              onPress: () =>
+                void triggerDesktopAction({
+                  target: selectedEntry,
+                  action: "open-ssh-terminal",
+                  parentPath: selectedParentPath ?? currentDir.displayPath,
+                  parentCap: selectedParentCap ?? currentDir.dir,
+                }),
+            },
+          ]
+        : []),
       ...(remoteDesktopBridge
         ? [
             {
               id: "tb-configure-mount",
               group: "desktop",
               label: t("menu.configureMount"),
-              onPress: () => void openConfigureMountModal(currentDir.displayPath),
+              onPress: () =>
+                void openConfigureMountModal(
+                  selectedEntry && isFolderLikeEntry(selectedEntry)
+                    ? selectedEntry.displayPath
+                    : (selectedParentPath ?? currentDir.displayPath),
+                ),
             },
           ]
         : []),
@@ -4190,10 +4384,17 @@ export function FilePortPanel({
     openPaseoTerminal,
     remoteDesktopBridge,
     revealLabel,
+    selectedEntry,
+    selectedParentCap,
+    selectedParentPath,
     showHidden,
     sortDirection,
     sortField,
+    supportsExternalTerminalAction,
+    supportsOpenContainingFolderAction,
+    supportsOpenDefaultAction,
     supportsRevealAction,
+    supportsSshTerminalAction,
     t,
     toggleAutoReveal,
     triggerDesktopAction,
@@ -5056,6 +5257,21 @@ export function FilePortPanel({
                         onPress={() => openFileDirectly(selectedEntry)}
                       />
                     ) : null}
+                    {supportsOpenDefaultAction ? (
+                      <Button
+                        theme={theme}
+                        label={t("menu.openWith")}
+                        compact
+                        onPress={() =>
+                          void triggerDesktopAction({
+                            target: selectedEntry,
+                            action: "open-default",
+                            parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                            parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                          })
+                        }
+                      />
+                    ) : null}
                     {supportsRevealAction ? (
                       <Button
                         theme={theme}
@@ -5066,6 +5282,51 @@ export function FilePortPanel({
                           void triggerDesktopAction({
                             target: selectedEntry,
                             action: "reveal",
+                            parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                            parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                          })
+                        }
+                      />
+                    ) : null}
+                    {supportsOpenContainingFolderAction ? (
+                      <Button
+                        theme={theme}
+                        label={t("menu.openContainingFolder")}
+                        compact
+                        onPress={() =>
+                          void triggerDesktopAction({
+                            target: selectedEntry,
+                            action: "open-containing-folder",
+                            parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                            parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                          })
+                        }
+                      />
+                    ) : null}
+                    {supportsExternalTerminalAction ? (
+                      <Button
+                        theme={theme}
+                        label={t("menu.openExternalTerminal")}
+                        compact
+                        onPress={() =>
+                          void triggerDesktopAction({
+                            target: selectedEntry,
+                            action: "open-native-terminal",
+                            parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
+                            parentCap: selectedParentCap ?? currentDir?.dir ?? "",
+                          })
+                        }
+                      />
+                    ) : null}
+                    {supportsSshTerminalAction ? (
+                      <Button
+                        theme={theme}
+                        label={t("menu.openSshTerminal")}
+                        compact
+                        onPress={() =>
+                          void triggerDesktopAction({
+                            target: selectedEntry,
+                            action: "open-ssh-terminal",
                             parentPath: selectedParentPath ?? currentDir?.displayPath ?? "",
                             parentCap: selectedParentCap ?? currentDir?.dir ?? "",
                           })
@@ -5370,6 +5631,7 @@ export function FilePortPanel({
         open={Boolean(activeQuickBindState)}
         desktopBridge={activeQuickBindState?.bridge ?? null}
         modalInstanceId={activeQuickBindState?.instanceId ?? 0}
+        skipInitialForceMountScan={Boolean(activeQuickBindState?.freshlyProbedMounts)}
         isBridgeValid={
           activeQuickBindState
             ? () => {
@@ -5441,10 +5703,38 @@ export function FilePortPanel({
                   cur.instanceId !== activeQuickBindState.instanceId ||
                   cur.bridge !== activeQuickBindState.bridge
                 ) {
-                  return false;
+                  return { ok: false };
                 }
                 const expectedKey = `${cur.forHostId}::${cur.forPreferredHostId}`;
-                if (desktopSelectionKeyRef.current !== expectedKey) return false;
+                if (desktopSelectionKeyRef.current !== expectedKey) return { ok: false };
+                // Fast live authorization check when this bridge was freshly resolved (<5s ago) to avoid
+                // redundant full desktop resolutions before listing, saving, and retrying pending actions!
+                const bid = cur.bridge.hostId ?? cur.bridge.cachedInfo?.selfServerId ?? null;
+                const summary = bid ? hostsRef.current.find((h) => h.serverId === bid) : null;
+                const stillRegistered =
+                  cur.bridge.key.startsWith("zero-install:") || listDesktopHostBridges().includes(cur.bridge);
+                if (
+                  bid &&
+                  summary &&
+                  summary.status === "online" &&
+                  stillRegistered &&
+                  cur.bridge.cachedInfo?.capabilities.supportsNativeDesktopOpen !== false &&
+                  Date.now() - cur.lastFullResolveAtMs < 5_000
+                ) {
+                  const fastLiveOk =
+                    Boolean(cur.forPreferredHostId && cur.forPreferredHostId === bid) ||
+                    (await isDesktopTargetLocallyAuthorizedLive(bid, hostsRef.current));
+                  if (
+                    fastLiveOk &&
+                    mountedRef.current &&
+                    activeQuickBindRef.current?.instanceId === cur.instanceId &&
+                    activeQuickBindRef.current?.bridge === cur.bridge &&
+                    desktopSelectionKeyRef.current === expectedKey
+                  ) {
+                    // Do NOT extend `lastFullResolveAtMs` on locality-only checks so full endpoint metadata re-resolves every 5s!
+                    return { ok: true, sshTargetHint: cur.sshTargetHint };
+                  }
+                }
                 const latest = await resolveDesktopExecutionTarget({
                   currentHostId: cur.forHostId,
                   hosts: hostsRef.current,
@@ -5460,7 +5750,7 @@ export function FilePortPanel({
                   stillCur.bridge !== cur.bridge ||
                   desktopSelectionKeyRef.current !== expectedKey
                 ) {
-                  return false;
+                  return { ok: false };
                 }
                 if (latest.kind !== "remote_bridge" || latest.bridge !== cur.bridge) {
                   setQuickBindState(null);
@@ -5468,9 +5758,33 @@ export function FilePortPanel({
                     setRemoteDesktopState(null);
                   }
                   toast.error(t("common.noGuiSession"));
-                  return false;
+                  return { ok: false };
                 }
-                return true;
+                const refreshedNow = Date.now();
+                stillCur.lastFullResolveAtMs = refreshedNow;
+                stillCur.sshTargetHint = latest.sshTargetHint;
+                stillCur.sshTargetAuthoritative = latest.sshTargetAuthoritative;
+                stillCur.remoteAddresses = latest.remoteAddresses;
+                setRemoteDesktopState({
+                  bridge: latest.bridge,
+                  forHostId: cur.forHostId,
+                  forPreferredHostId: cur.forPreferredHostId,
+                  sshTargetHint: latest.sshTargetHint,
+                  sshTargetAuthoritative: latest.sshTargetAuthoritative,
+                  remoteAddresses: latest.remoteAddresses,
+                });
+                setQuickBindState((prev) =>
+                  prev && prev.instanceId === cur.instanceId && prev.bridge === cur.bridge
+                    ? {
+                        ...prev,
+                        sshTargetHint: latest.sshTargetHint,
+                        sshTargetAuthoritative: latest.sshTargetAuthoritative,
+                        remoteAddresses: latest.remoteAddresses,
+                        lastFullResolveAtMs: refreshedNow,
+                      }
+                    : prev,
+                );
+                return { ok: true, sshTargetHint: latest.sshTargetHint };
               }
             : undefined
         }
@@ -5496,7 +5810,14 @@ export function FilePortPanel({
           const pending = cur.pending;
           setQuickBindState(null);
           if (pending) {
-            void triggerDesktopAction(pending);
+            void triggerDesktopAction(pending, {
+              prevalidatedTarget: {
+                bridge: cur.bridge,
+                sshTargetHint: cur.sshTargetHint,
+                sshTargetAuthoritative: cur.sshTargetAuthoritative,
+                remoteAddresses: cur.remoteAddresses,
+              },
+            });
           }
         }}
         onClose={() => setQuickBindState(null)}

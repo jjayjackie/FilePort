@@ -28,6 +28,7 @@ import {
   detectAvailableTerminals,
   launchNativeSshTerminal,
   launchNativeTerminalAtDir,
+  launchOpenContainingFolder,
   launchOpenWithDefaultApp,
   launchRevealInFileManager,
 } from "./launch";
@@ -106,8 +107,11 @@ interface PendingDesktopAction {
   containmentRoots: string[];
   localMountpoint: string | null;
   localPath: string | null;
+  lexicalPath?: string | null;
   remoteUri: string | null;
+  remoteMountBaseUri?: string | null;
   verifiedEntryKind: EntryKind;
+  freshSnapshot?: FreshMountTopologySnapshot | null;
   sshTarget: {
     host: string;
     user?: string | null;
@@ -120,6 +124,7 @@ interface PendingDesktopAction {
 }
 
 const ACTION_TOKEN_TTL_MS = 60_000;
+const RECENT_SNAPSHOT_REUSE_MS = 1_500;
 
 /**
  * Resolves a local workspace handle OR remote handoff path against explicit desktop mappings
@@ -205,6 +210,7 @@ export class DesktopActionResolver {
       remoteParentDir?: string;
       remoteFlavor: PlatformFlavor;
       remoteShellFlavor?: RemoteShellFlavor;
+      targetKind?: EntryKind;
       action: DesktopActionKind;
       preferredMappingId?: string;
       preferredLocalPath?: string;
@@ -290,12 +296,33 @@ export class DesktopActionResolver {
 
       const effectiveAction: DesktopActionKind =
         input.action === "open-ssh-terminal" ? "open-native-terminal" : input.action;
-      const finalPath =
-        effectiveAction === "open-native-terminal" && check.actualKind !== "directory"
-          ? dirname(check.canonicalPath)
-          : check.canonicalPath;
-      const finalKind: EntryKind = effectiveAction === "open-native-terminal" ? "directory" : check.actualKind;
-      const finalStat = await lstat(finalPath, { bigint: true }).catch(() => null);
+      const needsDirectoryTarget =
+        effectiveAction === "open-native-terminal" || effectiveAction === "open-containing-folder";
+      let finalPath = check.canonicalPath;
+      let finalKind: EntryKind = check.actualKind;
+      let finalDev = check.dev;
+      if (needsDirectoryTarget && check.actualKind !== "directory") {
+        const parentCheck = await this.inspectAndContainLocalTarget(dirname(check.canonicalPath), [authorizingRootPath]);
+        if (!parentCheck.ok || parentCheck.actualKind !== "directory") {
+          return {
+            status: "unavailable",
+            requestedAction: input.action,
+            effectiveAction: null,
+            resolvedLocalPath: null,
+            sshCommandPreview: null,
+            actionToken: null,
+            expiresAt: null,
+            reason: parentCheck.ok
+              ? "Containing folder is not a verified directory"
+              : parentCheck.reason,
+            candidates: [],
+            availableTerminals,
+          };
+        }
+        finalPath = parentCheck.canonicalPath;
+        finalKind = "directory";
+        finalDev = parentCheck.dev;
+      }
 
       return this.issueLocalMatch({
         deviceId,
@@ -308,7 +335,7 @@ export class DesktopActionResolver {
         mappingRevision: null,
         expectedMountId: null,
         expectedLiveInstanceId: null,
-        expectedLocalDev: finalStat ? String(finalStat.dev) : check.dev,
+        expectedLocalDev: finalDev,
         containmentRoots: [authorizingRootPath],
         localMountpoint: null,
         localPath: finalPath,
@@ -704,12 +731,35 @@ export class DesktopActionResolver {
         };
       }
 
-      const targetPath =
-        input.action === "open-native-terminal" && check.actualKind !== "directory"
-          ? dirname(check.canonicalPath)
-          : check.canonicalPath;
-      const targetKind: EntryKind = input.action === "open-native-terminal" ? "directory" : check.actualKind;
-      const finalTargetStat = await lstat(targetPath, { bigint: true }).catch(() => null);
+      const needsDirectoryTarget =
+        input.action === "open-native-terminal" || input.action === "open-containing-folder";
+      let targetPath = check.canonicalPath;
+      let lexicalTarget = chosen.localPath;
+      let targetKind: EntryKind = check.actualKind;
+      let targetDev = check.dev;
+      if (needsDirectoryTarget && check.actualKind !== "directory") {
+        const parentCheck = await this.inspectAndContainLocalTarget(dirname(check.canonicalPath), containmentRoots);
+        if (!parentCheck.ok || parentCheck.actualKind !== "directory") {
+          return {
+            status: "unavailable",
+            requestedAction: input.action,
+            effectiveAction: null,
+            resolvedLocalPath: null,
+            sshCommandPreview: null,
+            actionToken: null,
+            expiresAt: null,
+            reason: parentCheck.ok
+              ? "Containing folder is not a verified directory"
+              : parentCheck.reason,
+            candidates: [],
+            availableTerminals,
+          };
+        }
+        targetPath = parentCheck.canonicalPath;
+        lexicalTarget = dirnameForFlavor(chosen.localPath, this.localFlavor());
+        targetKind = "directory";
+        targetDev = parentCheck.dev;
+      }
 
       return this.issueLocalMatch({
         deviceId,
@@ -722,12 +772,14 @@ export class DesktopActionResolver {
         mappingRevision,
         expectedMountId: canonicalMountCheck.mount.mountId,
         expectedLiveInstanceId: canonicalMountCheck.mount.liveInstanceId ?? null,
-        expectedLocalDev: finalTargetStat ? String(finalTargetStat.dev) : check.dev,
+        expectedLocalDev: targetDev,
         containmentRoots,
         localMountpoint: canonicalMountCheck.mount.localMountpoint,
         localPath: targetPath,
+        lexicalPath: lexicalTarget,
         remoteUri: null,
         verifiedEntryKind: targetKind,
+        freshSnapshot: case2Snap,
         availableTerminals,
       });
     }
@@ -832,12 +884,15 @@ export class DesktopActionResolver {
       liveInstanceId: string | null;
       localMountpoint: string | null;
       remoteUri: string | null;
+      remoteMountBaseUri: string | null;
       supportsPosixCwd: boolean;
       depth: number;
     }> = [];
 
     if (mountCandidateHosts.size > 0 && input.action !== "open-ssh-terminal") {
-      const requiresLocalFsMount = input.action === "open-native-terminal" || input.action === "open-default";
+      // Linux URI-only GVFS supports `reveal`, `open-containing-folder`, AND `open-default` via verified `gio open` (#12).
+      const requiresLocalFsMount =
+        input.action === "open-native-terminal" || (input.action === "open-default" && this.launchEnv.platform !== "linux");
       const hostMounts = mounts.filter(
         (m) =>
           m.remoteHost &&
@@ -880,6 +935,7 @@ export class DesktopActionResolver {
               liveInstanceId: mount.liveInstanceId ?? null,
               localMountpoint: mount.localMountpoint,
               remoteUri: null,
+              remoteMountBaseUri: null,
               supportsPosixCwd: mount.supportsPosixCwd,
               depth: match.prefixDepth,
             });
@@ -887,7 +943,22 @@ export class DesktopActionResolver {
           } else if (mount.remoteUri && !mount.requiresExplicitMapping) {
             const baseClean = sanitizeSftpUri(mount.remoteUri);
             if (!baseClean) continue;
-            const tail = match.relativeSegments.map(encodeURIComponent).join("/");
+            let segments = match.relativeSegments;
+            if (
+              input.action === "open-containing-folder" &&
+              input.remoteParentDir &&
+              input.remoteParentDir !== remotePath
+            ) {
+              const parentMatch = matchRemotePrefix(
+                cand.remotePrefix,
+                input.remoteParentDir,
+                input.remoteFlavor,
+                this.localFlavor(),
+              );
+              if (!parentMatch.matched) continue;
+              segments = parentMatch.relativeSegments;
+            }
+            const tail = segments.map(encodeURIComponent).join("/");
             const uriTarget = tail ? `${baseClean.replace(/\/+$/, "")}/${tail}` : baseClean;
             autoMatches.push({
               candidate: {
@@ -901,6 +972,7 @@ export class DesktopActionResolver {
               liveInstanceId: mount.liveInstanceId ?? null,
               localMountpoint: null,
               remoteUri: uriTarget,
+              remoteMountBaseUri: baseClean,
               supportsPosixCwd: false,
               depth: match.prefixDepth,
             });
@@ -947,7 +1019,7 @@ export class DesktopActionResolver {
       }
 
       if (
-        (input.action === "open-native-terminal" || input.action === "open-default") &&
+        (input.action === "open-native-terminal" || (input.action === "open-default" && this.launchEnv.platform !== "linux")) &&
         (!chosen.supportsPosixCwd || !chosen.localMountpoint)
       ) {
         return {
@@ -958,7 +1030,7 @@ export class DesktopActionResolver {
           sshCommandPreview: null,
           actionToken: null,
           expiresAt: null,
-          reason: "GVFS URI mount supports file-manager reveal but not direct local filesystem launch",
+          reason: "GVFS URI mount supports file-manager reveal and GIO open, but not direct local filesystem terminal launch",
           candidates: [chosen.candidate],
           availableTerminals,
         };
@@ -1001,12 +1073,37 @@ export class DesktopActionResolver {
           };
         }
 
-        const targetPath =
-          input.action === "open-native-terminal" && check.actualKind !== "directory"
-            ? dirname(check.canonicalPath)
-            : check.canonicalPath;
-        const targetKind: EntryKind = input.action === "open-native-terminal" ? "directory" : check.actualKind;
-        const finalTargetStat = await lstat(targetPath, { bigint: true }).catch(() => null);
+        const needsDirectoryTarget =
+          input.action === "open-native-terminal" || input.action === "open-containing-folder";
+        let targetPath = check.canonicalPath;
+        let lexicalTarget = chosen.candidate.localPath;
+        let targetKind: EntryKind = check.actualKind;
+        let targetDev = check.dev;
+        if (needsDirectoryTarget && check.actualKind !== "directory") {
+          const parentCheck = await this.inspectAndContainLocalTarget(dirname(check.canonicalPath), [
+            liveTargetCheck.mount.localMountpoint,
+          ]);
+          if (!parentCheck.ok || parentCheck.actualKind !== "directory") {
+            return {
+              status: "unavailable",
+              requestedAction: input.action,
+              effectiveAction: null,
+              resolvedLocalPath: null,
+              sshCommandPreview: null,
+              actionToken: null,
+              expiresAt: null,
+              reason: parentCheck.ok
+                ? "Containing folder is not a verified directory"
+                : parentCheck.reason,
+              candidates: [],
+              availableTerminals,
+            };
+          }
+          targetPath = parentCheck.canonicalPath;
+          lexicalTarget = dirnameForFlavor(chosen.candidate.localPath, this.localFlavor());
+          targetKind = "directory";
+          targetDev = parentCheck.dev;
+        }
 
         return this.issueLocalMatch({
           deviceId,
@@ -1019,20 +1116,52 @@ export class DesktopActionResolver {
           mappingRevision: null,
           expectedMountId: liveTargetCheck.mount.mountId,
           expectedLiveInstanceId: liveTargetCheck.mount.liveInstanceId ?? null,
-          expectedLocalDev: finalTargetStat ? String(finalTargetStat.dev) : check.dev,
+          expectedLocalDev: targetDev,
           containmentRoots: [liveTargetCheck.mount.localMountpoint],
           localMountpoint: liveTargetCheck.mount.localMountpoint,
           localPath: targetPath,
+          lexicalPath: lexicalTarget,
           remoteUri: null,
           verifiedEntryKind: targetKind,
+          freshSnapshot: case3Snap,
           availableTerminals,
         });
       }
 
+      const uriEffectiveAction: DesktopActionKind =
+        input.action === "open-containing-folder"
+          ? "open-containing-folder"
+          : input.action === "open-default"
+            ? "open-default"
+            : "reveal";
+      const uriEntryKind: EntryKind =
+        uriEffectiveAction === "open-containing-folder"
+          ? "directory"
+          : (input.targetKind ?? (input.remoteParentDir && input.remoteParentDir === remotePath ? "directory" : "file"));
+      if (
+        uriEffectiveAction === "reveal" &&
+        chosen.remoteMountBaseUri &&
+        chosen.remoteUri &&
+        chosen.remoteUri.replace(/\/+$/, "") === chosen.remoteMountBaseUri.replace(/\/+$/, "") &&
+        uriEntryKind !== "directory"
+      ) {
+        return {
+          status: "unavailable",
+          requestedAction: input.action,
+          effectiveAction: null,
+          resolvedLocalPath: null,
+          sshCommandPreview: null,
+          actionToken: null,
+          expiresAt: null,
+          reason: "Refusing to reveal a file at the GVFS export root whose parent lies outside the mount",
+          candidates: [],
+          availableTerminals,
+        };
+      }
       return this.issueLocalMatch({
         deviceId,
         requestedAction: input.action,
-        effectiveAction: "reveal",
+        effectiveAction: uriEffectiveAction,
         mode: "remote_handoff",
         localSession: null,
         localTargetCap: null,
@@ -1045,7 +1174,9 @@ export class DesktopActionResolver {
         localMountpoint: null,
         localPath: null,
         remoteUri: chosen.remoteUri,
-        verifiedEntryKind: "file",
+        remoteMountBaseUri: chosen.remoteMountBaseUri,
+        verifiedEntryKind: uriEntryKind,
+        freshSnapshot: case3Snap,
         availableTerminals,
       });
     }
@@ -1084,6 +1215,7 @@ export class DesktopActionResolver {
     remoteParentDir?: string;
     remoteFlavor: PlatformFlavor;
     remoteShellFlavor?: RemoteShellFlavor;
+    targetKind?: EntryKind;
     action: DesktopActionKind;
     preferredMappingId?: string;
     preferredLocalPath?: string;
@@ -1105,6 +1237,7 @@ export class DesktopActionResolver {
       remoteParentDir: input.remoteParentDir,
       remoteFlavor: input.remoteFlavor,
       remoteShellFlavor: input.remoteShellFlavor,
+      targetKind: input.targetKind,
       action: input.action,
       preferredMappingId: input.preferredMappingId,
       preferredLocalPath: input.preferredLocalPath,
@@ -1116,7 +1249,7 @@ export class DesktopActionResolver {
       !this.discovery.hasCustomDiscover() &&
       (this.discovery.lastScanAgeMs() ?? Number.POSITIVE_INFINITY) > 1500
     ) {
-      await this.discovery.discover(true).catch(() => {});
+      // Let the retry own a single fresh discovery + topology snapshot instead of scanning twice.
       resolved = await this.resolveAction(resolveParams, { fastDirect: false });
     }
 
@@ -1138,11 +1271,14 @@ export class DesktopActionResolver {
       detail?: string;
     };
     try {
-      opened = await this.openAction({
-        deviceId: "direct",
-        actionToken: resolved.actionToken,
-        terminalId: input.terminalId,
-      });
+      opened = await this.openAction(
+        {
+          deviceId: "direct",
+          actionToken: resolved.actionToken,
+          terminalId: input.terminalId,
+        },
+        { reuseRecentSnapshot: true },
+      );
     } catch (error) {
       if (error instanceof DesktopRevalidationError) {
         return {
@@ -1168,11 +1304,14 @@ export class DesktopActionResolver {
     };
   }
 
-  async openAction(input: {
-    deviceId?: string;
-    actionToken: string;
-    terminalId?: string;
-  }): Promise<{
+  async openAction(
+    input: {
+      deviceId?: string;
+      actionToken: string;
+      terminalId?: string;
+    },
+    options?: { reuseRecentSnapshot?: boolean },
+  ): Promise<{
     launched: boolean;
     effectiveAction: DesktopActionKind;
     targetLabel: string;
@@ -1219,23 +1358,52 @@ export class DesktopActionResolver {
       }
     }
 
-    // Revalidate effective mount on the **final target path** against a FRESH unbounded scan
-    // (requiring exact liveInstanceId equality when captured) immediately before launch!
+    // Revalidate effective mount on the **final target path**.
+    // For single-step `executeAction` -> `openAction`, reuse the fresh snapshot captured in `resolveAction`
+    // when it is `< 1_500ms` old for full-table candidate/topology coverage, AND unconditionally run a
+    // lightweight targeted live check on ONLY the selected mount or GVFS URI (`verifySelectedMountLive`)
+    // plus mapping revision + `lstat`/`realpath`/containment/`st_dev` right before launch!
+    const reusableSnapshot =
+      options?.reuseRecentSnapshot &&
+      pending.freshSnapshot &&
+      pending.freshSnapshot.topology.status !== "failed" &&
+      Date.now() - pending.freshSnapshot.capturedAtMs < RECENT_SNAPSHOT_REUSE_MS
+        ? pending.freshSnapshot
+        : null;
     if (pending.expectedMountId) {
       if (pending.localPath && pending.localMountpoint) {
         const live = await this.discovery.verifyLiveMount(
           pending.localPath,
           pending.expectedMountId,
           pending.expectedLiveInstanceId,
+          reusableSnapshot ? { snapshot: reusableSnapshot } : undefined,
         );
-        if (!live.live) {
+        if (!live.live || !live.mount) {
           throw new DesktopRevalidationError(
             live.reason ?? "Mounted filesystem went offline or was remounted before launch",
             "mount_offline",
           );
         }
+        // On Windows, full discovery reports OS topology as unsupported (no full-table mountvol scan),
+        // so ALWAYS run target-specific live verification (`mountvol.exe` + live share check) even
+        // when opening a separate 2-step token or aged snapshot without `reusableSnapshot`!
+        if (reusableSnapshot || this.launchEnv.platform === "win32" || process.platform === "win32") {
+          const targeted = await this.discovery.verifySelectedMountLive(
+            live.mount,
+            pending.expectedMountId,
+            pending.expectedLiveInstanceId,
+            pending.localPath,
+            pending.lexicalPath ?? undefined,
+          );
+          if (!targeted.live) {
+            throw new DesktopRevalidationError(
+              targeted.reason ?? "Selected mount went offline or changed identity before launch",
+              "mount_offline",
+            );
+          }
+        }
       } else {
-        const { mounts } = await this.discovery.captureFreshSnapshot();
+        const { mounts } = reusableSnapshot ?? (await this.discovery.captureFreshSnapshot());
         const match = mounts.find(
           (m) =>
             m.mountId === pending.expectedMountId &&
@@ -1243,6 +1411,24 @@ export class DesktopActionResolver {
         );
         if (!match) {
           throw new DesktopRevalidationError("GVFS mount is no longer active or was remounted", "mount_offline");
+        }
+        // Always verify the live URI-only GVFS target (not just the export root!) and required entry type
+        // across BOTH fresh 1-step and aged / 2-step launches so deleted files or stale folders fail closed (#8)!
+        const gvfsRequiredKind: EntryKind | null =
+          pending.effectiveAction === "open-containing-folder" ? "directory" : (verifiedKind ?? null);
+        const targeted = await this.discovery.verifySelectedMountLive(
+          match,
+          pending.expectedMountId,
+          pending.expectedLiveInstanceId,
+          undefined,
+          undefined,
+          pending.remoteUri ? { uri: pending.remoteUri, requiredKind: gvfsRequiredKind } : undefined,
+        );
+        if (!targeted.live) {
+          throw new DesktopRevalidationError(
+            targeted.reason ?? "GVFS mount or target is no longer active or reachable before launch",
+            "mount_offline",
+          );
         }
       }
     }
@@ -1263,22 +1449,52 @@ export class DesktopActionResolver {
     }
 
     if (pending.effectiveAction === "open-default") {
-      if (!pending.localPath) {
-        throw new Error("Default app open requires a verified local path");
+      if (!pending.localPath && !pending.remoteUri) {
+        throw new Error("Default app open requires a verified local path or Linux GVFS URI");
       }
-      const res = await launchOpenWithDefaultApp(this.launchEnv, pending.localPath);
+      const res = await launchOpenWithDefaultApp(this.launchEnv, {
+        localPath: pending.localPath,
+        aliasPath: pending.lexicalPath,
+        remoteUri: pending.remoteUri,
+        remoteMountBaseUri: pending.remoteMountBaseUri,
+      });
+      const rawDetail = pending.localPath ?? pending.remoteUri;
       return {
         launched: true,
         effectiveAction: "open-default",
         targetLabel: res.targetLabel,
-        detail: safeTruncate(pending.localPath, 512),
+        detail: rawDetail ? safeTruncate(rawDetail, 512) : undefined,
       };
     }
 
-    if (pending.effectiveAction === "reveal" || pending.effectiveAction === "open-containing-folder") {
+    if (pending.effectiveAction === "open-containing-folder") {
+      if (pending.localPath && verifiedKind !== "directory") {
+        throw new DesktopRevalidationError("Containing folder target must be a verified local directory", "unavailable");
+      }
+      const res = await launchOpenContainingFolder(this.launchEnv, {
+        localPath: pending.localPath,
+        aliasPath: pending.lexicalPath,
+        remoteUri: pending.remoteUri,
+      });
+      const rawDetail = pending.localPath ?? pending.remoteUri;
+      return {
+        launched: true,
+        effectiveAction: res.effectiveAction,
+        targetLabel: res.targetLabel,
+        detail: rawDetail ? safeTruncate(rawDetail, 512) : undefined,
+      };
+    }
+
+    if (pending.effectiveAction === "reveal") {
       const res = await launchRevealInFileManager(
         this.launchEnv,
-        { localPath: pending.localPath, remoteUri: pending.remoteUri },
+        {
+          localPath: pending.localPath,
+          aliasPath: pending.lexicalPath,
+          remoteUri: pending.remoteUri,
+          remoteMountBaseUri: pending.remoteMountBaseUri,
+          containmentRoots: pending.containmentRoots,
+        },
         verifiedKind,
       );
       const rawDetail = pending.localPath ?? pending.remoteUri;
@@ -1294,7 +1510,12 @@ export class DesktopActionResolver {
       if (!pending.localPath || verifiedKind !== "directory") {
         throw new Error("Native terminal target must be a verified local directory");
       }
-      const res = await launchNativeTerminalAtDir(this.launchEnv, pending.localPath, effectiveTerminal);
+      const res = await launchNativeTerminalAtDir(
+        this.launchEnv,
+        pending.localPath,
+        effectiveTerminal,
+        pending.lexicalPath,
+      );
       return {
         launched: true,
         effectiveAction: "open-native-terminal",
@@ -1332,8 +1553,11 @@ export class DesktopActionResolver {
     containmentRoots: string[];
     localMountpoint: string | null;
     localPath: string | null;
+    lexicalPath?: string | null;
     remoteUri: string | null;
+    remoteMountBaseUri?: string | null;
     verifiedEntryKind: EntryKind;
+    freshSnapshot?: FreshMountTopologySnapshot | null;
     availableTerminals: string[];
   }): DesktopResolveResult {
     const issued = this.createToken({
@@ -1350,8 +1574,11 @@ export class DesktopActionResolver {
       containmentRoots: input.containmentRoots,
       localMountpoint: input.localMountpoint,
       localPath: input.localPath,
+      lexicalPath: input.lexicalPath ?? null,
       remoteUri: input.remoteUri,
+      remoteMountBaseUri: input.remoteMountBaseUri ?? null,
       verifiedEntryKind: input.verifiedEntryKind,
+      freshSnapshot: input.freshSnapshot ?? null,
       sshTarget: null,
     });
     return {

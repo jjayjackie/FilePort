@@ -245,8 +245,16 @@ test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH m
     assert.equal(openedReveal.launched, true);
     if (simulatedPlatform === "win32") {
       assert.equal(openedReveal.targetLabel, "File Explorer");
-      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\explorer\.exe$/i);
-      assert.ok(executedCommands.at(-1)?.args[0].startsWith("/select,"));
+      const lastCmd = executedCommands.at(-1);
+      assert.match(lastCmd?.command ?? "", /^[a-zA-Z]:\\.*\\powershell\.exe$/i);
+      const ecIdx = lastCmd?.args.indexOf("-EncodedCommand") ?? -1;
+      assert.ok(ecIdx >= 0 && lastCmd?.args[ecIdx + 1], "Windows file Reveal MUST pass -EncodedCommand PIDL selection");
+      const decodedPs = Buffer.from(lastCmd!.args[ecIdx + 1], "base64").toString("utf16le");
+      assert.ok(
+        decodedPs.includes("ILCreateFromPathW") && decodedPs.includes("SHOpenFolderAndSelectItems"),
+        "Windows file Reveal MUST use PIDL selection (SHOpenFolderAndSelectItems) instead of /select,",
+      );
+      assert.equal(decodedPs.includes("/select,"), false);
     } else {
       assert.equal(openedReveal.targetLabel, "Finder");
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/open");
@@ -308,8 +316,17 @@ test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH m
       actionToken: resolvedTerm.actionToken!,
     });
     if (simulatedPlatform === "win32") {
-      assert.match(executedCommands.at(-1)?.command ?? "", /^[a-zA-Z]:\\.*\\wt\.exe$/i);
-      assert.deepEqual(executedCommands.at(-1)?.args, ["new-tab", "-d", "."]);
+      assert.match(executedCommands.at(-1)?.command ?? "", /powershell\.exe$/i);
+      const termArgs = executedCommands.at(-1)?.args ?? [];
+      assert.equal(termArgs[0], "-NoProfile");
+      assert.equal(termArgs[2], "-EncodedCommand");
+      const decodedTerm = Buffer.from(termArgs[3] ?? "", "base64").toString("utf16le");
+      assert.ok(
+        decodedTerm.includes("NamedPipeServerStream") &&
+          decodedTerm.includes("GetFileInformationByHandle") &&
+          decodedTerm.includes("GO:"),
+        "Windows registered native terminal MUST use handle-verified duplex NamedPipe child ack",
+      );
     } else {
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/open");
       assert.equal(executedCommands.at(-1)?.args[1], "iTerm");
@@ -435,12 +452,15 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   const wtEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
-    isExecutableAvailable: async (bin) => bin === "wt.exe",
+    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "powershell.exe",
     resolveExecutablePath: async (bin, forbiddenDir) => {
       // Simulate attacker planting wt.exe inside hostileWinDir — must NEVER be chosen!
       if (bin === "wt.exe") {
         assert.equal(forbiddenDir, hostileWinDir);
         return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+      }
+      if (bin === "powershell.exe") {
+        return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
       }
       return null;
     },
@@ -449,18 +469,30 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
     },
   };
   await launchNativeTerminalAtDir(wtEnv, hostileWinDir);
-  assert.deepEqual(executed[0], {
-    command: "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
-    args: ["new-tab", "-d", "."],
-    cwd: hostileWinDir,
-    detached: true,
-  });
+  assert.equal(executed[0].command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(executed[0].args[0], "-NoProfile");
+  assert.equal(executed[0].args[1], "-NonInteractive");
+  assert.equal(executed[0].args[2], "-EncodedCommand");
+  const wtTermDecoded = Buffer.from(executed[0].args[3] ?? "", "base64").toString("utf16le");
+  assert.ok(
+    wtTermDecoded.includes("NamedPipeServerStream") &&
+      wtTermDecoded.includes("GetFileInformationByHandle") &&
+      wtTermDecoded.includes("GO:") &&
+      wtTermDecoded.includes("exit 79"),
+    "Windows registered terminal verifier MUST pin handle, verify child over duplex pipe, and signal exit 79 on wt failure",
+  );
+  assert.equal(wtTermDecoded.includes(hostileWinDir), false, "Hostile directory path MUST be Base64-encoded, never interpolated raw");
+  const wtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(wtTermDecoded);
+  assert.equal(
+    wtB64Match ? Buffer.from(wtB64Match[1], "base64").toString("utf8") : "",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
+  );
 
-  // PowerShell fallback uses absolute System32 path + `-NoExit` + OS `cwd` with ZERO `-Command` argument!
+  // PowerShell fallback (when wt.exe unavailable OR preferredTerminalId === "powershell") also verifies child CWD over duplex pipe!
   const psEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
-    isExecutableAvailable: async () => false,
+    isExecutableAvailable: async (bin) => bin === "powershell.exe",
     resolveExecutablePath: async (bin) =>
       bin === "powershell.exe" ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : null,
     exec: async (cmd) => {
@@ -468,21 +500,25 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
     },
   };
   await launchNativeTerminalAtDir(psEnv, hostileWinDir);
-  assert.deepEqual(executed[1], {
-    command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    args: ["-NoExit"],
-    cwd: hostileWinDir,
-    detached: true,
-  });
+  assert.equal(executed[1].command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(executed[1].args[2], "-EncodedCommand");
+  const psTermDecoded = Buffer.from(executed[1].args[3] ?? "", "base64").toString("utf16le");
+  assert.ok(
+    psTermDecoded.includes("ProcessStartInfo]::new($px,'-NoExit -EncodedCommand '+$ic)") &&
+      psTermDecoded.includes("NamedPipeServerStream") &&
+      !psTermDecoded.includes("new-tab -d"),
+    "PowerShell terminal fallback MUST launch powershell.exe directly with duplex NamedPipe child ack",
+  );
 
-  // Windows Terminal SSH escapes `;` -> `\;` for POSIX remote shells and uses trusted absolute ssh.exe!
+  // Windows Terminal SSH tunnels exact argv via Base64 PowerShell wrapper (immune to wt.exe `;` splitting) and uses trusted absolute ssh.exe!
   const wtSshEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
-    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "ssh.exe",
+    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "ssh.exe" || bin === "powershell.exe",
     resolveExecutablePath: async (bin) => {
       if (bin === "wt.exe") return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
       if (bin === "ssh.exe") return "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+      if (bin === "powershell.exe") return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
       return null;
     },
     exec: async (cmd) => {
@@ -501,9 +537,42 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   assert.equal(sshCmd.command, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
   assert.equal(sshCmd.args[0], "new-tab");
   assert.equal(sshCmd.args[1], "--");
-  assert.equal(sshCmd.args[2], "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
-  const lastArg = sshCmd.args[sshCmd.args.length - 1];
-  assert.ok(lastArg.includes("\\;"), `Expected escaped semicolon in wt.exe SSH arg, got: ${lastArg}`);
+  assert.equal(sshCmd.args[2], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(sshCmd.args[3], "-NoProfile");
+  assert.equal(sshCmd.args[4], "-EncodedCommand");
+  const decodedSshWrap = Buffer.from(sshCmd.args[5] ?? "", "base64").toString("utf16le");
+  const sshExeB64Match = /\$p\.FileName=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  assert.equal(
+    sshExeB64Match ? Buffer.from(sshExeB64Match[1], "base64").toString("utf8") : "",
+    "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+  );
+  const sshArgsB64Match = /\$raw=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)\|ConvertFrom-Json/.exec(decodedSshWrap);
+  const parsedSshArgs = sshArgsB64Match
+    ? (JSON.parse(Buffer.from(sshArgsB64Match[1], "base64").toString("utf8")) as string[])
+    : [];
+  assert.equal(parsedSshArgs[0], "-t");
+  assert.equal(parsedSshArgs[1], "-p");
+  assert.equal(parsedSshArgs[2], "2222");
+  assert.ok(
+    parsedSshArgs[parsedSshArgs.length - 1]?.includes("/srv/a; new-tab calc"),
+    `Expected exact unmangled semicolon path in Base64 SSH argv, got: ${JSON.stringify(parsedSshArgs)}`,
+  );
+
+  // Preferred terminalId === "powershell" skips wt.exe and launches direct trusted ssh.exe!
+  await launchNativeSshTerminal(
+    wtSshEnv,
+    {
+      host: "build.example.com",
+      user: "alice",
+      port: 2222,
+      remoteDir: "/srv/a; new-tab calc",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+    },
+    "powershell",
+  );
+  assert.equal(executed[3].command, "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
+  assert.equal(executed[3].args[0], "-t");
 
   // Non-POSIX remote shells (Windows cmd/PowerShell/unknown) MUST NOT receive POSIX `cd '...' && exec "$SHELL" -l`!
   const winCmdSsh = buildSshArgv({
@@ -2695,6 +2764,8 @@ test("Round 14 server #3, #5, #8: executeAction launch-time mount/revision reval
   const executed: ExecCommand[] = [];
   let discoverCallCount = 0;
   let flipMountOnSecondDiscover = false;
+  let targetedVerifyCalls = 0;
+  let targetedVerifyFail = false;
   let currentMounts: DiscoveredMount[] = [
     {
       mountId: "sshfs-2222-id",
@@ -2736,15 +2807,53 @@ test("Round 14 server #3, #5, #8: executeAction launch-time mount/revision reval
       }
       return currentMounts;
     },
+    mountTargetedVerify: async () => {
+      targetedVerifyCalls += 1;
+      if (targetedVerifyFail) {
+        return { live: false, reason: "Targeted live check detected share swap before dispatch" };
+      }
+      return { live: true, reason: null };
+    },
   });
 
   try {
     await svc.init();
 
-    // #3a: Share replaced between resolveAction snapshot and openAction inside executeAction -> MUST refuse launch!
+    // #3a-1: Direct 2-step resolveAction + openAction MUST perform a fresh launch-time mount scan and catch share swap!
     discoverCallCount = 0;
     flipMountOnSecondDiscover = true;
-    const midSwapRes = await svc.desktopResolver.executeAction({
+    const resolvedStep = await svc.desktopResolver.resolveAction({
+      mode: "remote_handoff",
+      remoteHostId: "srv_r14_port",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2222",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(resolvedStep.status, "matched");
+    assert.ok(resolvedStep.actionToken);
+    await assert.rejects(
+      () =>
+        svc.desktopResolver.openAction({
+          actionToken: resolvedStep.actionToken!,
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.name === "DesktopRevalidationError" &&
+        (err as { executeStatus?: string }).executeStatus === "mount_offline",
+      "2-step resolveAction+openAction MUST catch share replacement at launch time with DesktopRevalidationError(mount_offline)",
+    );
+    assert.equal(executed.length, 0, "Replaced share MUST NEVER be launched");
+    assert.ok(discoverCallCount >= 2, "2-step resolveAction+openAction MUST perform fresh launch-time mount discovery");
+
+    // #3a-2: 1-step executeAction reuses the <1500ms fresh mount snapshot (1 scan instead of 2) AND runs targeted live verification!
+    discoverCallCount = 0;
+    targetedVerifyCalls = 0;
+    targetedVerifyFail = false;
+    flipMountOnSecondDiscover = false;
+    const fastExecRes = await svc.desktopResolver.executeAction({
       mode: "remote_mount",
       remoteHostId: "srv_r14_port",
       remoteHostName: "portbox.internal",
@@ -2754,13 +2863,80 @@ test("Round 14 server #3, #5, #8: executeAction launch-time mount/revision reval
       remoteFlavor: "posix",
       action: "reveal",
     });
-    assert.equal(
-      midSwapRes.status,
-      "mount_offline",
-      `executeAction MUST catch share replacement at launch time, got: ${JSON.stringify(midSwapRes)}`,
-    );
-    assert.equal(executed.length, 0, "Replaced share MUST NEVER be launched");
-    assert.ok(discoverCallCount >= 2, "executeAction MUST perform fresh launch-time mount discovery");
+    assert.equal(fastExecRes.status, "launched", `Expected 1-step executeAction to succeed, got: ${JSON.stringify(fastExecRes)}`);
+    assert.equal(discoverCallCount, 1, "1-step executeAction MUST reuse its <1500ms fresh snapshot (exactly 1 mount scan)");
+    assert.equal(targetedVerifyCalls, 1, "1-step executeAction MUST still perform targeted live mount check right before dispatch");
+    assert.equal(executed.length, 1);
+    executed.length = 0;
+
+    // #3a-2b (Round 1 #6): Even with a <1500ms snapshot, targeted live verification failing MUST block launch with mount_offline!
+    discoverCallCount = 0;
+    targetedVerifyCalls = 0;
+    targetedVerifyFail = true;
+    const targetedFailRes = await svc.desktopResolver.executeAction({
+      mode: "remote_mount",
+      remoteHostId: "srv_r14_port",
+      remoteHostName: "portbox.internal",
+      sshTargetHint: "ssh://alice@portbox.internal:2222",
+      remotePath: "/srv/repo/app/main.ts",
+      remoteParentDir: "/srv/repo/app",
+      remoteFlavor: "posix",
+      action: "reveal",
+    });
+    assert.equal(targetedFailRes.status, "mount_offline", "Failed targeted live check MUST block launch even on fresh snapshot");
+    assert.equal(discoverCallCount, 1);
+    assert.equal(targetedVerifyCalls, 1);
+    assert.equal(executed.length, 0);
+    targetedVerifyFail = false;
+
+    // #3a-2c (Round 1 #19): FreshMountTopologySnapshot caches canonical mountpoint realpaths across verifyLiveMount calls!
+    const cachedSnap = await svc.mountDiscovery.captureFreshSnapshot();
+    assert.equal(cachedSnap.canonicalMountpointCache.size, 0);
+    const liveWithSnap = await svc.mountDiscovery.verifyLiveMount(targetFile, "sshfs-2222-id", "live-2222-v1", {
+      snapshot: cachedSnap,
+    });
+    assert.equal(liveWithSnap.live, true);
+    assert.ok(cachedSnap.canonicalMountpointCache.has(mountDir), "verifyLiveMount MUST populate snapshot canonicalMountpointCache");
+
+    // #3a-3 (Round 1 #20): 1-step executeAction MUST re-scan mounts if the resolve snapshot aged >= 1500ms before openAction!
+    discoverCallCount = 0;
+    flipMountOnSecondDiscover = true;
+    const origDateNow = Date.now;
+    const origCapture = svc.mountDiscovery.captureFreshSnapshot.bind(svc.mountDiscovery);
+    let clockOffsetMs = 0;
+    let advancedAfterFirstCapture = false;
+    try {
+      Date.now = () => origDateNow() + clockOffsetMs;
+      svc.mountDiscovery.captureFreshSnapshot = async () => {
+        const snap = await origCapture();
+        if (!advancedAfterFirstCapture) {
+          advancedAfterFirstCapture = true;
+          // Deterministically advance clock AFTER captureFreshSnapshot records snap.capturedAtMs!
+          clockOffsetMs = 2_000;
+        }
+        return snap;
+      };
+      const agedSwapRes = await svc.desktopResolver.executeAction({
+        mode: "remote_mount",
+        remoteHostId: "srv_r14_port",
+        remoteHostName: "portbox.internal",
+        sshTargetHint: "ssh://alice@portbox.internal:2222",
+        remotePath: "/srv/repo/app/main.ts",
+        remoteParentDir: "/srv/repo/app",
+        remoteFlavor: "posix",
+        action: "reveal",
+      });
+      assert.equal(
+        agedSwapRes.status,
+        "mount_offline",
+        `executeAction with >=1500ms aged snapshot MUST re-scan mounts and catch share swap, got: ${JSON.stringify(agedSwapRes)}`,
+      );
+      assert.equal(executed.length, 0);
+      assert.ok(discoverCallCount >= 2, "Aged executeAction snapshot MUST trigger fresh launch-time mount discovery");
+    } finally {
+      svc.mountDiscovery.captureFreshSnapshot = origCapture;
+      Date.now = origDateNow;
+    }
 
     // #3b: Mapping-backed executeAction catches concurrent mapping revision change before launch!
     flipMountOnSecondDiscover = false;

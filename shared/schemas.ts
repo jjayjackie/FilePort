@@ -277,6 +277,8 @@ export const DiscoveredMountSchema = z.strictObject({
   mountId: z.string().min(1).max(128),
   /** Ephemeral OS mount-instance identity (e.g. Linux kernel mount ID) that changes on unmount/remount. */
   liveInstanceId: z.string().min(1).max(128).optional(),
+  /** Observed raw Windows UNC source path (e.g. `\\\\sshfs.r\\user@host\\srv`) for exact legacy mountId matching without provider guesswork. */
+  windowsUncSource: z.string().max(4096).optional(),
   protocol: MountProtocolSchema,
   /** POSIX or Windows filesystem mountpoint; null for URI-only mounts (e.g. GVFS without FUSE path). */
   localMountpoint: PathStringSchema.nullable(),
@@ -338,7 +340,7 @@ export const DesktopResolveResultSchema = z.strictObject({
 export type DesktopResolveResult = z.infer<typeof DesktopResolveResultSchema>;
 
 export const DesktopExecuteResultSchema = z.strictObject({
-  status: z.enum(["launched", "ambiguous", "unbound", "mount_offline", "unavailable"]),
+  status: z.enum(["launched", "pending", "ambiguous", "unbound", "mount_offline", "unavailable"]),
   effectiveAction: DesktopActionKindSchema.nullable(),
   targetLabel: z.string().max(128).nullable(),
   resolvedLocalPath: PathStringSchema.nullable(),

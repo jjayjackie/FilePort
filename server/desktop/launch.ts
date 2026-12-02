@@ -285,6 +285,7 @@ async function defaultExec(cmd: ExecCommand): Promise<void> {
     cwd: cmd.cwd,
     timeout: 8000,
     maxBuffer: 128 * 1024,
+    windowsHide: true,
   });
 }
 
@@ -561,13 +562,450 @@ export function buildSshArgv(input: {
   };
 }
 
+function parseSftpUriScopeSrv(rawUri: string): { host: string; user: string; port: string; path: string } | null {
+  const clean = sanitizeSftpUri(rawUri);
+  if (!clean) return null;
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== "sftp:" || !u.hostname) return null;
+    const decoded = decodeURIComponent(u.pathname || "/");
+    const normPath = decoded.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+    return {
+      host: u.hostname.toLowerCase(),
+      user: u.username ? decodeURIComponent(u.username) : "",
+      port: u.port || "22",
+      path: normPath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSftpUriWithinRootSrv(candidateUri: string, rootUri: string): { within: boolean; atRoot: boolean } {
+  const c = parseSftpUriScopeSrv(candidateUri);
+  const r = parseSftpUriScopeSrv(rootUri);
+  if (!c || !r) return { within: false, atRoot: false };
+  if (c.host !== r.host || c.user !== r.user || c.port !== r.port) {
+    return { within: false, atRoot: false };
+  }
+  if (c.path === r.path) return { within: true, atRoot: true };
+  if (r.path === "/" ? c.path.startsWith("/") : c.path.startsWith(`${r.path}/`)) {
+    return { within: true, atRoot: false };
+  }
+  return { within: false, atRoot: false };
+}
+
+function deriveParentSftpUriSrv(rawUri: string): string | null {
+  try {
+    const parsed = new URL(rawUri);
+    const trimmed = parsed.pathname.replace(/\/+$/, "");
+    const lastSlash = trimmed.lastIndexOf("/");
+    parsed.pathname = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
+    return sanitizeSftpUri(parsed.toString());
+  } catch {
+    return null;
+  }
+}
+
+function normalizePathForFlavor(rawPath: string, flavor: PlatformFlavor): string {
+  if (flavor === "win32") {
+    const cleaned = rawPath.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+    return /^[a-z]:$/.test(cleaned) ? `${cleaned}\\` : cleaned;
+  }
+  const norm = rawPath.replace(/\/+/g, "/").replace(/\/+$/, "");
+  return norm || "/";
+}
+
+function parentPathForFlavor(rawPath: string, flavor: PlatformFlavor): string {
+  const norm = normalizePathForFlavor(rawPath, flavor);
+  if (flavor === "win32") {
+    if (/^[a-z]:\\$/.test(norm)) return norm;
+    if (norm.startsWith("\\\\")) {
+      const i = norm.indexOf("\\", 2);
+      if (i < 3) return norm;
+      const j = norm.indexOf("\\", i + 1);
+      if (j < 0) return norm;
+      const last = norm.lastIndexOf("\\");
+      return last <= j ? norm.slice(0, j) : norm.slice(0, last);
+    }
+    const last = norm.lastIndexOf("\\");
+    if (last < 0) return norm;
+    return last === 2 && norm[1] === ":" ? norm.slice(0, 3) : norm.slice(0, last);
+  }
+  if (norm === "/") return "/";
+  const last = norm.lastIndexOf("/");
+  return last <= 0 ? "/" : norm.slice(0, last);
+}
+
+function isWithinRootForFlavor(root: string, candidate: string, flavor: PlatformFlavor): boolean {
+  const r = normalizePathForFlavor(root, flavor);
+  const c = normalizePathForFlavor(candidate, flavor);
+  if (!r || !c) return false;
+  if (c === r) return true;
+  if (flavor === "win32") {
+    return r.endsWith("\\") ? c.startsWith(r) : c.startsWith(`${r}\\`);
+  }
+  return r === "/" ? c.startsWith("/") : c.startsWith(`${r}/`);
+}
+
+function isRevealParentInScope(
+  absPath: string,
+  containmentRoots: readonly string[] | undefined,
+  flavor: PlatformFlavor,
+): boolean {
+  const normTarget = normalizePathForFlavor(absPath, flavor);
+  const parent = parentPathForFlavor(absPath, flavor);
+  if (parent === normTarget) return false;
+  if (!containmentRoots || containmentRoots.length === 0) return true;
+  return containmentRoots.every((root) => !root || isWithinRootForFlavor(root, parent, flavor));
+}
+
+/**
+ * Builds a compiler-free PowerShell `-EncodedCommand` payload that pins a deny-delete handle to
+ * an overlong (`> 259` chars) canonical Windows path, verifies a short path (`GetShortPathNameW`)
+ * or drive-letter alias matches exact `(volSerial, idxHi, idxLo)`, non-reparse, and live UNC share
+ * (`WNetGetConnectionW`), and dispatches `explorer.exe` or `UseShellExecute` while holding the handle (#5).
+ */
+export function buildWindowsVerifiedExplorerAliasCommand(
+  absPath: string,
+  aliasPath: string | null | undefined,
+  opts: { explorerPath: string; mode: "folder" | "open-default"; requireDir: boolean },
+): string {
+  const b64Path = Buffer.from(absPath, "utf8").toString("base64");
+  const b64Alias = aliasPath ? Buffer.from(aliasPath, "utf8").toString("base64") : "";
+  const b64Exp = Buffer.from(opts.explorerPath, "utf8").toString("base64");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$O=[StringComparison]5;$Z=[IntPtr]::Zero;$H1=[IntPtr](-1)",
+    `$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'}`,
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Path}')).Replace('/','\\')`,
+    `$al=if('${b64Alias}'){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Alias}')).Replace('/','\\')}else{''}`,
+    `$ex=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Exp}'))`,
+    "function FpR([string]$x){if($x.Length -eq 2 -and $x[1] -eq ':'){$x+'\\'}else{$x}}",
+    "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
+    "function FpQE([string]$x){$r=FpR $x;if($r.Length -eq 3 -and $r[1] -eq ':' -and $r[2] -eq '\\'){$r}else{'\"'+$r.TrimEnd('\\')+'\"'}}",
+    "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvExA',1).DefineDynamicModule('M').DefineType('FpSrvEx',0x100181)",
+    "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false))",
+    "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
+    "$nt=$tb.CreateType()",
+    "function FpHI($h){$q=[byte[]]::new(52);if($nt::GetFileInformationByHandle($h,$q)){@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28),[BitConverter]::ToUInt32($q,44),[BitConverter]::ToUInt32($q,48))}else{$null}}",
+    "function FpShareOk($cand,$canon){if($cand.Length -lt 2 -or $cand[1] -ne ':' -or !$canon.StartsWith('\\\\')){return $true};$sb=[Text.StringBuilder]::new(1024);[uint32]$n=1024;$rc=$nt::WNetGetConnectionW($cand.Substring(0,2),$sb,[ref]$n);if($rc -ne 0 -or $sb.Length -eq 0){return $false};$sh=$sb.ToString().TrimEnd('\\');$canon.Equals($sh,$O) -or $canon.StartsWith($sh+'\\',$O)}",
+    "function FpSame($cand,$vVol,$vHi,$vLo,$wantD){$ch=$nt::CreateFileW((FpExt $cand),0x00100081,3,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci -or ($ci[0] -band 1024) -ne 0 -or ((($ci[0] -band 16) -ne 0) -ne $wantD)){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$nt::CloseHandle($ch)}}",
+    "$vh=$nt::CreateFileW((FpExt $p),0x00100081,3,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){exit 2}",
+    `try{$vi=FpHI $vh;if(!$vi -or ($vi[0] -band 1024) -ne 0){exit 2};$isD=($vi[0] -band 16) -ne 0;${opts.requireDir ? "if(!$isD){exit 2};" : ""}$sel='';$rp=FpR $p;if($rp.Length -le 259){$sel=$rp}else{$sb=[Text.StringBuilder]::new(4096);$sl=$nt::GetShortPathNameW((FpExt $p),$sb,4096);if($sl -gt 0 -and $sl -lt 4096){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$rss=FpR $ss;if($rss.Length -le 259 -and (FpSame $ss $vi[1] $vi[2] $vi[3] $isD)){$sel=$rss}};if(!$sel -and $al){$ral=FpR $al;if($ral.Length -le 259 -and (FpShareOk $al $p) -and (FpSame $al $vi[1] $vi[2] $vi[3] $isD)){$sel=$ral}}};if(!$sel){exit 4};${
+      opts.mode === "folder"
+        ? "$psi=[Diagnostics.ProcessStartInfo]::new($ex,(FpQE $sel));$psi.UseShellExecute=$false;$psi.WorkingDirectory=$sr;if(![Diagnostics.Process]::Start($psi)){exit 3}"
+        : "$psi=[Diagnostics.ProcessStartInfo]::new($sel,'');$psi.UseShellExecute=$true;$psi.WorkingDirectory=$sr;[void][Diagnostics.Process]::Start($psi)"
+    }}finally{[void]$nt::CloseHandle($vh)}`,
+  ].join(";");
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * Builds a compiler-free PowerShell `-EncodedCommand` payload that selects a Windows file
+ * via Shell PIDL (`CoInitializeEx` + `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` + `ILFree`)
+ * using in-memory `Reflection.Emit` (zero `Add-Type`/`csc.exe`, safe for commas, quotes, and Unicode).
+ * Pins a deny-delete handle on the canonical path and resolves a handle-verified short-path (`GetShortPathNameW`)
+ * or live-share-verified drive-letter alias when canonical UNC expansion exceeds `MAX_PATH` (259 chars) (#9/#5).
+ */
+export function buildWindowsPidlRevealEncodedCommand(absPath: string, aliasPath?: string | null): string {
+  const b64Path = Buffer.from(absPath, "utf8").toString("base64");
+  const b64Alias = aliasPath ? Buffer.from(aliasPath, "utf8").toString("base64") : "";
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$O=[StringComparison]5;$Z=[IntPtr]::Zero;$H1=[IntPtr](-1)",
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Path}')).Replace('/','\\')`,
+    `$al=if('${b64Alias}'){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Alias}')).Replace('/','\\')}else{''}`,
+    "function FpExt([string]$x){$r=if($x.Length -eq 2 -and $x[1] -eq ':'){$x+'\\'}else{$x};if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
+    "$D=[Runtime.InteropServices.DllImportAttribute]",
+    "$ca=$D.GetConstructor([type[]]@([string]))",
+    "$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvShA',1).DefineDynamicModule('M').DefineType('FpSrvSh',0x100181)",
+    "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false),@('ole32','CoInitializeEx',[int],@([IntPtr],[uint32]),$false),@('ole32','CoUninitialize',[void],@(),$false),@('shell32','ILCreateFromPathW',[IntPtr],@([string]),$false),@('shell32','SHOpenFolderAndSelectItems',[int],@([IntPtr],[uint32],[IntPtr],[uint32]),$false),@('shell32','ILFree',[void],@([IntPtr]),$false))",
+    "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
+    "$sh=$tb.CreateType()",
+    "function FpHI($h){$q=[byte[]]::new(52);if($sh::GetFileInformationByHandle($h,$q)){@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28),[BitConverter]::ToUInt32($q,44),[BitConverter]::ToUInt32($q,48))}else{$null}}",
+    "function FpShareOk($cand,$canon){if($cand.Length -lt 2 -or $cand[1] -ne ':' -or !$canon.StartsWith('\\\\')){return $true};$sb=[Text.StringBuilder]::new(1024);[uint32]$n=1024;$rc=$sh::WNetGetConnectionW($cand.Substring(0,2),$sb,[ref]$n);if($rc -ne 0 -or $sb.Length -eq 0){return $false};$shN=$sb.ToString().TrimEnd('\\');$canon.Equals($shN,$O) -or $canon.StartsWith($shN+'\\',$O)}",
+    "function FpSame($cand,$vVol,$vHi,$vLo){$ch=$sh::CreateFileW((FpExt $cand),0x00100081,3,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci -or ($ci[0] -band 1024) -ne 0 -or ($ci[0] -band 16) -ne 0){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$sh::CloseHandle($ch)}}",
+    "$vh=$sh::CreateFileW((FpExt $p),0x00100081,3,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){exit 2}",
+    "try{$vi=FpHI $vh;if(!$vi -or ($vi[0] -band 1024) -ne 0 -or ($vi[0] -band 16) -ne 0){exit 2};$sel='';if($p.Length -le 259){$sel=$p}else{$sb=[Text.StringBuilder]::new(4096);$sl=$sh::GetShortPathNameW((FpExt $p),$sb,4096);if($sl -gt 0 -and $sl -lt 4096){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};if($ss.Length -le 259 -and (FpSame $ss $vi[1] $vi[2] $vi[3])){$sel=$ss}};if(!$sel -and $al -and $al.Length -le 259 -and (FpShareOk $al $p) -and (FpSame $al $vi[1] $vi[2] $vi[3])){$sel=$al}};if(!$sel){exit 4};$co=$sh::CoInitializeEx($Z,2);try{$pidl=$sh::ILCreateFromPathW($sel);if($pidl -eq $Z){exit 2};try{$hr=$sh::SHOpenFolderAndSelectItems($pidl,0,$Z,0);if($hr -lt 0){exit 3}}finally{$sh::ILFree($pidl)}}finally{if($co -ge 0){$sh::CoUninitialize()}}}finally{[void]$sh::CloseHandle($vh)}",
+  ].join(";");
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+const WIN_SRV_TERM_CHILD_TPL = [
+  "$ErrorActionPreference='Stop';",
+  "$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CFG__'))|ConvertFrom-Json;",
+  "$ok=$false;$go=$false;",
+  "try{",
+  "Set-Location -LiteralPath ([string]$c.d) -EA 1;",
+  "$gp=(Get-Location).ProviderPath;",
+  "if($gp -and $gp.TrimEnd('\\').Equals(([string]$c.d).TrimEnd('\\'),5)){",
+  "[IO.Directory]::SetCurrentDirectory($gp);",
+  "if([IO.Directory]::GetCurrentDirectory().TrimEnd('\\').Equals($gp.TrimEnd('\\'),5)){",
+  "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'));",
+  "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSCA',1).DefineDynamicModule('M').DefineType('FpSCN',0x100181);",
+  "$sp=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('CloseHandle',[bool],@([IntPtr])));",
+  "foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};",
+  "$cn=$tb.CreateType();",
+  "$h=$cn::CreateFileW('.',0x00100081,3,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);",
+  "if($h -ne [IntPtr]::Zero -and $h -ne [IntPtr](-1)){try{$q=[byte[]]::new(52);if($cn::GetFileInformationByHandle($h,$q)){$a=[BitConverter]::ToUInt32($q,0);$v=[int64][BitConverter]::ToUInt32($q,28);$hi=[int64][BitConverter]::ToUInt32($q,44);$lo=[int64][BitConverter]::ToUInt32($q,48);if(($a -band 1024) -eq 0 -and ($a -band 16) -ne 0 -and $v -eq [int64]$c.v -and $hi -eq [int64]$c.h -and $lo -eq [int64]$c.l){$ok=$true}}}finally{[void]$cn::CloseHandle($h)}}",
+  "}}",
+  "}catch{$ok=$false};",
+  "try{",
+  "$cl=New-Object IO.Pipes.NamedPipeClientStream('.',[string]$c.p,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous);",
+  "try{",
+  "$cl.Connect(2500);",
+  "$msg=if($ok){'OK:'+[string]$c.t}else{'BAD:'+[string]$c.t};",
+  "$bt=[Text.Encoding]::UTF8.GetBytes($msg+\"`n\");",
+  "$cl.Write($bt,0,$bt.Length);$cl.Flush();",
+  "if($ok){$buf=[byte[]]::new(128);$got=New-Object Text.StringBuilder;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt 2500){$ar=$cl.BeginRead($buf,0,$buf.Length,$null,$null);$rem=[Math]::Max(1,2500-[int]$sw.ElapsedMilliseconds);if(-not $ar.AsyncWaitHandle.WaitOne($rem)){break};$nr=$cl.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};if($got.ToString().Trim() -eq ('GO:'+[string]$c.t)){$go=$true}}",
+  "}finally{$cl.Dispose()}",
+  "}catch{$go=$false};",
+  "if(-not $ok -or -not $go){exit 77}",
+].join("");
+
+const WIN_SRV_TERM_CHILD_TPL_B64 = Buffer.from(WIN_SRV_TERM_CHILD_TPL, "utf8").toString("base64");
+
+/**
+ * Builds a compiler-free PowerShell `-EncodedCommand` launcher for registered Windows native terminal
+ * dispatch with verified directory handle pinning, short/drive alias support, duplex current-user-ACL'd
+ * `NamedPipeServerStream` bounded child ack (`OK:<tok>` <-> `GO:<tok>`), and distinct exit codes:
+ * - `0`: child confirmed exact directory handle `(vol, hi, lo)`
+ * - `79`: confirmed `wt.exe` launch failure (safe to fall back to PowerShell)
+ * - `77`: directory identity mismatch (`BAD:<tok>` / reparse point)
+ * - `78`: handoff unconfirmed timeout
+ */
+export function buildWindowsVerifiedTerminalEncodedCommand(
+  absDir: string,
+  opts: { aliasDir?: string | null; wtPath?: string | null; psPath: string; preferPowerShell: boolean },
+): string {
+  const b64Dir = Buffer.from(absDir, "utf8").toString("base64");
+  const b64Alias = opts.aliasDir ? Buffer.from(opts.aliasDir, "utf8").toString("base64") : "";
+  const b64Wt = opts.wtPath ? Buffer.from(opts.wtPath, "utf8").toString("base64") : "";
+  const b64Ps = Buffer.from(opts.psPath, "utf8").toString("base64");
+  const useWt = !opts.preferPowerShell && Boolean(opts.wtPath);
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$O=[StringComparison]5;$Z=[IntPtr]::Zero;$H1=[IntPtr](-1)",
+    "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'}",
+    `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Dir}')).Replace('/','\\')`,
+    `$al=if('${b64Alias}'){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Alias}')).Replace('/','\\')}else{''}`,
+    `$wt=if('${b64Wt}'){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Wt}'))}else{''}`,
+    `$px=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Ps}'))`,
+    "function FpR([string]$c){if($c.Length -eq 2 -and $c[1] -eq ':'){$c+'\\'}else{$c}}",
+    "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
+    "function FpQW([string]$a){'\"'+(($a -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\+)$','$1$1')+'\"'}",
+    "$D=[Runtime.InteropServices.DllImportAttribute];$ca=$D.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($D.GetField('CharSet'),$D.GetField('SetLastError'))",
+    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvTA',1).DefineDynamicModule('M').DefineType('FpSrvT',0x100181)",
+    "$specs=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32])),@('CloseHandle',[bool],@([IntPtr])))",
+    "foreach($s in $specs){$m=$tb.DefineMethod($s[0],0x2016,$s[1],[type[]]$s[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))}",
+    "$nt=$tb.CreateType()",
+    "function FpHI($h){$q=[byte[]]::new(52);if($nt::GetFileInformationByHandle($h,$q)){@([BitConverter]::ToUInt32($q,0),[BitConverter]::ToUInt32($q,28),[BitConverter]::ToUInt32($q,44),[BitConverter]::ToUInt32($q,48))}else{$null}}",
+    "function FpSameD($cand,$vVol,$vHi,$vLo){$ch=$nt::CreateFileW((FpExt $cand),0x00100081,3,$Z,3,0x02200000,$Z);if($ch -eq $Z -or $ch -eq $H1){return $false};try{$ci=FpHI $ch;if(!$ci -or ($ci[0] -band 1024) -ne 0 -or ($ci[0] -band 16) -eq 0){return $false};return ($ci[1] -eq $vVol -and $ci[2] -eq $vHi -and $ci[3] -eq $vLo)}finally{[void]$nt::CloseHandle($ch)}}",
+    "function FpReadLine($srv,$remMs){$buf=[byte[]]::new(128);$got=New-Object Text.StringBuilder;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt $remMs){$ar=$srv.BeginRead($buf,0,$buf.Length,$null,$null);$w=[Math]::Max(1,$remMs-[int]$sw.ElapsedMilliseconds);if(-not $ar.AsyncWaitHandle.WaitOne($w)){return $null};$nr=$srv.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};$got.ToString().Trim()}",
+    "$vh=$nt::CreateFileW((FpExt $d),0x00100081,3,$Z,3,0x02200000,$Z);if($vh -eq $Z -or $vh -eq $H1){exit 77}",
+    "try{",
+    "$vi=FpHI $vh;if(!$vi -or ($vi[0] -band 1024) -ne 0 -or ($vi[0] -band 16) -eq 0){exit 77}",
+    "$w='';$rd=FpR $d;if($rd.Length -le 247){$w=$rd}else{$sb=[Text.StringBuilder]::new(4096);$sl=$nt::GetShortPathNameW((FpExt $d),$sb,4096);if($sl -gt 0 -and $sl -lt 4096){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$rss=FpR $ss;if($rss.Length -le 247 -and (FpSameD $ss $vi[1] $vi[2] $vi[3])){$w=$rss}};if(!$w -and $al){$ral=FpR $al;if($ral.Length -le 247 -and (FpSameD $al $vi[1] $vi[2] $vi[3])){$w=$ral}}};if(!$w){exit 4}",
+    "$pn='fp-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N')",
+    "$jb=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{d=$w;v=[int64]$vi[1];h=[int64]$vi[2];l=[int64]$vi[3];p=$pn;t=$tk}|ConvertTo-Json -Compress)))",
+    `$ct=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${WIN_SRV_TERM_CHILD_TPL_B64}'))`,
+    "$ic=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ct.Replace('__CFG__',$jb)))",
+    "$psSec=New-Object IO.Pipes.PipeSecurity;$psSec.SetAccessRuleProtection($true,$false);$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$psSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($sid,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)))",
+    "$srv=New-Object IO.Pipes.NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,1024,1024,$psSec)",
+    "try{",
+    "$ar=$srv.BeginWaitForConnection($null,$null);$pw=if($w.StartsWith('\\\\')){$sr}else{$w};$proc=$null",
+    useWt
+      ? "$psi=[Diagnostics.ProcessStartInfo]::new($wt,'new-tab -d '+(FpQW($pw.Replace(';','\\;')))+' -- '+(FpQW $px)+' -NoExit -EncodedCommand '+$ic);$psi.UseShellExecute=$false;$psi.WorkingDirectory=$sr;try{$proc=[Diagnostics.Process]::Start($psi)}catch{exit 79};if(!$proc){exit 79}"
+      : "$psi=[Diagnostics.ProcessStartInfo]::new($px,'-NoExit -EncodedCommand '+$ic);$psi.UseShellExecute=$true;$psi.WorkingDirectory=$pw;try{$proc=[Diagnostics.Process]::Start($psi)}catch{exit 78};if(!$proc){exit 78}",
+    "$sw=[Diagnostics.Stopwatch]::StartNew();$waitMs=3500;$conn=$false",
+    "while($sw.ElapsedMilliseconds -lt $waitMs){if($ar.AsyncWaitHandle.WaitOne(40)){$srv.EndWaitForConnection($ar);$conn=$true;break};" +
+      (useWt
+        ? "if($proc.HasExited -and $proc.ExitCode -ne 0){exit 79}"
+        : "if($proc.HasExited){if($ar.AsyncWaitHandle.WaitOne(120)){$srv.EndWaitForConnection($ar);$conn=$true};break}") +
+      "}",
+    "if(!$conn){" + (useWt ? "" : "try{if(!$proc.HasExited){$proc.Kill()}}catch{};") + "exit 78}",
+    "$rem=[Math]::Max(50,$waitMs-[int]$sw.ElapsedMilliseconds);$line=FpReadLine $srv $rem",
+    "if($line -eq ('OK:'+$tk)){$gb=[Text.Encoding]::UTF8.GetBytes('GO:'+$tk+\"`n\");$srv.Write($gb,0,$gb.Length);$srv.Flush();exit 0}",
+    "try{$nb=[Text.Encoding]::UTF8.GetBytes(\"NO`n\");$srv.Write($nb,0,$nb.Length);$srv.Flush()}catch{};exit 77",
+    "}finally{try{$srv.Dispose()}catch{}}",
+    "}finally{[void]$nt::CloseHandle($vh)}",
+  ].join(";");
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * Builds the Base64 `-EncodedCommand` PowerShell wrapper used by Windows Terminal SSH launch
+ * so arbitrary quotes, semicolons, spaces, and Unicode in SSH arguments bypass WT quote reconstruction (#7).
+ */
+export function buildWindowsEncodedSshLaunchScript(sshPath: string, sshArgs: readonly string[]): string {
+  const sshB64 = Buffer.from(sshPath, "utf8").toString("base64");
+  const argsB64 = Buffer.from(JSON.stringify(sshArgs), "utf8").toString("base64");
+  const inner = [
+    "function FpA([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
+    `$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${argsB64}'))|ConvertFrom-Json`,
+    "$a=@($raw|ForEach-Object{[string]$_})",
+    "$p=New-Object Diagnostics.ProcessStartInfo",
+    `$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${sshB64}'))`,
+    "$p.Arguments=($a|ForEach-Object{FpA $_}) -join ' '",
+    "$p.UseShellExecute=$false",
+    "$pr=[Diagnostics.Process]::Start($p)",
+    "if($pr){$pr.WaitForExit();exit $pr.ExitCode}",
+  ].join(";");
+  return Buffer.from(inner, "utf16le").toString("base64");
+}
+
+/**
+ * Opens a verified local directory (or sanitized GVFS `sftp://` directory URI on Linux)
+ * directly in the native file manager without ever selecting or executing a file.
+ */
+export async function launchOpenContainingFolder(
+  env: DesktopLaunchEnvironment,
+  target: { localPath: string | null; aliasPath?: string | null; remoteUri: string | null },
+): Promise<{ effectiveAction: DesktopActionKind; targetLabel: string }> {
+  if (!env.hasGuiSession()) {
+    throw new Error("No interactive desktop GUI session is available on this host");
+  }
+
+  if (!target.localPath && target.remoteUri) {
+    const cleanUri = sanitizeSftpUri(target.remoteUri);
+    if (!cleanUri) throw new Error("Invalid GVFS SFTP URI");
+    if (env.platform !== "linux") {
+      throw new Error("URI-only SFTP folder open is only supported on Linux GVFS");
+    }
+    const gdbusPath = await resolvePosixExecForEnv(env, "gdbus");
+    if (gdbusPath) {
+      try {
+        await env.exec({
+          command: gdbusPath,
+          args: [
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowFolders",
+            `[${JSON.stringify(cleanUri)}]`,
+            "",
+          ],
+          detached: false,
+        });
+        return { effectiveAction: "open-containing-folder", targetLabel: "Files" };
+      } catch {
+        // Fall through to `gio open` on the verified directory URI.
+      }
+    }
+    const gioPath = await resolvePosixExecForEnv(env, "gio");
+    if (gioPath) {
+      await env.exec({ command: gioPath, args: ["open", cleanUri], detached: true });
+      return { effectiveAction: "open-containing-folder", targetLabel: "Files" };
+    }
+    throw new Error("Neither org.freedesktop.FileManager1 (gdbus) nor gio is available to open the GVFS folder");
+  }
+
+  if (!target.localPath) {
+    throw new Error("Missing local directory path for Open Containing Folder");
+  }
+
+  const absDir = env.platform === "win32" ? target.localPath : resolve(target.localPath);
+
+  if (env.platform === "darwin") {
+    await env.exec({ command: "/usr/bin/open", args: ["--", absDir], detached: true });
+    return { effectiveAction: "open-containing-folder", targetLabel: "Finder" };
+  }
+
+  if (env.platform === "win32") {
+    const explorerPath =
+      (await resolveWindowsExecForEnv(env, "explorer.exe", absDir)) ?? defaultTrustedWindowsPath("explorer.exe");
+    if (absDir.length > 259) {
+      const psPath =
+        (await resolveWindowsExecForEnv(env, "powershell.exe", absDir)) ??
+        defaultTrustedWindowsPath("powershell.exe");
+      await env.exec({
+        command: psPath,
+        args: [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          buildWindowsVerifiedExplorerAliasCommand(absDir, target.aliasPath, {
+            explorerPath,
+            mode: "folder",
+            requireDir: true,
+          }),
+        ],
+        cwd: getTrustedWindowsSystemRoot(),
+        detached: false,
+      });
+      return { effectiveAction: "open-containing-folder", targetLabel: "File Explorer" };
+    }
+    await env.exec({
+      command: explorerPath,
+      args: [absDir],
+      cwd: getTrustedWindowsSystemRoot(),
+      detached: true,
+    });
+    return { effectiveAction: "open-containing-folder", targetLabel: "File Explorer" };
+  }
+
+  if (env.platform === "linux") {
+    const folderUri = pathToFileURL(absDir).href;
+    const gdbusPath = await resolvePosixExecForEnv(env, "gdbus", absDir);
+    if (gdbusPath) {
+      try {
+        await env.exec({
+          command: gdbusPath,
+          args: [
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowFolders",
+            `[${JSON.stringify(folderUri)}]`,
+            "",
+          ],
+          detached: false,
+        });
+        return { effectiveAction: "open-containing-folder", targetLabel: "Files" };
+      } catch {
+        // Fall through to gio / xdg-open on the verified directory.
+      }
+    }
+    const gioPath = await resolvePosixExecForEnv(env, "gio", absDir);
+    if (gioPath) {
+      await env.exec({ command: gioPath, args: ["open", absDir], detached: true });
+      return { effectiveAction: "open-containing-folder", targetLabel: "Files" };
+    }
+    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", absDir);
+    if (xdgOpenPath) {
+      await env.exec({ command: xdgOpenPath, args: [absDir], detached: true });
+      return { effectiveAction: "open-containing-folder", targetLabel: "Files" };
+    }
+    throw new Error("Neither gdbus, gio, nor xdg-open is available in trusted absolute PATH locations");
+  }
+
+  throw new Error(`Open containing folder is not supported on platform: ${env.platform}`);
+}
+
 /**
  * Reveals a verified local file/directory (or sanitized GVFS `sftp://` URI on Linux)
  * using verified absolute executable paths without EVER executing a selected file.
  */
 export async function launchRevealInFileManager(
   env: DesktopLaunchEnvironment,
-  target: { localPath: string | null; remoteUri: string | null },
+  target: {
+    localPath: string | null;
+    aliasPath?: string | null;
+    remoteUri: string | null;
+    remoteMountBaseUri?: string | null;
+    containmentRoots?: readonly string[];
+  },
   verifiedEntryKind: EntryKind,
 ): Promise<{ effectiveAction: DesktopActionKind; targetLabel: string }> {
   if (!env.hasGuiSession()) {
@@ -580,27 +1018,60 @@ export async function launchRevealInFileManager(
     if (env.platform !== "linux") {
       throw new Error("URI-only SFTP reveal is only supported on Linux GVFS");
     }
+    const baseUri = target.remoteMountBaseUri ? sanitizeSftpUri(target.remoteMountBaseUri) : null;
+    let isAtExportRoot = false;
+    if (baseUri) {
+      const scope = isSftpUriWithinRootSrv(cleanUri, baseUri);
+      if (!scope.within) {
+        throw new Error("Target SFTP URI lies outside the verified GVFS mount export root");
+      }
+      isAtExportRoot = scope.atRoot;
+    }
+    if (isAtExportRoot && verifiedEntryKind !== "directory") {
+      throw new Error("Refusing to reveal a file at the GVFS export root whose parent lies outside the mount");
+    }
+    let fallbackDirUri = cleanUri;
+    if (!isAtExportRoot && verifiedEntryKind !== "directory") {
+      const parentClean = deriveParentSftpUriSrv(cleanUri);
+      if (!parentClean || (baseUri && !isSftpUriWithinRootSrv(parentClean, baseUri).within)) {
+        throw new Error("Parent directory of GVFS reveal target lies outside the verified mount export root");
+      }
+      fallbackDirUri = parentClean;
+    }
+    const method = isAtExportRoot ? "org.freedesktop.FileManager1.ShowFolders" : "org.freedesktop.FileManager1.ShowItems";
     const gdbusPath = await resolvePosixExecForEnv(env, "gdbus");
     if (gdbusPath) {
-      await env.exec({
-        command: gdbusPath,
-        args: [
-          "call",
-          "--session",
-          "--dest",
-          "org.freedesktop.FileManager1",
-          "--object-path",
-          "/org/freedesktop/FileManager1",
-          "--method",
-          "org.freedesktop.FileManager1.ShowItems",
-          `[${JSON.stringify(cleanUri)}]`,
-          "",
-        ],
-        detached: false,
-      });
-      return { effectiveAction: "reveal", targetLabel: "Files" };
+      try {
+        await env.exec({
+          command: gdbusPath,
+          args: [
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            method,
+            `[${JSON.stringify(cleanUri)}]`,
+            "",
+          ],
+          detached: false,
+        });
+        return { effectiveAction: "reveal", targetLabel: "Files" };
+      } catch {
+        // Fall through to GIO on the verified in-scope directory URI (#13).
+      }
     }
-    throw new Error("org.freedesktop.FileManager1 (gdbus) is required to reveal URI-only GVFS targets safely");
+    const gioPath = await resolvePosixExecForEnv(env, "gio");
+    if (gioPath) {
+      await env.exec({ command: gioPath, args: ["open", fallbackDirUri], detached: true });
+      return {
+        effectiveAction: isAtExportRoot ? "reveal" : "open-containing-folder",
+        targetLabel: "Files",
+      };
+    }
+    throw new Error("Neither org.freedesktop.FileManager1 (gdbus) nor gio is available to reveal URI-only GVFS targets");
   }
 
   if (!target.localPath) {
@@ -610,20 +1081,78 @@ export async function launchRevealInFileManager(
   const absPath = env.platform === "win32" ? target.localPath : resolve(target.localPath);
 
   if (env.platform === "darwin") {
+    const parentInScope = isRevealParentInScope(absPath, target.containmentRoots, "posix");
+    if (!parentInScope) {
+      if (verifiedEntryKind !== "directory") {
+        throw new Error("Refusing to reveal a file whose parent lies outside the allowed mount or mapping root");
+      }
+      await env.exec({ command: "/usr/bin/open", args: ["--", absPath], detached: true });
+      return { effectiveAction: "reveal", targetLabel: "Finder" };
+    }
     await env.exec({ command: "/usr/bin/open", args: ["-R", absPath], detached: true });
     return { effectiveAction: "reveal", targetLabel: "Finder" };
   }
 
   if (env.platform === "win32") {
-    const explorerPath =
-      (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
-      defaultTrustedWindowsPath("explorer.exe");
-    const args = verifiedEntryKind === "directory" ? [absPath] : [`/select,${absPath}`];
-    await env.exec({ command: explorerPath, args, detached: true });
+    if (verifiedEntryKind === "directory") {
+      const explorerPath =
+        (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
+        defaultTrustedWindowsPath("explorer.exe");
+      if (absPath.length > 259) {
+        const psPath =
+          (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+          defaultTrustedWindowsPath("powershell.exe");
+        await env.exec({
+          command: psPath,
+          args: [
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            buildWindowsVerifiedExplorerAliasCommand(absPath, target.aliasPath, {
+              explorerPath,
+              mode: "folder",
+              requireDir: true,
+            }),
+          ],
+          cwd: getTrustedWindowsSystemRoot(),
+          detached: false,
+        });
+        return { effectiveAction: "reveal", targetLabel: "File Explorer" };
+      }
+      await env.exec({
+        command: explorerPath,
+        args: [absPath],
+        cwd: getTrustedWindowsSystemRoot(),
+        detached: true,
+      });
+      return { effectiveAction: "reveal", targetLabel: "File Explorer" };
+    }
+    if (!isRevealParentInScope(absPath, target.containmentRoots, "win32")) {
+      throw new Error("Refusing to reveal a file whose parent lies outside the allowed mount or mapping root");
+    }
+    const psPath =
+      (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+      defaultTrustedWindowsPath("powershell.exe");
+    await env.exec({
+      command: psPath,
+      args: [
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        buildWindowsPidlRevealEncodedCommand(absPath, target.aliasPath),
+      ],
+      cwd: getTrustedWindowsSystemRoot(),
+      detached: false,
+    });
     return { effectiveAction: "reveal", targetLabel: "File Explorer" };
   }
 
   if (env.platform === "linux") {
+    const parentInScope = isRevealParentInScope(absPath, target.containmentRoots, "posix");
+    if (!parentInScope && verifiedEntryKind !== "directory") {
+      throw new Error("Refusing to reveal a file whose parent lies outside the allowed mount or mapping root");
+    }
+    const revealSelfDir = verifiedEntryKind === "directory" && !parentInScope;
     const fileUri = pathToFileURL(absPath).href;
     const containingDir = verifiedEntryKind === "directory" ? absPath : dirname(absPath);
     const gdbusPath = await resolvePosixExecForEnv(env, "gdbus", containingDir);
@@ -639,7 +1168,7 @@ export async function launchRevealInFileManager(
             "--object-path",
             "/org/freedesktop/FileManager1",
             "--method",
-            "org.freedesktop.FileManager1.ShowItems",
+            revealSelfDir ? "org.freedesktop.FileManager1.ShowFolders" : "org.freedesktop.FileManager1.ShowItems",
             `[${JSON.stringify(fileUri)}]`,
             "",
           ],
@@ -655,7 +1184,7 @@ export async function launchRevealInFileManager(
       throw new Error("Neither gdbus nor xdg-open is available in trusted absolute PATH locations");
     }
     await env.exec({ command: xdgOpenPath, args: [containingDir], detached: true });
-    return { effectiveAction: "open-containing-folder", targetLabel: "Open containing folder" };
+    return { effectiveAction: revealSelfDir ? "reveal" : "open-containing-folder", targetLabel: "Open containing folder" };
   }
 
   throw new Error(`File manager reveal is not supported on platform: ${env.platform}`);
@@ -667,11 +1196,42 @@ export async function launchRevealInFileManager(
  */
 export async function launchOpenWithDefaultApp(
   env: DesktopLaunchEnvironment,
-  localPath: string,
+  target:
+    | string
+    | { localPath: string | null; aliasPath?: string | null; remoteUri: string | null; remoteMountBaseUri?: string | null },
 ): Promise<{ targetLabel: string }> {
   if (!env.hasGuiSession()) {
     throw new Error("No interactive desktop GUI session is available on this host");
   }
+  const localPath = typeof target === "string" ? target : target.localPath;
+  const aliasPath = typeof target === "string" ? null : (target.aliasPath ?? null);
+  const remoteUri = typeof target === "string" ? null : target.remoteUri;
+  const remoteMountBaseUri = typeof target === "string" ? null : (target.remoteMountBaseUri ?? null);
+
+  if (!localPath && remoteUri) {
+    if (env.platform !== "linux") {
+      throw new Error("URI-only SFTP default-app open is only supported on Linux GVFS");
+    }
+    const cleanUri = sanitizeSftpUri(remoteUri);
+    if (!cleanUri) throw new Error("Invalid GVFS SFTP URI");
+    if (remoteMountBaseUri) {
+      const baseClean = sanitizeSftpUri(remoteMountBaseUri);
+      if (!baseClean || !isSftpUriWithinRootSrv(cleanUri, baseClean).within) {
+        throw new Error("Target SFTP URI lies outside the verified GVFS mount export root");
+      }
+    }
+    const gioPath = await resolvePosixExecForEnv(env, "gio");
+    if (!gioPath) {
+      throw new Error("gio is required to open URI-only GVFS targets with the default application");
+    }
+    await env.exec({ command: gioPath, args: ["open", cleanUri], detached: true });
+    return { targetLabel: "Default App" };
+  }
+
+  if (!localPath) {
+    throw new Error("Default app open requires a verified local path or Linux GVFS URI");
+  }
+
   const absPath = env.platform === "win32" ? localPath : resolve(localPath);
 
   if (env.platform === "darwin") {
@@ -683,22 +1243,43 @@ export async function launchOpenWithDefaultApp(
     const explorerPath =
       (await resolveWindowsExecForEnv(env, "explorer.exe", dirname(absPath))) ??
       defaultTrustedWindowsPath("explorer.exe");
-    await env.exec({ command: explorerPath, args: [absPath], detached: true });
+    if (absPath.length > 259) {
+      const psPath =
+        (await resolveWindowsExecForEnv(env, "powershell.exe", dirname(absPath))) ??
+        defaultTrustedWindowsPath("powershell.exe");
+      await env.exec({
+        command: psPath,
+        args: [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          buildWindowsVerifiedExplorerAliasCommand(absPath, aliasPath, {
+            explorerPath,
+            mode: "open-default",
+            requireDir: false,
+          }),
+        ],
+        cwd: getTrustedWindowsSystemRoot(),
+        detached: false,
+      });
+      return { targetLabel: "Default App" };
+    }
+    await env.exec({ command: explorerPath, args: [absPath], cwd: getTrustedWindowsSystemRoot(), detached: true });
     return { targetLabel: "Default App" };
   }
 
   if (env.platform === "linux") {
-    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", dirname(absPath));
-    if (xdgOpenPath) {
-      await env.exec({ command: xdgOpenPath, args: [absPath], detached: true });
-      return { targetLabel: "Default App" };
-    }
     const gioPath = await resolvePosixExecForEnv(env, "gio", dirname(absPath));
     if (gioPath) {
       await env.exec({ command: gioPath, args: ["open", absPath], detached: true });
       return { targetLabel: "Default App" };
     }
-    throw new Error("Neither xdg-open nor gio is available in trusted absolute PATH locations");
+    const xdgOpenPath = await resolvePosixExecForEnv(env, "xdg-open", dirname(absPath));
+    if (xdgOpenPath) {
+      await env.exec({ command: xdgOpenPath, args: [absPath], detached: true });
+      return { targetLabel: "Default App" };
+    }
+    throw new Error("Neither gio nor xdg-open is available in trusted absolute PATH locations");
   }
 
   throw new Error(`Default app open is not supported on platform: ${env.platform}`);
@@ -712,6 +1293,7 @@ export async function launchNativeTerminalAtDir(
   env: DesktopLaunchEnvironment,
   localDir: string,
   preferredTerminalId?: string,
+  aliasDir?: string | null,
 ): Promise<{ targetLabel: string }> {
   if (!env.hasGuiSession()) {
     throw new Error("No interactive desktop GUI session is available on this host");
@@ -725,17 +1307,46 @@ export async function launchNativeTerminalAtDir(
   }
 
   if (env.platform === "win32") {
-    if (preferredTerminalId !== "powershell") {
-      const wtPath = await resolveWindowsExecForEnv(env, "wt.exe", absDir);
-      if (wtPath) {
-        await env.exec({ command: wtPath, args: ["new-tab", "-d", "."], cwd: absDir, detached: true });
-        return { targetLabel: "Windows Terminal" };
-      }
-    }
     const psPath =
       (await resolveWindowsExecForEnv(env, "powershell.exe", absDir)) ??
       defaultTrustedWindowsPath("powershell.exe");
-    await env.exec({ command: psPath, args: ["-NoExit"], cwd: absDir, detached: true });
+    const wtPath = preferredTerminalId !== "powershell" ? await resolveWindowsExecForEnv(env, "wt.exe", absDir) : null;
+    if (wtPath) {
+      const wtEncoded = buildWindowsVerifiedTerminalEncodedCommand(absDir, {
+        aliasDir,
+        wtPath,
+        psPath,
+        preferPowerShell: false,
+      });
+      try {
+        await env.exec({
+          command: psPath,
+          args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", wtEncoded],
+          cwd: getTrustedWindowsSystemRoot(),
+          detached: false,
+        });
+        return { targetLabel: "Windows Terminal" };
+      } catch (err) {
+        const exitCode = (err as { code?: number | string } | null)?.code;
+        // Only fall back to PowerShell on a confirmed Windows Terminal launch failure (exit 79),
+        // NEVER on a directory identity mismatch (77) or unconfirmed handoff timeout (78)!
+        if (exitCode !== 79 && exitCode !== "79") {
+          throw err;
+        }
+      }
+    }
+    const psEncoded = buildWindowsVerifiedTerminalEncodedCommand(absDir, {
+      aliasDir,
+      wtPath: null,
+      psPath,
+      preferPowerShell: true,
+    });
+    await env.exec({
+      command: psPath,
+      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", psEncoded],
+      cwd: getTrustedWindowsSystemRoot(),
+      detached: false,
+    });
     return { targetLabel: "PowerShell" };
   }
 
@@ -778,23 +1389,35 @@ export async function launchNativeSshTerminal(
   }
 
   if (env.platform === "win32") {
-    const wtPath = await resolveWindowsExecForEnv(env, "wt.exe");
-    if (!wtPath) {
-      throw new Error("Windows Terminal (wt.exe) is required to launch native SSH sessions safely");
-    }
     const sshPath = await resolveWindowsExecForEnv(env, "ssh.exe");
     if (!sshPath) {
       throw new Error("Trusted OpenSSH client (ssh.exe) was not found in Windows installation directories");
     }
     const { argv, displayPreview } = buildSshArgv({ ...ssh, sshExecutable: sshPath });
-    const wtSafeArgs = argv.map(escapeWindowsTerminalArg);
+    const wtPath = preferredTerminalId !== "powershell" ? await resolveWindowsExecForEnv(env, "wt.exe") : null;
+    if (wtPath) {
+      const psPath =
+        (await resolveWindowsExecForEnv(env, "powershell.exe")) ?? defaultTrustedWindowsPath("powershell.exe");
+      const innerB64 = buildWindowsEncodedSshLaunchScript(sshPath, argv.slice(1));
+      try {
+        await env.exec({
+          command: wtPath,
+          args: ["new-tab", "--", psPath, "-NoProfile", "-EncodedCommand", innerB64],
+          cwd: getTrustedWindowsSystemRoot(),
+          detached: false,
+        });
+        return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
+      } catch {
+        // Fall back to direct trusted OpenSSH client when Windows Terminal fails to launch (#7).
+      }
+    }
     await env.exec({
-      command: wtPath,
-      args: ["new-tab", "--", ...wtSafeArgs],
+      command: sshPath,
+      args: argv.slice(1),
       cwd: getTrustedWindowsSystemRoot(),
       detached: true,
     });
-    return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
+    return { targetLabel: "OpenSSH", preview: displayPreview };
   }
 
   if (env.platform === "linux") {

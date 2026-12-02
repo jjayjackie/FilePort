@@ -170,6 +170,7 @@ export function QuickMountBindModal({
   remoteHostName,
   sshTargetHint,
   hasPendingAction = true,
+  skipInitialForceMountScan = false,
   onBound,
   onClose,
 }: {
@@ -179,7 +180,7 @@ export function QuickMountBindModal({
   modalInstanceId?: number;
   isBridgeValid?: () => boolean;
   authorizeBridge?: () => Promise<boolean>;
-  revalidateBridge?: () => Promise<boolean>;
+  revalidateBridge?: () => Promise<boolean | { ok: boolean; sshTargetHint?: string }>;
   remoteHostId: string;
   remoteHostLabel: string;
   remotePrefix: string;
@@ -189,6 +190,7 @@ export function QuickMountBindModal({
   remoteHostName?: string | null;
   sshTargetHint?: string;
   hasPendingAction?: boolean;
+  skipInitialForceMountScan?: boolean;
   onBound(boundInstanceId?: number): void;
   onClose(): void;
 }) {
@@ -220,13 +222,18 @@ export function QuickMountBindModal({
   authorizeBridgeRef.current = authorizeBridge;
   const revalidateBridgeRef = useRef(revalidateBridge);
   revalidateBridgeRef.current = revalidateBridge;
+  const skipInitialForceMountScanRef = useRef(skipInitialForceMountScan);
+  skipInitialForceMountScanRef.current = skipInitialForceMountScan;
   const loadSeqRef = useRef(0);
+  const surfaceOriginTagRef = useRef(`quickbind:${Math.random().toString(36).slice(2)}:${Date.now()}`);
   const initializedKeyRef = useRef<string | null>(null);
+  const hasCommittedInitialPrefillRef = useRef<string | null>(null);
   const instanceKey = open && desktopBridge ? `${desktopBridge.key}::${remoteHostId}::${modalInstanceId}` : null;
   const snapshotReady = Boolean(instanceKey) && loadedInstanceKey === instanceKey && !loading;
 
   const resetDraftState = useCallback(() => {
     loadedInstanceKeyRef.current = null;
+    hasCommittedInitialPrefillRef.current = null;
     setLoadedInstanceKey(null);
     setMounts([]);
     setHostMappings([]);
@@ -276,26 +283,17 @@ export function QuickMountBindModal({
       };
       setLoading(true);
       try {
-        if (revalidateBridgeRef.current && !(await revalidateBridgeRef.current())) {
-          return;
+        let effectiveSshHint = sshTargetHint;
+        if (revalidateBridgeRef.current) {
+          const reval = await revalidateBridgeRef.current();
+          if (typeof reval === "boolean") {
+            if (!reval) return;
+          } else {
+            if (!reval.ok) return;
+            effectiveSshHint = reval.sshTargetHint;
+          }
         }
         if (!(await isCurrentLoadAuthorized())) return;
-        if (prefillFromExisting) {
-          await autoMaterializeMountMappings({
-            bridge: myBridge,
-            remoteHostId,
-            remoteHostLabel,
-            remoteHomePath,
-            workspaceRootPath,
-            sampleRemotePath: remotePrefix,
-            remoteHostName,
-            sshTargetHint,
-            remoteFlavor,
-            isStillValid: isCurrentLoad,
-            authorize: isCurrentLoadAuthorized,
-          }).catch(() => null);
-          if (!(await isCurrentLoadAuthorized())) return;
-        }
         const [mountsRes, mapRes] = await Promise.all([
           myBridge
             .discoverMounts(forceMountScan, { authorize: isCurrentLoadAuthorized })
@@ -303,10 +301,34 @@ export function QuickMountBindModal({
           myBridge.listMappings({ isStillValid: isCurrentLoad, authorize: isCurrentLoadAuthorized }),
         ]);
         if (!(await isCurrentLoadAuthorized())) return;
-        const forHost = mapRes.mappings.filter((m) => m.remoteHostId === remoteHostId);
+        const effectivePrefill = prefillFromExisting || hasCommittedInitialPrefillRef.current !== expectedInstanceKey;
+        let finalMappings = mapRes.mappings;
+        if (effectivePrefill) {
+          const matRes = await autoMaterializeMountMappings({
+            bridge: myBridge,
+            remoteHostId,
+            remoteHostLabel,
+            remoteHomePath,
+            workspaceRootPath,
+            sampleRemotePath: remotePrefix,
+            remoteHostName,
+            sshTargetHint: effectiveSshHint,
+            remoteFlavor,
+            preloadedMounts: mountsRes.mounts,
+            preloadedMappings: mapRes,
+            originTag: surfaceOriginTagRef.current,
+            isStillValid: isCurrentLoad,
+            authorize: isCurrentLoadAuthorized,
+          }).catch(() => null);
+          if (!(await isCurrentLoadAuthorized())) return;
+          if (matRes) {
+            finalMappings = matRes.mappings;
+          }
+        }
+        const forHost = finalMappings.filter((m) => m.remoteHostId === remoteHostId);
         setMounts(mountsRes.mounts);
         setHostMappings(forHost);
-        if (prefillFromExisting) {
+        if (effectivePrefill) {
           if (forHost.length > 0) {
             const first = forHost[0];
             setEditingMappingId(first.id);
@@ -321,7 +343,7 @@ export function QuickMountBindModal({
               remotePath: remotePrefix,
               workspaceRootPath,
               remoteHomePath,
-              sshUser: parseSshTargetHint(sshTargetHint)?.user ?? single.remoteUser,
+              sshUser: parseSshTargetHint(effectiveSshHint)?.user ?? single.remoteUser,
               remoteFlavor,
             });
             setEditingMappingId(null);
@@ -334,6 +356,7 @@ export function QuickMountBindModal({
             setLocalPrefix("");
             setSelectedMount(null);
           }
+          hasCommittedInitialPrefillRef.current = expectedInstanceKey;
         }
         loadedInstanceKeyRef.current = expectedInstanceKey;
         setLoadedInstanceKey(expectedInstanceKey);
@@ -377,12 +400,13 @@ export function QuickMountBindModal({
       resetDraftState();
       initializedKeyRef.current = instanceKey;
     }
-    void loadModalState(true, isNewInstance, instanceKey);
+    void loadModalState(!skipInitialForceMountScanRef.current, isNewInstance, instanceKey);
   }, [desktopBridge, instanceKey, loadModalState, open, resetDraftState]);
 
   useEffect(() => {
     if (!open || !desktopBridge || !instanceKey) return;
-    return subscribeDesktopMappingsChanged(() => {
+    return subscribeDesktopMappingsChanged((originTag) => {
+      if (originTag === surfaceOriginTagRef.current) return;
       void loadModalState(false, false, instanceKey);
     });
   }, [desktopBridge, instanceKey, loadModalState, open]);
@@ -410,17 +434,21 @@ export function QuickMountBindModal({
     };
     setSaving(true);
     try {
-      if (revalidateBridgeRef.current && !(await revalidateBridgeRef.current())) {
-        return;
-      }
       if (!(await isMutationAuthorized())) return;
       const current = await myBridge.listMappings({
         isStillValid: isMutationStillValid,
         authorize: isMutationAuthorized,
       });
       if (!(await isMutationAuthorized())) return;
-      if (revalidateBridgeRef.current && !(await revalidateBridgeRef.current())) {
-        return;
+      let effectiveSshHint = sshTargetHint;
+      if (revalidateBridgeRef.current) {
+        const reval = await revalidateBridgeRef.current();
+        if (typeof reval === "boolean") {
+          if (!reval) return;
+        } else {
+          if (!reval.ok) return;
+          effectiveSshHint = reval.sshTargetHint;
+        }
       }
       if (!(await isMutationAuthorized())) return;
       const trimmedPrefix = prefixInput.trim();
@@ -473,7 +501,7 @@ export function QuickMountBindModal({
       } else {
         const liveSshProfile = resolveLiveSshHintForRemote(
           remoteHostId,
-          sshTargetHint,
+          effectiveSshHint,
           myBridge.cachedInfo?.connectedHosts,
         );
         resolvedSshHost = isSshProto
@@ -563,17 +591,17 @@ export function QuickMountBindModal({
     };
     setSaving(true);
     try {
-      if (revalidateBridgeRef.current && !(await revalidateBridgeRef.current())) {
-        return;
-      }
       if (!(await isMutationAuthorized())) return;
       const current = await myBridge.listMappings({
         isStillValid: isMutationStillValid,
         authorize: isMutationAuthorized,
       });
       if (!(await isMutationAuthorized())) return;
-      if (revalidateBridgeRef.current && !(await revalidateBridgeRef.current())) {
-        return;
+      if (revalidateBridgeRef.current) {
+        const reval = await revalidateBridgeRef.current();
+        if (typeof reval === "boolean" ? !reval : !reval.ok) {
+          return;
+        }
       }
       if (!(await isMutationAuthorized())) return;
       const res = await myBridge.removeMapping(current.revision, mappingId, {
@@ -854,6 +882,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   const committedSelectionKeyRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const loadGenRef = useRef(0);
+  const surfaceOriginTagRef = useRef(`settings:${Math.random().toString(36).slice(2)}:${Date.now()}`);
   const mutGenRef = useRef(0);
   const prevPersistedForLoadRef = useRef<string | null>(null);
   const selectionKey = `${host.id}::${persistedDesktopHostId.trim()}`;
@@ -1002,7 +1031,25 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             remoteBridge.cachedInfo?.capabilities.hostname ??
             remoteBridge.hostId ??
             host.label;
-          await autoMaterializeMountMappings({
+          const canReusePreloadedMounts = Boolean(
+            target.preloadedMounts && (!forceRefresh || target.freshlyProbedMounts),
+          );
+          const canReusePreloadedMappings = Boolean(target.preloadedMappings);
+          const [mRes, mapRes] = await Promise.all([
+            canReusePreloadedMounts
+              ? Promise.resolve({ mounts: target.preloadedMounts! })
+              : remoteBridge.discoverMounts(forceRefresh && !target.freshlyProbedMounts, {
+                  authorize: isLoadBridgeStillValidLive,
+                }),
+            canReusePreloadedMappings
+              ? Promise.resolve(target.preloadedMappings!)
+              : remoteBridge.listMappings({ isStillValid: isLoadBridgeStillValid, authorize: isLoadBridgeStillValidLive }),
+          ]);
+          if (!(await isLoadBridgeStillValidLive())) {
+            if (isLoadStillValid()) clearDesktopSnapshot(null);
+            return;
+          }
+          const matRes = await autoMaterializeMountMappings({
             bridge: remoteBridge,
             remoteHostId: host.id,
             remoteHostLabel: host.label,
@@ -1011,6 +1058,9 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             sshTargetHint: target.sshTargetHint,
             remoteFlavor: selfInfo?.capabilities.pathFlavor ?? cachedSelfMeta?.pathFlavor ?? "posix",
             clearSuppressed,
+            preloadedMounts: mRes.mounts,
+            preloadedMappings: mapRes,
+            originTag: surfaceOriginTagRef.current,
             isStillValid: isLoadBridgeStillValid,
             authorize: isLoadBridgeStillValidLive,
           }).catch(() => null);
@@ -1018,14 +1068,8 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             if (isLoadStillValid()) clearDesktopSnapshot(null);
             return;
           }
-          const [mRes, mapRes] = await Promise.all([
-            remoteBridge.discoverMounts(forceRefresh, { authorize: isLoadBridgeStillValidLive }),
-            remoteBridge.listMappings({ isStillValid: isLoadBridgeStillValid, authorize: isLoadBridgeStillValidLive }),
-          ]);
-          if (!(await isLoadBridgeStillValidLive())) {
-            if (isLoadStillValid()) clearDesktopSnapshot(null);
-            return;
-          }
+          const finalMappings = matRes ? matRes.mappings : mapRes.mappings;
+          const finalRevision = matRes ? matRes.revision : mapRes.revision;
           // If Auto resolved a different desktop host under the same selectionKey, clear stale edit draft!
           const desktopIdentityChanged =
             activeDesktopIdentityRef.current !== null && activeDesktopIdentityRef.current !== nextDesktopIdentity;
@@ -1046,8 +1090,8 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             setRemoteHostLabel((prev) => prev || host.label);
           }
           setMounts(mRes.mounts);
-          setMappings(mapRes.mappings);
-          setMappingsRevision(mapRes.revision);
+          setMappings(finalMappings);
+          setMappingsRevision(finalRevision);
         } else if (target.kind === "local_self") {
           const localBridge = target.bridge;
           if (localBridge) {
@@ -1073,6 +1117,26 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
               localBridge.cachedInfo?.capabilities.hostname ??
               localBridge.hostId ??
               host.label;
+            const canReuseLocalMounts = Boolean(
+              target.preloadedMounts && (!forceRefresh || target.freshlyProbedMounts),
+            );
+            const canReuseLocalMappings = Boolean(target.preloadedMappings);
+            const [mRes, mapRes] = await Promise.all([
+              canReuseLocalMounts
+                ? Promise.resolve({ mounts: target.preloadedMounts! })
+                : localBridge.discoverMounts(forceRefresh && !target.freshlyProbedMounts, {
+                    authorize: isLoadBridgeStillValidLive,
+                  }),
+              canReuseLocalMappings
+                ? Promise.resolve(target.preloadedMappings!)
+                : localBridge.listMappings({ isStillValid: isLoadBridgeStillValid, authorize: isLoadBridgeStillValidLive }),
+            ]);
+            if (!(await isLoadBridgeStillValidLive())) {
+              if (isLoadStillValid()) clearDesktopSnapshot(null);
+              return;
+            }
+            let curRevision = mapRes.revision;
+            let curMappings = mapRes.mappings;
             const connected = localBridge.cachedInfo?.connectedHosts ?? [];
             for (const conn of connected) {
               if (!(await isLoadBridgeStillValidLive())) {
@@ -1081,7 +1145,7 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
               }
               if (conn.serverId === host.id) continue;
               const meta = readHostCapabilitiesMeta(conn.serverId);
-              await autoMaterializeMountMappings({
+              const matRes = await autoMaterializeMountMappings({
                 bridge: localBridge,
                 remoteHostId: conn.serverId,
                 remoteHostLabel: conn.label ?? meta?.label ?? conn.serverId,
@@ -1091,18 +1155,17 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
                 sshTargetHint: conn.targetDescription,
                 remoteFlavor: meta?.pathFlavor ?? "posix",
                 clearSuppressed,
+                preloadedMounts: mRes.mounts,
+                preloadedMappings: { revision: curRevision, mappings: curMappings },
+                originTag: surfaceOriginTagRef.current,
                 isStillValid: isLoadBridgeStillValid,
                 authorize: isLoadBridgeStillValidLive,
               }).catch(() => null);
+              if (matRes) {
+                curRevision = matRes.revision;
+                curMappings = matRes.mappings;
+              }
             }
-            if (!(await isLoadBridgeStillValidLive())) {
-              if (isLoadStillValid()) clearDesktopSnapshot(null);
-              return;
-            }
-            const [mRes, mapRes] = await Promise.all([
-              localBridge.discoverMounts(forceRefresh, { authorize: isLoadBridgeStillValidLive }),
-              localBridge.listMappings({ isStillValid: isLoadBridgeStillValid, authorize: isLoadBridgeStillValidLive }),
-            ]);
             if (!(await isLoadBridgeStillValidLive())) {
               if (isLoadStillValid()) clearDesktopSnapshot(null);
               return;
@@ -1117,8 +1180,8 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
             setCommittedSelectionKey(mySelectionKey);
             setActiveDesktopLabel(desktopName);
             setMounts(mRes.mounts);
-            setMappings(mapRes.mappings);
-            setMappingsRevision(mapRes.revision);
+            setMappings(curMappings);
+            setMappingsRevision(curRevision);
           } else {
             const isLoadSelfStillValidLive = async (): Promise<boolean> =>
               isLoadStillValid() &&
@@ -1186,7 +1249,8 @@ export function SettingsScreen({ theme, host }: PluginSurfaceProps) {
   }, [devicePrefsLoading, loadMountsAndMappings, persistedDesktopHostId]);
 
   useEffect(() => {
-    return subscribeDesktopMappingsChanged(() => {
+    return subscribeDesktopMappingsChanged((originTag) => {
+      if (originTag === surfaceOriginTagRef.current) return;
       if (!devicePrefsLoading) {
         void loadMountsAndMappings({ forceRefresh: false, clearSuppressed: false });
       }

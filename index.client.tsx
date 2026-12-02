@@ -222,6 +222,7 @@ export default function contribute(client: PluginClientContext) {
         remoteParentDir: input.remoteParentDir,
         remoteFlavor: input.remoteFlavor ?? "posix",
         remoteShellFlavor: input.remoteShellFlavor,
+        targetKind: input.targetKind,
         action: input.action,
         preferredMappingId: input.preferredMappingId,
         preferredLocalPath: input.preferredLocalPath,
@@ -439,6 +440,7 @@ export default function contribute(client: PluginClientContext) {
         isStillValid?: () => boolean;
         authorize?: () => Promise<boolean>;
         replaceMappingIds?: readonly string[];
+        originTag?: string;
       },
     ) {
       if (disposed) {
@@ -539,13 +541,13 @@ export default function contribute(client: PluginClientContext) {
               });
             }
             mirrorDaemonMappingsToClient(effectiveId, res.mappings);
-            if (!disposed) notifyDesktopMappingsChanged();
+            if (!disposed) notifyDesktopMappingsChanged(options?.originTag);
             return {
               ...res,
               mappings: readClientMappingsForDesktop(effectiveId).mappings,
             };
           }
-          if (!disposed) notifyDesktopMappingsChanged();
+          if (!disposed) notifyDesktopMappingsChanged(options?.originTag);
         } else if (effectiveId) {
           return {
             ...res,
@@ -563,6 +565,7 @@ export default function contribute(client: PluginClientContext) {
         isStillValid?: () => boolean;
         authorize?: () => Promise<boolean>;
         suppressAutoMount?: boolean;
+        originTag?: string;
       },
     ) {
       if (disposed) {
@@ -635,13 +638,13 @@ export default function contribute(client: PluginClientContext) {
               });
             }
             mirrorDaemonMappingsToClient(effectiveId, res.mappings);
-            if (!disposed) notifyDesktopMappingsChanged();
+            if (!disposed) notifyDesktopMappingsChanged(options?.originTag);
             return {
               ...res,
               mappings: readClientMappingsForDesktop(effectiveId).mappings,
             };
           }
-          if (!disposed) notifyDesktopMappingsChanged();
+          if (!disposed) notifyDesktopMappingsChanged(options?.originTag);
         } else if (effectiveId) {
           return {
             ...res,
