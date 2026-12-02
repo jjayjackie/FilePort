@@ -2362,7 +2362,7 @@ export const WIN_FP_CHILD_VERIFY_CSHARP_SOURCE = [
   'static S Cl(S x){if(S.IsNullOrEmpty(x))return "";var p=x.Replace(\'/\',\'\\\\\').TrimEnd(\'\\\\\');if(p=="")return p;bool u=p.StartsWith(@"\\\\",(StringComparison)4);var b=u?p.Substring(2):p;while(b.Contains(@"\\\\"))b=b.Replace(@"\\\\",@"\\");return u?@"\\\\"+b:b;}',
   "static S Fn(P h,U f,out int e){e=0;var sb=new SB(1024);U n=GetFinalPathNameByHandleW(h,sb,1024,f);if(n>=1024){sb=new SB((int)n+2);n=GetFinalPathNameByHandleW(h,sb,(U)sb.Capacity,f);}if(n==0){e=Marshal.GetLastWin32Error();return null;}return sb.ToString();}",
   'public static bool V(U v,U k,U l,S ep,S en){return V2(v,k,l,ep,en,null);}',
-  'public static bool V2(U v,U k,U l,S ep,S en,S eg){var h=CreateFileW(".",0x00100081u,3,P.Zero,3,0x2200000,P.Zero);if(h==P.Zero||h==new P(-1))return false;try{B b;if(!GetFileInformationByHandle(h,out b))return false;if((b.a&1024)!=0||(b.a&16)==0||b.v!=v||b.k!=k||b.l!=l)return false;int e,oe;var fn=Fn(h,0,out e);if(fn==null&&e==5){var op=Fn(h,8,out oe);if(op!=null&&op.StartsWith(@"\\\\?\\UNC\\",(StringComparison)5))fn=op;}if(fn==null||!S.Equals(Cl(St(fn)),Cl(ep),(StringComparison)5))return false;if(!S.IsNullOrEmpty(eg)){using(var gv=System.Threading.EventWaitHandle.OpenExisting(eg))using(var ev=System.Threading.EventWaitHandle.OpenExisting(en)){ev.Set();return gv.WaitOne(2500);}}using(var ev=System.Threading.EventWaitHandle.OpenExisting(en))ev.Set();return true;}finally{CloseHandle(h);}}',
+  'public static bool V2(U v,U k,U l,S ep,S en,S eg){var h=CreateFileW(".",0x00100080u,7,P.Zero,3,0x2200000,P.Zero);if(h==P.Zero||h==new P(-1))return false;try{B b;if(!GetFileInformationByHandle(h,out b))return false;if((b.a&1024)!=0||(b.a&16)==0||b.v!=v||b.k!=k||b.l!=l)return false;int e,oe;var fn=Fn(h,0,out e);if(fn==null&&e==5){var op=Fn(h,8,out oe);if(op!=null&&op.StartsWith(@"\\\\?\\UNC\\",(StringComparison)5))fn=op;}if(fn==null||!S.Equals(Cl(St(fn)),Cl(ep),(StringComparison)5))return false;if(!S.IsNullOrEmpty(eg)){using(var gv=System.Threading.EventWaitHandle.OpenExisting(eg))using(var ev=System.Threading.EventWaitHandle.OpenExisting(en)){ev.Set();return gv.WaitOne(2500);}}using(var ev=System.Threading.EventWaitHandle.OpenExisting(en))ev.Set();return true;}finally{CloseHandle(h);}}',
   "}",
 ].join("");
 
@@ -2381,6 +2381,7 @@ export const WIN_FP_CSHARP_SOURCE = [
   '[DllImport("kernel32",SetLastError=true)]static extern B GetExitCodeProcess(P h,out U ec);',
   '[DllImport("kernel32",SetLastError=true)]static extern B TerminateProcess(P h,U ec);',
   '[DllImport("ole32")]static extern int CoInitializeEx(P r,U c);',
+  '[DllImport("ole32")]static extern void CoUninitialize();',
   '[DllImport("shell32",CharSet=C)]static extern P ILCreateFromPathW(S p);',
   '[DllImport("shell32")]static extern int SHOpenFolderAndSelectItems(P f,U c,P a,U fl);',
   '[DllImport("shell32")]static extern void ILFree(P p);',
@@ -2388,23 +2389,30 @@ export const WIN_FP_CSHARP_SOURCE = [
   'static B MC(S a,S b){var r=UW(Resolve(a));return !N(r)&&!N(b)&&E(Clean(r),Clean(b));}',
   'static S Sh(S d){U n=1024,rc;var b=new SB(1024);var l=d.Substring(0,2);if((rc=WNetGetConnectionW(l,b,ref n))==234){b=new SB((int)n);rc=WNetGetConnectionW(l,b,ref n);}return rc==0?b.ToString():"";}',
   'static S SP(S p){var ep=EX(p);var sb=new SB(1024);U n=GetShortPathNameW(ep,sb,1024);if(n>=1024){sb=new SB((int)n+2);n=GetShortPathNameW(ep,sb,(U)sb.Capacity);}if(n==0)return null;var s=St(sb.ToString());return s.Length==2&&s[1]==\':\'?s+"\\\\":s;}',
-  'public static B Rv(S p){if(N(p))return false;try{CoInitializeEx(Z,2u);var tp=p.Length>=258?SP(p):p;if(N(tp))return false;var id=ILCreateFromPathW(tp);if(id==Z)return false;try{return SHOpenFolderAndSelectItems(id,0,Z,0)==0;}finally{ILFree(id);}}catch{return false;}}',
+  'public static B Rv(S p){return Rv(p,null,null,null);}',
+  'public static B Rv(S p,S ex,S sr,S par){if(N(p))return false;var tp=p.Length>=259?SP(p):p;if(N(tp)||tp.Length>259)return false;if(!tp.Contains(",")&&!N(ex)&&!N(sr))return Sp(ex,"/select,"+QWt(tp),false,sr);B sel=false;try{int co=CoInitializeEx(Z,2u);try{var id=ILCreateFromPathW(tp);if(id!=Z){try{sel=SHOpenFolderAndSelectItems(id,0,Z,0)>=0;}finally{ILFree(id);}}}finally{if(co>=0)CoUninitialize();}}catch{sel=false;}if(sel)return true;if(!N(par)&&!N(ex)&&!N(sr)){var hp=Clean(par);if(hp.Length==2&&hp[1]==\':\')hp+="\\\\";if(hp.Length>259){var spp=SP(hp);if(!N(spp))hp=spp;}if(!N(hp)&&hp.Length<=259&&CR(hp)==null)return Sp(ex,QE(hp),false,sr);}return false;}',
   'public static S QE(S r){var x=r.Length==2&&r[1]==\':\'?r+"\\\\":r;return x.Length==3&&x[1]==\':\'&&x[2]==\'\\\\\'?x:"\\""+x.TrimEnd(\'\\\\\')+"\\"";}',
   'public static B Sp(S f,S a,B u,S w){try{var p=new System.Diagnostics.ProcessStartInfo(f,a);p.UseShellExecute=u;p.WorkingDirectory=w;return System.Diagnostics.Process.Start(p)!=null||u;}catch{return false;}}',
   'static System.Threading.EventWaitHandle MkEv(S nm,out B cr){var sec=new System.Security.AccessControl.EventWaitHandleSecurity();sec.SetAccessRuleProtection(true,false);sec.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,System.Security.AccessControl.EventWaitHandleRights.FullControl,System.Security.AccessControl.AccessControlType.Allow));return new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,nm,out cr,sec);}',
-  'static S ChildPs(BHI b,S ep64,S cbz,S en,S eg,S cd64){var pre=N(cd64)?"":"$cd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+cd64+"\'));Set-Location -LiteralPath $cd -EA 1;[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);";return "$ErrorActionPreference=\'Stop\';try{"+pre+"$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));$ms=[IO.MemoryStream]::new([Convert]::FromBase64String(\'"+cbz+"\'));$gs=[IO.Compression.GZipStream]::new($ms,[IO.Compression.CompressionMode]::Decompress);$os=[IO.MemoryStream]::new();$gs.CopyTo($os);$gs.Dispose();$ms.Dispose();$a=[Reflection.Assembly]::Load($os.ToArray());$os.Dispose();if(-not [bool]$a.GetType(\'FpC\').GetMethod(\'V2\').Invoke($null,[object[]]@([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\',\'"+eg+"\'))){exit 77}}catch{for($e=$_.Exception;$e;$e=$e.InnerException){if($e -is [IO.PathTooLongException]){exit 76}};exit 78}";}',
+  'static B IsPwsh(S px){return !N(px)&&(px.EndsWith("pwsh.exe",I)||px.EndsWith("pwsh-preview.exe",I));}',
+  'static S ChildPs(BHI b,S ep64,S cbz,S en,S eg,S cd64){var pre=N(cd64)?"":"$cd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+cd64+"\'));Set-Location -LiteralPath $cd -EA 1;[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);";return "$fpEap=$ErrorActionPreference;$ErrorActionPreference=\'Stop\';try{"+pre+"$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));$ms=[IO.MemoryStream]::new([Convert]::FromBase64String(\'"+cbz+"\'));$gs=[IO.Compression.GZipStream]::new($ms,[IO.Compression.CompressionMode]::Decompress);$os=[IO.MemoryStream]::new();$gs.CopyTo($os);$gs.Dispose();$ms.Dispose();$a=[Reflection.Assembly]::Load($os.ToArray());$os.Dispose();if(-not [bool]$a.GetType(\'FpC\').GetMethod(\'V2\').Invoke($null,[object[]]@([uint32]"+b.v+",[uint32]"+b.k+",[uint32]"+b.l+",$ep,\'"+en+"\',\'"+eg+"\'))){exit 77}}catch{for($e=$_.Exception;$e;$e=$e.InnerException){if($e -is [IO.PathTooLongException]){exit 76}};exit 78};$ErrorActionPreference=$fpEap";}',
+  'static S ChildPsPwsh(BHI b,S ep64,S en,S eg,S cd64){var pre=N(cd64)?"":"$cd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+cd64+"\'));Set-Location -LiteralPath $cd -EA 1;[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);";return "$fpEap=$ErrorActionPreference;$ErrorActionPreference=\'Stop\';try{"+pre+"$ep=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\'"+ep64+"\'));$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField(\'CharSet\'),$da.GetField(\'SetLastError\'));$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]\'FpC7\',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule(\'M\').DefineType(\'FpN7\',0x100181);$sp=@(@(\'CreateFileW\',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@(\'GetFileInformationByHandle\',[bool],@([IntPtr],[byte[]])),@(\'GetFinalPathNameByHandleW\',[uint32],@([IntPtr],[Text.StringBuilder],[uint32],[uint32])),@(\'CloseHandle\',[bool],@([IntPtr])));foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@(\'kernel32\'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};$n=$tb.CreateType();$h=$n::CreateFileW(\'.\',0x00100080,7,[IntPtr]::Zero,3,0x02200000,[IntPtr]::Zero);if($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)){exit 77};$ok=$false;try{$q=[byte[]]::new(52);if(-not $n::GetFileInformationByHandle($h,$q)){exit 77};$a=[BitConverter]::ToUInt32($q,0);$v=[BitConverter]::ToUInt32($q,28);$hi=[BitConverter]::ToUInt32($q,44);$lo=[BitConverter]::ToUInt32($q,48);if(($a -band 1024) -ne 0 -or ($a -band 16) -eq 0 -or $v -ne [uint32]"+b.v+" -or $hi -ne [uint32]"+b.k+" -or $lo -ne [uint32]"+b.l+"){exit 77};$f=0;$sb=[Text.StringBuilder]::new(1024);$ln=$n::GetFinalPathNameByHandleW($h,$sb,1024,0);if($ln -eq 0){$f=8;$ln=$n::GetFinalPathNameByHandleW($h,$sb,1024,8)};if($ln -ge 1024){$sb=[Text.StringBuilder]::new([int]$ln+2);$ln=$n::GetFinalPathNameByHandleW($h,$sb,[uint32]$sb.Capacity,$f)};if($ln -eq 0){exit 77};$fn=$sb.ToString();if($f -eq 8 -and -not $fn.StartsWith(\'\\\\\\\\?\\\\UNC\\\\\',[StringComparison]5)){exit 77};$fn=if($fn.StartsWith(\'\\\\\\\\?\\\\UNC\\\\\',[StringComparison]5)){\'\\\\\\\\\'+$fn.Substring(8)}elseif($fn.StartsWith(\'\\\\\\\\?\\\\\')){$fn.Substring(4)}else{$fn};function FpCl7([string]$x){if(!$x){return \'\'};$p=$x.Replace(\'/\',\'\\\\\').TrimEnd(\'\\\\\');if(!$p){return \'\'};$u=$p.StartsWith(\'\\\\\\\\\');$bd=if($u){$p.Substring(2)}else{$p};$bd=$bd -replace \'\\\\\\\\+\',\'\\\\\';if($u){\'\\\\\\\\\'+$bd}else{$bd}};if(-not (FpCl7 $fn).Equals((FpCl7 $ep),[StringComparison]5)){exit 77};$gv=[Threading.EventWaitHandle]::OpenExisting(\'"+eg+"\');$ev=[Threading.EventWaitHandle]::OpenExisting(\'"+en+"\');try{$ev.Set();$ok=$gv.WaitOne(2500)}finally{$ev.Dispose();$gv.Dispose()}}finally{[void]$n::CloseHandle($h)};if(-not $ok){exit 77}}catch{for($e=$_.Exception;$e;$e=$e.InnerException){if($e -is [IO.PathTooLongException]){exit 76}};exit 78};$ErrorActionPreference=$fpEap";}',
   "static S CB;",
   'static S Bld(){if(CB!=null)return CB;var cs=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(CC));var td=System.IO.Path.GetTempPath();var dll=System.IO.Path.Combine(td,"fp-"+Guid.NewGuid().ToString("N")+".dll");var cp=new System.CodeDom.Compiler.CompilerParameters();cp.GenerateInMemory=false;cp.OutputAssembly=dll;cp.TempFiles=new System.CodeDom.Compiler.TempFileCollection(td,false);cp.ReferencedAssemblies.Add("System.dll");using(var pr=new Microsoft.CSharp.CSharpCodeProvider()){try{var cr=pr.CompileAssemblyFromSource(cp,cs);if(cr.Errors.HasErrors||!System.IO.File.Exists(dll))return null;var raw=System.IO.File.ReadAllBytes(dll);using(var ms=new System.IO.MemoryStream()){using(var gz=new System.IO.Compression.GZipStream(ms,System.IO.Compression.CompressionMode.Compress,true))gz.Write(raw,0,raw.Length);CB=Convert.ToBase64String(ms.ToArray());return CB;}}finally{try{cp.TempFiles.Delete();}catch{}try{if(System.IO.File.Exists(dll))System.IO.File.Delete(dll);}catch{}}}}',
-  'public static S OpenVerified(S exp,B rd,U ev,S eg,S es,out P vh){vh=Z;if(N(exp))return "ERR:EMPTY";int ce,ie,ge;U ha,hv;var h=Ops.Open(exp,0x00100081u,3,0x2200000,out ce);if(!Ok(h))return "ERR:OPEN:"+ce;if(!Ops.Info(h,out ha,out hv,out ie))return Fl(h,"ERR:INFO:"+ie);if((ha&1024)!=0)return Fl(h,"SYMLINK");if(rd&&(ha&16)==0)return Fl(h,"ERR:NOT_DIR");if(ev!=0&&hv!=ev)return Fl(h,"ERR:MOUNT_SERIAL");if(!N(eg)){var gp=Ops.Final(h,1,out ge);if(N(gp)||!SW(gp,eg))return Fl(h,"ERR:MOUNT_GUID");}var cr=CR(exp);if(cr!=null)return Fl(h,cr);var r=ResolveHandle(h,exp);var u=UW(r);if(u==null)return Fl(h,r);var cg=Clean(u);if(!E(cg,Clean(exp)))return Fl(h,"ERR:MISMATCH");if(!N(es)&&SO(cg,@"\\\\")&&!In(es,cg))return Fl(h,"ERR:MOUNT_SHARE");vh=h;return "OK";}',
+  'public static S OpenVerified(S exp,B rd,U ev,S eg,S es,out P vh){vh=Z;if(N(exp))return "ERR:EMPTY";int ce,ie,ge;U ha,hv;var h=Ops.Open(exp,0x00100080u,7,0x2200000,out ce);if(!Ok(h))return "ERR:OPEN:"+ce;if(!Ops.Info(h,out ha,out hv,out ie))return Fl(h,"ERR:INFO:"+ie);if((ha&1024)!=0)return Fl(h,"SYMLINK");if(rd&&(ha&16)==0)return Fl(h,"ERR:NOT_DIR");if(ev!=0&&hv!=ev)return Fl(h,"ERR:MOUNT_SERIAL");if(!N(eg)){var gp=Ops.Final(h,1,out ge);if(N(gp)||!SW(gp,eg))return Fl(h,"ERR:MOUNT_GUID");}var cr=CR(exp);if(cr!=null)return Fl(h,cr);var r=ResolveHandle(h,exp);var u=UW(r);if(u==null)return Fl(h,r);var cg=Clean(u);if(!E(cg,Clean(exp)))return Fl(h,"ERR:MISMATCH");if(!N(es)&&SO(cg,@"\\\\")&&!In(es,cg))return Fl(h,"ERR:MOUNT_SHARE");vh=h;return "OK";}',
   'public static S G(S lt,S et,S lp,S ep,S lm,S em,B nt,B d,U ev,S eg,S es,out S ld,out P vh){vh=Z;ld="";if(!N(lm)&&IsReparsePoint(lm))return "MOUNT_SYMLINK";var clt=CR(lt);if(clt!=null)return clt;if(N(et)){var rlt=UW(Resolve(lt));if(N(rlt))return "TARGET_CHANGED";et=rlt;}else if(!MC(lt,et))return "TARGET_CHANGED";if(N(ep)){var rlp=UW(Resolve(lp));if(N(rlp))return "TARGET_CHANGED";ep=rlp;}else if(!MC(lp,ep))return "TARGET_CHANGED";if(!N(lm)){if(N(em)){var rlm=UW(Resolve(lm));if(N(rlm))return "MOUNT_CHANGED";em=rlm;}else if(!MC(lm,em))return "MOUNT_CHANGED";}ld=d?et:PD(et);var hp=nt?ld:et;if(!In(ep,et)||(!N(em)&&!In(em,et)))return "ESCAPE";if(!In(ep,hp)||(!N(em)&&!In(em,hp)))return "DIR_ESCAPE";var st=OpenVerified(hp,nt||d,ev,eg,es,out vh);if(st!="OK")return st;if(!MC(lt,et))return Fl(vh,"TARGET_CHANGED");if(!N(es)&&!N(lm)&&lm.Length>1&&lm[1]==\':\'&&!E(Clean(Sh(lm)),Clean(es)))return Fl(vh,"MOUNT_CHANGED");return "OK";}',
-  'public static S LT(P vh,S ld,S px){return LT(vh,ld,px,null);}',
-  'public static S LT(P vh,S ld,S px,S al){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;B shd=false;if(wd.Length>258){S cand=null;if(!N(al)){var ra=Clean(al);if(ra.Length==2&&ra[1]==\':\')ra+="\\\\";if(ra.Length>0&&ra.Length<=258)cand=ra;}if(N(cand)){var sp=SP(wd);if(!N(sp)&&sp.Length<=258)cand=sp;}if(N(cand))return "PATH_TOO_LONG";int sce;var sh=Ops.Open(cand,0x00100081u,3,0x2200000,out sce);if(!Ok(sh))return "PATH_TOO_LONG";try{BHI sb2;if(!GetFileInformationByHandle(sh,out sb2))return "PATH_TOO_LONG";if((sb2.a&1024)!=0)return "SYMLINK";if((sb2.a&16)==0||sb2.v!=b.v||sb2.k!=b.k||sb2.l!=b.l)return "TARGET_CHANGED";var scr=CR(cand);if(scr!=null)return scr;var su=UW(ResolveHandle(sh,cand));if(su==null||!E(Clean(su),Clean(ld)))return "TARGET_CHANGED";}finally{Ops.Close(sh);}wd=cand;shd=true;}var cbz=Bld();if(N(cbz))return "SPAWN_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "SPAWN_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps=ChildPs(b,ep64,cbz,en,eg,null);var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi)){int pe=LE();return(wd.Length>=248&&(pe==206||pe==267))?"PATH_TOO_LONG":"SPAWN_FAIL";}try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){if(WaitForSingleObject(pi.hp,0)==258u){gv.Set();return "OK";}U ec;return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":(ec==76&&shd?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec)):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec))return(ec==76&&shd)?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec;return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
+  'public static S LT(P vh,S ld,S px){return LT(vh,ld,px,null,null);}',
+  'public static S LT(P vh,S ld,S px,S al){return LT(vh,ld,px,al,null);}',
+  'public static S LT(P vh,S ld,S px,S al,S fb){var r=LT1(vh,ld,px,al);if(r=="SPAWN_FAIL"&&!N(fb)&&!E(px,fb))return LT1(vh,ld,fb,al);return r;}',
+  'static S LT1(P vh,S ld,S px,S al){if(!Ok(vh)||N(ld)||N(px))return "SPAWN_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "ERR:INFO:"+LE();if((b.a&1024)!=0)return "SYMLINK";if((b.a&16)==0)return "ERR:NOT_DIR";if((b.k|b.l)==0)return "NO_OBJECT_HANDOFF";var wd=ld.Length==2&&ld[1]==\':\'?ld+"\\\\":ld;B shd=false;if(wd.Length>258){S cand=null;if(!N(al)){var ra=Clean(al);if(ra.Length==2&&ra[1]==\':\')ra+="\\\\";if(ra.Length>0&&ra.Length<=258)cand=ra;}if(N(cand)){var sp=SP(wd);if(!N(sp)&&sp.Length<=258)cand=sp;}if(N(cand))return "PATH_TOO_LONG";int sce;var sh=Ops.Open(cand,0x00100080u,7,0x2200000,out sce);if(!Ok(sh))return "PATH_TOO_LONG";try{BHI sb2;if(!GetFileInformationByHandle(sh,out sb2))return "PATH_TOO_LONG";if((sb2.a&1024)!=0)return "SYMLINK";if((sb2.a&16)==0||sb2.v!=b.v||sb2.k!=b.k||sb2.l!=b.l)return "TARGET_CHANGED";var scr=CR(cand);if(scr!=null)return scr;var su=UW(ResolveHandle(sh,cand));if(su==null||!E(Clean(su),Clean(ld)))return "TARGET_CHANGED";}finally{Ops.Close(sh);}wd=cand;shd=true;}B pw=IsPwsh(px);S cbz=pw?null:Bld();if(!pw&&N(cbz))return "SPAWN_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "SPAWN_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var ps=pw?ChildPsPwsh(b,ep64,en,eg,null):ChildPs(b,ep64,cbz,en,eg,null);var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ps));var cl=new SB("\\""+px+"\\" -NoProfile -NoExit -EncodedCommand "+cb);if(cl.Length>=32700)return "SPAWN_FAIL";var si=new SI();si.cb=Marshal.SizeOf(typeof(SI));PI pi;if(!CreateProcessW(px,cl,Z,Z,false,0x10u,Z,wd,ref si,out pi)){int pe=LE();return(wd.Length>=248&&(pe==206||pe==267))?"PATH_TOO_LONG":"SPAWN_FAIL";}try{for(int i=0;i<80;i++){if(ev.WaitOne(50)){if(WaitForSingleObject(pi.hp,0)==258u){gv.Set();return "OK";}U ec;return GetExitCodeProcess(pi.hp,out ec)?(ec==0?"OK":(ec==76&&shd?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec)):"SPAWN_FAIL";}if(WaitForSingleObject(pi.hp,0)!=258u){U ec;if(GetExitCodeProcess(pi.hp,out ec))return(ec==76&&shd)?"PATH_TOO_LONG":"SPAWN_EXIT:"+ec;return "SPAWN_FAIL";}}TerminateProcess(pi.hp,1);return "HANDOFF_UNCONFIRMED";}finally{CloseHandle(pi.ht);CloseHandle(pi.hp);}}}',
   'public static S LiveShare(S d){return N(d)||d.Length<2||d[1]!=\':\'?"":Clean(Sh(d));}',
   'public static S CanonHandle(P vh,S fallback){var r=UW(ResolveHandle(vh,fallback));return N(r)?"":Clean(r);}',
-  'static B SameH(S cand,BHI b,B wd){int ce;var ch=Ops.Open(cand,0x00100081u,3,0x2200000,out ce);if(!Ok(ch))return false;try{BHI cb;if(!GetFileInformationByHandle(ch,out cb))return false;if((cb.a&1024)!=0||(((cb.a&16)!=0)!=wd))return false;return cb.v==b.v&&cb.k==b.k&&cb.l==b.l&&CR(cand)==null;}finally{Ops.Close(ch);}}',
+  'static B SameH(S cand,BHI b,B wd){int ce;var ch=Ops.Open(cand,0x00100080u,7,0x2200000,out ce);if(!Ok(ch))return false;try{BHI cb;if(!GetFileInformationByHandle(ch,out cb))return false;if((cb.a&1024)!=0||(((cb.a&16)!=0)!=wd))return false;return cb.v==b.v&&cb.k==b.k&&cb.l==b.l&&CR(cand)==null;}finally{Ops.Close(ch);}}',
   'public static S Alias(P vh,S canon,S orig,S drv,S es,int maxLen,B wd){BHI b;if(!Ok(vh)||!GetFileInformationByHandle(vh,out b))return "";var rc=Clean(canon);if(rc.Length==2&&rc[1]==\':\')rc+="\\\\";if(rc.Length>0&&rc.Length<=maxLen)return rc;var sp=SP(rc);if(!N(sp)&&sp.Length<=maxLen&&SameH(sp,b,wd))return sp;if(!N(orig)&&!N(drv)){var ro=Clean(orig);if(ro.Length==2&&ro[1]==\':\')ro+="\\\\";if(ro.Length>0&&ro.Length<=maxLen){if(!N(es)&&!E(LiveShare(drv),Clean(es)))return "";if(SameH(ro,b,wd))return ro;}}return "";}',
   'static S QWt(S a){var sb=new SB("\\"");int bs=0;foreach(var ch in a){if(ch==\'\\\\\'){bs++;}else if(ch==\'"\'){sb.Append(\'\\\\\',bs*2+1).Append(\'"\');bs=0;}else{if(bs>0){sb.Append(\'\\\\\',bs);bs=0;}sb.Append(ch);}}if(bs>0)sb.Append(\'\\\\\',bs*2);return sb.Append(\'"\').ToString();}',
-  'public static S WT(P vh,S ld,S w,S wt,S px,S sr){if(!Ok(vh)||N(ld)||N(w)||N(wt)||N(px)||w.Length>247)return "WT_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "TARGET_CHANGED";if((b.a&1024)!=0||(b.a&16)==0)return "TARGET_CHANGED";var cbz=Bld();if(N(cbz))return "WT_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "WT_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var cd64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(w));var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(ChildPs(b,ep64,cbz,en,eg,cd64)));var pw=SO(w,@"\\\\")?sr:w;System.Diagnostics.Process pr=null;try{var psi=new System.Diagnostics.ProcessStartInfo(wt,"new-tab -d "+QWt(pw.Replace(";","\\\\;"))+" -- "+QWt(px)+" -NoProfile -NoExit -EncodedCommand "+cb);psi.UseShellExecute=false;psi.WorkingDirectory=sr;pr=System.Diagnostics.Process.Start(psi);}catch{return "WT_FAIL";}if(pr==null)return "WT_FAIL";for(int i=0;i<64;i++){if(ev.WaitOne(50)){if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";gv.Set();return "OK";}if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";}return "HANDOFF_UNCONFIRMED";}}',
+  'public static S WT(P vh,S ld,S w,S wt,S px,S sr){return WT(vh,ld,w,wt,px,sr,null);}',
+  'public static S WT(P vh,S ld,S w,S wt,S px,S sr,S fb){var r=WT1(vh,ld,w,wt,px,sr);if(r=="WT_FAIL"&&!N(fb)&&!E(px,fb))return WT1(vh,ld,w,wt,fb,sr);return r;}',
+  'static S WT1(P vh,S ld,S w,S wt,S px,S sr){if(!Ok(vh)||N(ld)||N(w)||N(wt)||N(px)||w.Length>247)return "WT_FAIL";BHI b;if(!GetFileInformationByHandle(vh,out b))return "TARGET_CHANGED";if((b.a&1024)!=0||(b.a&16)==0)return "TARGET_CHANGED";B pw=IsPwsh(px);S cbz=pw?null:Bld();if(!pw&&N(cbz))return "WT_FAIL";var en="Local\\\\FP_"+Guid.NewGuid().ToString("N");var eg="Local\\\\FPG_"+Guid.NewGuid().ToString("N");B cr,cg;using(var ev=MkEv(en,out cr))using(var gv=MkEv(eg,out cg)){if(!cr||!cg)return "WT_FAIL";var ep64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Clean(ld)));var cd64=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(w));var cb=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(pw?ChildPsPwsh(b,ep64,en,eg,cd64):ChildPs(b,ep64,cbz,en,eg,cd64)));var pwDir=SO(w,@"\\\\")?sr:w;System.Diagnostics.Process pr=null;try{var psi=new System.Diagnostics.ProcessStartInfo(wt,"new-tab -d "+QWt(pwDir.Replace(";","\\\\;"))+" -- "+QWt(px)+" -NoProfile -NoExit -EncodedCommand "+cb);psi.UseShellExecute=false;psi.WorkingDirectory=sr;pr=System.Diagnostics.Process.Start(psi);}catch{return "WT_FAIL";}if(pr==null)return "WT_FAIL";for(int i=0;i<64;i++){if(ev.WaitOne(50)){if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";gv.Set();return "OK";}if(pr.HasExited&&pr.ExitCode!=0)return "WT_FAIL";}return "HANDOFF_UNCONFIRMED";}}',
   'public static B RevParOk(S lt,S cf,S lp,S lm,S es){var cp=PD(cf);var lpp=PD(lt);return !N(cp)&&!N(lpp)&&In(lp,lpp)&&(N(lm)||In(lm,lpp))&&(N(es)||In(es,cp))&&CR(cp)==null;}',
   'public static B NM(S[] l,S et,S ep,S em){int b=Math.Max(Clean(ep).Length,Clean(em).Length);if(l!=null)foreach(var s in l){var t=(s??"").Trim();if(t.Length>2&&char.IsLetter(t[0])&&t[1]==\':\'&&t[2]==\'\\\\\'&&In(t,et)&&Clean(t).Length>b)return true;}return false;}',
   'public static B NMV(S et,S ep,S em){if(N(et))return false;var sb=new SB(1024);if(!GetVolumePathNameW(EX(et),sb,1024))return false;var vc=Clean(St(sb.ToString()));int b=Math.Max(Clean(ep).Length,Clean(em).Length);return !N(vc)&&In(vc,et)&&vc.Length>b;}',
@@ -2674,11 +2682,22 @@ const WIN_FAST_CORE_HEAD_LINES = [
   "function FpAlias($canon,$orig,$maxLen,$vVol,$vHi,$vLo,$wantDir){if($orig -and $drv){$ro=FpR $orig;if($ro.Length -le $maxLen){$drvOk=$false;if($ls){$lsNow=FpSh $drv;$drvOk=$lsNow -and $lsNow.Equals($ls,$O)}elseif($subT){$stNow=FpSubst $drv;$drvOk=$stNow -and $stNow.Equals($subT,$O)};if($drvOk -and (FpSameObj $orig $vVol $vHi $vLo $wantDir)){return $ro}}};$rc=FpR $canon;if($rc.Length -le $maxLen){return $rc};$sb=FpSB $K;$sl=$N::GetShortPathNameW((FpE $canon),$sb,$K);if($sl -gt 0 -and $sl -lt $K){$ss=$sb.ToString();if($ss.StartsWith('\\\\?\\UNC\\',$O)){$ss='\\\\'+$ss.Substring(8)}elseif($ss.StartsWith('\\\\?\\')){$ss=$ss.Substring(4)};$sc=FpC $ss;$rs=if($sc){FpR $sc}else{''};if($rs -and $rs.Length -le $maxLen -and (FpNoRep $sc) -and (FpSameObj $sc $vVol $vHi $vLo $wantDir)){return $rs}};''}",
 ];
 
+/**
+ * Self-contained Windows preferred-shell resolver shared by short-path External Terminal,
+ * extended-path External Terminal, and Windows SSH Terminal launchers.
+ * Resolves Windows Terminal's `defaultProfile` by GUID OR profile name (including built-in
+ * Windows PowerShell `{61c54bbd-...}` / `"Windows PowerShell"` and PowerShell Preview even when
+ * omitted from `profiles.list`) and picks the highest trusted `pwsh.exe` (e.g. `pwsh 7.7.0`)
+ * unless legacy Windows PowerShell 5.1 is explicitly configured.
+ */
+const WIN_PS_SHELL_RESOLVER_FN =
+  "function FpShell($la0,$px0){$oc0=[StringComparison]5;$sr0=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'};$pf0=if($env:ProgramFiles){$env:ProgramFiles}else{'C:\\Program Files'};$pf86=${env:ProgramFiles(x86)};$laApps=if($la0){\"$la0\\Microsoft\\WindowsApps\"}else{''};$trRoots=@($sr0,$pf0,$pf86,$laApps)|?{$_};function FpCl0($x0){if([string]::IsNullOrWhiteSpace($x0)){return ''};$p0=$x0.Replace('/','\\').TrimEnd('\\');if(!$p0 -or $p0.StartsWith('\\\\') -or ($p0+'\\') -match '\\\\\\.\\.?\\\\'){return ''};$p0 -replace '\\\\+','\\'};function FpTrP($cand0){$cc0=FpCl0 $cand0;if(!$cc0){return $false};foreach($trR in $trRoots){$rc0=FpCl0 $trR;if($rc0 -and ($cc0.Equals($rc0,$oc0) -or $cc0.StartsWith($rc0+'\\',$oc0))){return [IO.File]::Exists($cc0)}};$false};$shCands=[Collections.Generic.List[string]]::new();foreach($cFile in @(\"$pf0\\PowerShell\\7\\pwsh.exe\",\"$pf0\\PowerShell\\7-preview\\pwsh.exe\",\"$laApps\\pwsh.exe\",\"$laApps\\pwsh-preview.exe\",\"$pf86\\PowerShell\\7\\pwsh.exe\",\"$pf86\\PowerShell\\7-preview\\pwsh.exe\")){if($cFile -and (FpTrP $cFile) -and !$shCands.Contains($cFile)){[void]$shCands.Add($cFile)}};try{$psDir=\"$pf0\\PowerShell\";if([IO.Directory]::Exists($psDir)){foreach($sd0 in [IO.Directory]::GetDirectories($psDir)){$pe0=\"$sd0\\pwsh.exe\";if((FpTrP $pe0) -and !$shCands.Contains($pe0)){[void]$shCands.Add($pe0)}}}}catch{};$prefPrev=$false;$legG='{61c54bbd-c2c6-5271-96e7-009a87ff44bf}';$prevG='{a3a2e83a-884a-5379-baa8-16f193a13b21}';if($la0){foreach($sf0 in @(\"$la0\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Packages\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Microsoft\\Windows Terminal\\settings.json\")){if(![IO.File]::Exists($sf0)){continue};try{$raw0=[IO.File]::ReadAllText($sf0);$cfg0=$null;try{$cfg0=$raw0|ConvertFrom-Json}catch{$cfg0=($raw0 -replace '(?m)^\\s*//.*$','')|ConvertFrom-Json};$dp0=([string]$cfg0.defaultProfile).Trim();if($dp0){$mPr=$null;if($cfg0.profiles -and $cfg0.profiles.list){foreach($wtPr in @($cfg0.profiles.list)){$g0=([string]$wtPr.guid).Trim();$n0=([string]$wtPr.name).Trim();if(($g0 -and $g0.Equals($dp0,$oc0)) -or ($n0 -and $n0.Equals($dp0,$oc0))){$mPr=$wtPr;break}}};if($mPr){$cl0=([string]$mPr.commandline).Trim();if($cl0){$exe0=if($cl0 -match '^\"([^\"]+)\"'){$Matches[1]}elseif($cl0 -match '(?i)^(.+?\\.exe)(?:\\s|$)'){$Matches[1]}else{$cl0.Split(' ')[0]};$exe0=([Environment]::ExpandEnvironmentVariables($exe0)).Replace('/','\\');if($exe0 -match '(?i)(^|\\\\)powershell\\.exe$' -and (!$exe0.Contains('\\') -or (FpTrP $exe0))){return $px0};if($exe0 -match '(?i)\\\\pwsh(-preview)?\\.exe$' -and (FpTrP $exe0)){return $exe0}};$mg0=([string]$mPr.guid).Trim();$mn0=([string]$mPr.name).Trim();if($mg0.Equals($legG,$oc0) -or $mn0.Equals('Windows PowerShell',$oc0)){return $px0};if($mg0.Equals($prevG,$oc0) -or $mn0 -match '(?i)preview'){$prefPrev=$true}}else{if($dp0.Equals($legG,$oc0) -or $dp0.Equals('Windows PowerShell',$oc0)){return $px0};if($dp0.Equals($prevG,$oc0) -or $dp0.Equals('PowerShell Preview',$oc0)){$prefPrev=$true}}};break}catch{}}};if($prefPrev){foreach($cFile in $shCands){if($cFile -match '(?i)(7-preview|pwsh-preview)'){return $cFile}}};$bestSh='';$bestV=[Version]'0.0.0.0';foreach($cFile in $shCands){$cVer=[Version]'0.0.0.0';try{$fvi=[Diagnostics.FileVersionInfo]::GetVersionInfo($cFile);$cVer=[Version]::new([Math]::Max(0,$fvi.FileMajorPart),[Math]::Max(0,$fvi.FileMinorPart),[Math]::Max(0,$fvi.FileBuildPart),[Math]::Max(0,$fvi.FilePrivatePart))}catch{};if(!$bestSh -or $cVer -gt $bestV){$bestSh=$cFile;$bestV=$cVer}};if($bestSh){$bestSh}else{$px0}}";
+
 const WIN_FAST_TERM_SHARED_HELPERS = [
   "function FpPipeSrv($pn){$psSec=New-Object IO.Pipes.PipeSecurity;$psSec.SetAccessRuleProtection($true,$false);$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$psSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($sid,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)));New-Object IO.Pipes.NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,1024,1024,$psSec)}",
   "function FpReadP($srv,$remMs){$buf=[byte[]]::new(128);$got=FpSB 128;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt $remMs){$ar=$srv.BeginRead($buf,0,$buf.Length,$null,$null);$w=[Math]::Max(1,$remMs-[int]$sw.ElapsedMilliseconds);if(!$ar.AsyncWaitHandle.WaitOne($w)){return $null};$nr=$srv.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};$got.ToString().Trim()}",
   "function FpWaitAck($srv,$ar,$proc,$tok,$waitMs,$isWt){$sw=[Diagnostics.Stopwatch]::StartNew();$conn=$false;while($sw.ElapsedMilliseconds -lt $waitMs){if($ar.AsyncWaitHandle.WaitOne(40)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};if($isWt -and $proc -and $proc.HasExited -and $proc.ExitCode -ne 0){return 'WT_FAIL'};if(!$isWt -and $proc -and $proc.HasExited){if($ar.AsyncWaitHandle.WaitOne(120)){try{$srv.EndWaitForConnection($ar);$conn=$true}catch{return 'BAD'};break};return 'EXITED'}};if(!$conn){return 'TIMEOUT'};$rem=[Math]::Max(50,$waitMs-[int]$sw.ElapsedMilliseconds);$line=FpReadP $srv $rem;if($null -eq $line){return 'TIMEOUT'};if($line -eq ('OK:'+$tok)){try{$gb=[Text.Encoding]::UTF8.GetBytes('GO:'+$tok+\"`n\");$srv.Write($gb,0,$gb.Length);$srv.Flush();return 'OK'}catch{return 'BAD'}};try{$nb=[Text.Encoding]::UTF8.GetBytes(\"NO`n\");$srv.Write($nb,0,$nb.Length);$srv.Flush()}catch{};return 'BAD'}",
-  "function FpShell($la0,$px0){$pf0=if($env:ProgramFiles){$env:ProgramFiles}else{'C:\\Program Files'};$pf86=${env:ProgramFiles(x86)};$laApps=if($la0){\"$la0\\Microsoft\\WindowsApps\"}else{''};$trRoots=@($sr,$pf0,$pf86,$laApps)|?{$_};function FpTrP($cand0){if(!$cand0){return $false};$cc0=FpC $cand0;if(!$cc0){return $false};foreach($trR in $trRoots){$rc0=FpC $trR;if($rc0 -and (FpI $rc0 $cc0)){return [IO.File]::Exists($cc0)}};$false};$shCands=[Collections.Generic.List[string]]::new();foreach($cFile in @(\"$pf0\\PowerShell\\7\\pwsh.exe\",\"$pf0\\PowerShell\\7-preview\\pwsh.exe\",\"$laApps\\pwsh.exe\",\"$laApps\\pwsh-preview.exe\",\"$pf86\\PowerShell\\7\\pwsh.exe\",\"$pf86\\PowerShell\\7-preview\\pwsh.exe\")){if($cFile -and (FpTrP $cFile) -and !$shCands.Contains($cFile)){[void]$shCands.Add($cFile)}};try{$psDir=\"$pf0\\PowerShell\";if([IO.Directory]::Exists($psDir)){foreach($sd0 in [IO.Directory]::GetDirectories($psDir)){$pe0=\"$sd0\\pwsh.exe\";if((FpTrP $pe0) -and !$shCands.Contains($pe0)){[void]$shCands.Add($pe0)}}}}catch{};$prefPrev=$false;if($la0){foreach($sf0 in @(\"$la0\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Packages\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Microsoft\\Windows Terminal\\settings.json\")){if(![IO.File]::Exists($sf0)){continue};try{$raw0=[IO.File]::ReadAllText($sf0);$cfg0=$null;try{$cfg0=$raw0|ConvertFrom-Json}catch{$cfg0=($raw0 -replace '(?m)^\\s*//.*$','')|ConvertFrom-Json};$dp0=[string]$cfg0.defaultProfile;if($dp0 -and $cfg0.profiles -and $cfg0.profiles.list){foreach($wtPr in @($cfg0.profiles.list)){if(([string]$wtPr.guid).Equals($dp0,$O)){if($dp0.Equals('{61c54bbd-c2c6-5271-96e7-009a87ff44bf}',$O)){return $px0};$cl0=([string]$wtPr.commandline).Trim();if($cl0){$exe0=if($cl0 -match '^\"([^\"]+)\"'){$Matches[1]}elseif($cl0 -match '(?i)^(.+?\\.exe)(?:\\s|$)'){$Matches[1]}else{$cl0.Split(' ')[0]};$exe0=([Environment]::ExpandEnvironmentVariables($exe0)).Replace('/','\\');if($exe0 -match '(?i)(^|\\\\)powershell\\.exe$' -and (!$exe0.Contains('\\') -or (FpTrP $exe0))){return $px0};if($exe0 -match '(?i)\\\\pwsh(-preview)?\\.exe$' -and (FpTrP $exe0)){return $exe0}};if($dp0.Equals('{a3a2e83a-884a-5379-baa8-16f193a13b21}',$O) -or ([string]$wtPr.name) -match '(?i)preview'){$prefPrev=$true};break}}};break}catch{}}};if($prefPrev){foreach($cFile in $shCands){if($cFile -match '(?i)(7-preview|pwsh-preview)'){return $cFile}}};$bestSh='';$bestV=[Version]'0.0.0.0';foreach($cFile in $shCands){$cVer=[Version]'0.0.0.0';try{$fvi=[Diagnostics.FileVersionInfo]::GetVersionInfo($cFile);$cVer=[Version]::new([Math]::Max(0,$fvi.FileMajorPart),[Math]::Max(0,$fvi.FileMinorPart),[Math]::Max(0,$fvi.FileBuildPart),[Math]::Max(0,$fvi.FilePrivatePart))}catch{};if(!$bestSh -or $cVer -gt $bestV){$bestSh=$cFile;$bestV=$cVer}};if($bestSh){$bestSh}else{$px0}}",
+  WIN_PS_SHELL_RESOLVER_FN,
   "function FpRunT($isWt,$cmd,$arg,$useSh,$cwd0){$pn='fp-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N');$ic=FpChildB64 $w $vVol $vHi $vLo $pn $tk;$srv=$null;$pr=$null;try{$srv=FpPipeSrv $pn;$ar=$srv.BeginWaitForConnection($null,$null);try{$pr=FpS $cmd ($arg+$ic) $useSh $cwd0}catch{$pr=$null};if(!$pr){return $(if($isWt){'WT_FAIL'}else{'LF'})};$res=FpWaitAck $srv $ar $pr $tk 7000 $isWt;if($res -eq 'OK'){return 'OK'};if($res -eq 'BAD'){FpBlk $TC};if($isWt -and $res -eq 'WT_FAIL'){return 'WT_FAIL'};if(!$isWt){try{if(!$pr.HasExited){$pr.Kill()}}catch{}};FpBlk 'HANDOFF_UNCONFIRMED'}finally{if($srv){try{$srv.Dispose()}catch{}}}}",
 ];
 
@@ -2794,26 +2813,27 @@ const WIN_VERIFIED_LAUNCH_EXEC_LINES = [
   "$drv=if($q.lm.Length -ge 2 -and $q.lm[1] -eq ':'){$q.lm.Substring(0,2)}elseif($q.lt.Length -ge 2 -and $q.lt[1] -eq ':'){$q.lt.Substring(0,2)}else{''};",
   "$op=if($nd -and !$d){$T::Parent($q.lt)}else{$q.lt};$cf=$T::CanonHandle($vh,$op);if(!$cf){FpBlk 'TARGET_CHANGED'}",
   "$epE=if($q.ep){$q.ep}else{$q.lp};$emE=if($q.em){$q.em}else{$q.lm};",
-  "$mvDone=$false;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if($? -and !$LASTEXITCODE){$mvDone=$true;if($T::NM([string[]]@($mvl),$q.lt,$q.lp,$q.lm) -or $T::NM([string[]]@($mvl),$cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}}catch{};if(!$mvDone){if($T::NMV($q.lt,$q.lp,$q.lm) -or $T::NMV($cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}",
+  "$mvD=0;try{$global:LASTEXITCODE=0;$mvl=& \"$sr\\System32\\mountvol.exe\" 2>$null;if($? -and !$LASTEXITCODE){$mvD=1;if($T::NM([string[]]@($mvl),$q.lt,$q.lp,$q.lm) -or $T::NM([string[]]@($mvl),$cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}}catch{};if(!$mvD){if($T::NMV($q.lt,$q.lp,$q.lm) -or $T::NMV($cf,$epE,$emE)){FpBlk 'NESTED_MOUNT'}}",
   "if($q.es -and $drv -and !$T::LiveShare($drv).Equals($T::Clean($q.es),5)){FpBlk 'MOUNT_SHARE'}",
-  "if($nt){$wk=0;$wt=if($env:LOCALAPPDATA){\"$env:LOCALAPPDATA\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$wa=$T::Alias($vh,$ld,$op,$drv,$q.es,258,$true);if(!$q.ps -and $wt -and [IO.File]::Exists($wt) -and $wa -and $wa.Length -le 247){$wr=$T::WT($vh,$ld,$wa,$wt,$px,$sr);if($wr -eq 'OK'){$wk=1;FpO '===FP_LAUNCH_TERM=WT==='}elseif($wr -ne 'WT_FAIL'){FpBlk $wr}};if(!$wk){$lr=$T::LT($vh,$ld,$px,$wa);if($lr -ne 'OK'){FpBlk $lr};FpO '===FP_LAUNCH_TERM=PS==='};FpO $OK}",
-  "elseif($q.act -eq 'reveal'){if(!$d){if(!$T::RevParOk($q.lt,$cf,$q.lp,$q.lm,$q.es)){FpBlk 'DIR_ESCAPE'};$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$false);if(!$hT){FpBlk 'PATH_TOO_LONG'};if(!$T::Rv($hT)){FpBlk 'LAUNCH_FAIL'}}else{$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$true);if(!$hT){FpBlk 'PATH_TOO_LONG'};if(!$T::Sp($ex,($T::QE($hT)),$false,$sr)){FpBlk 'LAUNCH_FAIL'}};FpO $OK}",
-  "elseif($q.act -eq 'open-containing-folder'){$hD=$T::Alias($vh,$ld,$op,$drv,$q.es,259,$true);if(!$hD){FpBlk 'PATH_TOO_LONG'};if(!$T::Sp($ex,($T::QE($hD)),$false,$sr)){FpBlk 'LAUNCH_FAIL'};FpO $OK}",
-  "elseif($q.act -eq 'open-default'){$hT=$T::Alias($vh,$cf,$q.lt,$drv,$q.es,259,$d);if(!$hT){FpBlk 'PATH_TOO_LONG'};if(!$T::Sp($hT,'',$true,$sr)){FpBlk 'LAUNCH_FAIL'};FpO $OK}",
+  "function FpAl($c,$o,$m,$wd){$r=$T::Alias($vh,$c,$o,$drv,$q.es,$m,$wd);if(!$r){FpBlk 'PATH_TOO_LONG'};$r}",
+  "function FpEx($p){if(!$T::Sp($ex,$T::QE($p),$false,$sr)){FpBlk 'LAUNCH_FAIL'}}",
+  "if($nt){$wk=0;$la=$env:LOCALAPPDATA;$wt=if($la){\"$la\\Microsoft\\WindowsApps\\wt.exe\"}else{''};$wa=$T::Alias($vh,$ld,$op,$drv,$q.es,258,$true);$sh=$px;if(!$q.ps -and $b['SH']){.([scriptblock]::Create((FpD $b['SH'])));$sh=FpShell $la $px};if(!$q.ps -and $wt -and [IO.File]::Exists($wt) -and $wa -and $wa.Length -le 247){$wr=$T::WT($vh,$ld,$wa,$wt,$sh,$sr,$px);if($wr -eq 'OK'){$wk=1;FpO '===FP_LAUNCH_TERM=WT==='}elseif($wr -ne 'WT_FAIL'){FpBlk $wr}};if(!$wk){$lr=$T::LT($vh,$ld,$sh,$wa,$px);if($lr -ne 'OK'){FpBlk $lr};FpO '===FP_LAUNCH_TERM=PS==='};FpO $OK}",
+  "elseif($q.act -eq 'reveal'){if(!$d){if(!$T::RevParOk($q.lt,$cf,$q.lp,$q.lm,$q.es)){FpBlk 'DIR_ESCAPE'};$hT=FpAl $cf $q.lt 259 $false;if(!$T::Rv($hT,$ex,$sr,$T::Parent($hT))){FpBlk 'LAUNCH_FAIL'}}else{FpEx(FpAl $cf $q.lt 259 $true)};FpO $OK}",
+  "elseif($q.act -eq 'open-containing-folder'){FpEx(FpAl $ld $op 259 $true);FpO $OK}",
+  "elseif($q.act -eq 'open-default'){$hT=FpAl $cf $q.lt 259 $d;if(!$T::Sp($hT,'',$true,$sr)){FpBlk 'LAUNCH_FAIL'};FpO $OK}",
   "else{FpBlk 'UNSUPPORTED_ACTION'}}finally{$T::CloseVerified($vh)};[Threading.Thread]::Sleep(300)",
 ];
 
 const WIN_VERIFIED_LAUNCH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';$OK='===FP_LAUNCH_OK===';",
   "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
-  "function FpO($s){Write-Output $s}",
-  "function FpDec($b){if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''}}",
+  "function FpO($s){Write-Output $s};function FpD($b){if($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))}else{''}}",
   "function FpBlk($c){FpO('===FP_LAUNCH_BLOCKED='+$c+'===');[Threading.Thread]::Sleep(300);exit 0}",
-  "$b=@{};$go=$false;$q=@{act='';ev=[uint32]0;dir=$false;ps=$false;lt='';et='';lp='';ep='';lm='';em='';eg='';es=''};FpO '===FP_LAUNCH_READY===';",
-  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.Length -gt 3 -and $ln[2] -eq '+'){$b[$ln.Substring(0,2)]+=$ln.Substring(3)}elseif($ln.StartsWith('ACT=')){$q.act=$ln.Substring(4)}elseif($ln.StartsWith('EV=')){$q.ev=[uint32]$ln.Substring(3)}elseif($ln -eq 'DIR=1'){$q.dir=$true}elseif($ln -eq 'PS=1'){$q.ps=$true}}",
+  "$b=@{};$go=0;$q=@{act='';ev=[uint32]0;dir=0;ps=0};FpO '===FP_LAUNCH_READY===';",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=1;break}elseif($ln.Length -gt 3 -and $ln[2] -eq '+'){$b[$ln.Substring(0,2)]+=$ln.Substring(3)}elseif($ln.StartsWith('ACT=')){$q.act=$ln.Substring(4)}elseif($ln.StartsWith('EV=')){$q.ev=[uint32]$ln.Substring(3)}elseif($ln -eq 'DIR=1'){$q.dir=1}elseif($ln -eq 'PS=1'){$q.ps=1}}",
   "if(-not $go){FpBlk 'NO_GO'}",
-  "$cs=FpDec $b['CS'];if(!$cs){FpBlk 'NO_CS'};try{Add-Type -TypeDefinition $cs}catch{FpBlk 'COMPILE_FAIL'}",
-  "foreach($k0 in 'lt','et','lp','ep','lm','em','eg','es'){$q[$k0]=FpDec $b[$k0.ToUpper()]}",
+  "$cs=FpD $b['CS'];if(!$cs){FpBlk 'NO_CS'};try{Add-Type -TypeDefinition $cs}catch{FpBlk 'COMPILE_FAIL'}",
+  "foreach($k0 in 'lt','et','lp','ep','lm','em','eg','es'){$q[$k0]=FpD $b[$k0.ToUpper()]}",
   ...WIN_VERIFIED_LAUNCH_EXEC_LINES,
 ].join("\n");
 
@@ -2935,6 +2955,9 @@ export function buildWindowsVerifiedLaunchCommand(
   }
   const lines: string[] = [
     ...encodeStdinChunkLines("CS+", WIN_FP_CSHARP_SOURCE),
+    ...(input.action === "open-native-terminal" && !preferPs
+      ? encodeStdinChunkLines("SH+", WIN_PS_SHELL_RESOLVER_FN)
+      : []),
     `ACT=${input.action}`,
     ...(ev > 0 ? [`EV=${ev}`] : []),
     ...(input.isDirectory ? ["DIR=1"] : []),
@@ -2960,55 +2983,132 @@ export function buildWindowsVerifiedLaunchCommand(
   };
 }
 
+const WIN_SSH_LAUNCH_BODY_LINES = [
+  "function FpBlk($c){Write-Output('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
+  "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
+  "$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($ab)) | ConvertFrom-Json;",
+  "$a = @($raw | ForEach-Object { [string]$_ });",
+  "$sr = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\\Windows' };",
+  "$pf = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\\Program Files' };",
+  "$la = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { '' };",
+  "$ssh = '';",
+  "foreach ($cand in @((Join-Path $sr 'System32\\OpenSSH\\ssh.exe'), (Join-Path $pf 'OpenSSH\\ssh.exe'), (Join-Path $pf 'Git\\usr\\bin\\ssh.exe'))) { if ([IO.File]::Exists($cand)) { $ssh = $cand; break } };",
+  "if (-not $ssh) { FpBlk 'NO_SSH' }",
+  "$wt = if ($la) { Join-Path $la 'Microsoft\\WindowsApps\\wt.exe' } else { '' };",
+  "$launched = $false;",
+  "if (-not $preferPs -and $wt -and [IO.File]::Exists($wt)) {",
+  "  $psFallback = Join-Path $sr 'System32\\WindowsPowerShell\\v1.0\\powershell.exe';",
+  "  $psExe = FpShell $la $psFallback;",
+  "  $sshB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ssh));",
+  "  $inner = 'function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $ab + '''))|ConvertFrom-Json;$a=@($raw|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $sshB64 + '''));$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;$pr=[Diagnostics.Process]::Start($p);if($pr){$pr.WaitForExit();exit $pr.ExitCode}';",
+  "  $innerB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner));",
+  "  $wtArgStr = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $innerB64;",
+  "  if (($wt.Length + $wtArgStr.Length) -ge 31500) {",
+  "    $wtSshArgs = 'new-tab -- ' + (FpWinArg $ssh) + ' ' + (($a | ForEach-Object { FpWinArg $_ }) -join ' ');",
+  "    if (($wt.Length + $wtSshArgs.Length) -lt 31500) { $wtArgStr = $wtSshArgs } else { $wtArgStr = '' }",
+  "  }",
+  "  if ($wtArgStr) {",
+  "    try {",
+  "      $psi = New-Object Diagnostics.ProcessStartInfo;",
+  "      $psi.FileName = $wt; $psi.Arguments = $wtArgStr; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
+  "      $pr = [Diagnostics.Process]::Start($psi);",
+  "      if ($pr) { $ex = $pr.WaitForExit(400); if (-not $ex -or $pr.ExitCode -eq 0) { $launched = $true; Write-Output '===FP_LAUNCH_TERM=WT==='; Write-Output '===FP_LAUNCH_OK===' } }",
+  "    } catch {}",
+  "  }",
+  "}",
+  "if (-not $launched) {",
+  "  $sshArgStr = ($a | ForEach-Object { FpWinArg $_ }) -join ' ';",
+  "  try {",
+  "    $psi = New-Object Diagnostics.ProcessStartInfo;",
+  "    $psi.FileName = $ssh; $psi.Arguments = $sshArgStr; $psi.UseShellExecute = $true; $psi.WorkingDirectory = $sr;",
+  "    $pr = [Diagnostics.Process]::Start($psi);",
+  "    if (-not $pr) { FpBlk 'SPAWN_FAIL' }",
+  "    $ex = $pr.WaitForExit(300);",
+  "    if ($ex -and $pr.ExitCode -ne 0) { FpBlk 'SPAWN_FAIL' }",
+  "    Write-Output '===FP_LAUNCH_TERM=SSH==='; Write-Output '===FP_LAUNCH_OK===';",
+  "  } catch { FpBlk 'SPAWN_FAIL' }",
+  "}",
+  "Start-Sleep -Milliseconds 300",
+];
+
+const WIN_SSH_STDIN_SCRIPT = [
+  "$ErrorActionPreference='Stop';",
+  "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
+  "$ab='';$sf='';$preferPs=$false;$go=$false;Write-Output '===FP_LAUNCH_READY===';",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
+  "if(-not $go){Write-Output '===FP_LAUNCH_BLOCKED=NO_GO===';Start-Sleep -Milliseconds 300;exit 0}",
+  "if(-not $ab){Write-Output '===FP_LAUNCH_BLOCKED=NO_ARGS===';Start-Sleep -Milliseconds 300;exit 0}",
+  "function FpShell($la0,$px0){$px0}",
+  "if($sf){. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($sf))))}",
+  ...WIN_SSH_LAUNCH_BODY_LINES,
+].join("\n");
+
 export function buildWindowsPowerShellLaunchSsh(argv: string[], terminalId?: string): string {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const preferPs = terminalId === "powershell" ? "$true" : "$false";
   return [
-    "$ErrorActionPreference='Stop';$O=[StringComparison]5;",
-    "function FpBlk($c){Write-Output('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
-    "function FpC($x){if([string]::IsNullOrWhiteSpace($x)){return ''};$p=$x.Replace('/','\\').TrimEnd('\\');if(!$p -or $p -match '^\\\\\\\\[.?]\\\\|^\\\\\\?\\?\\\\'){return ''};$u=$p.StartsWith('\\\\');$b=if($u){$p.Substring(2)}else{$p};$b=$b -replace '\\\\+','\\';$r=if($u){'\\\\'+$b}else{$b};if(($r+'\\') -match '\\\\\\.\\.?\\\\'){return ''};$r}",
-    "function FpI($r,$c){$r -and $c -and ($c.Equals($r,$O) -or $c.StartsWith($r+'\\',$O))}",
-    "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
-    "function FpShell($la0,$px0){$pf0=if($env:ProgramFiles){$env:ProgramFiles}else{'C:\\Program Files'};$pf86=${env:ProgramFiles(x86)};$laApps=if($la0){\"$la0\\Microsoft\\WindowsApps\"}else{''};$trRoots=@($sr,$pf0,$pf86,$laApps)|?{$_};function FpTrP($cand0){if(!$cand0){return $false};$cc0=FpC $cand0;if(!$cc0){return $false};foreach($trR in $trRoots){$rc0=FpC $trR;if($rc0 -and (FpI $rc0 $cc0)){return [IO.File]::Exists($cc0)}};$false};$shCands=[Collections.Generic.List[string]]::new();foreach($cFile in @(\"$pf0\\PowerShell\\7\\pwsh.exe\",\"$pf0\\PowerShell\\7-preview\\pwsh.exe\",\"$laApps\\pwsh.exe\",\"$laApps\\pwsh-preview.exe\",\"$pf86\\PowerShell\\7\\pwsh.exe\",\"$pf86\\PowerShell\\7-preview\\pwsh.exe\")){if($cFile -and (FpTrP $cFile) -and !$shCands.Contains($cFile)){[void]$shCands.Add($cFile)}};try{$psDir=\"$pf0\\PowerShell\";if([IO.Directory]::Exists($psDir)){foreach($sd0 in [IO.Directory]::GetDirectories($psDir)){$pe0=\"$sd0\\pwsh.exe\";if((FpTrP $pe0) -and !$shCands.Contains($pe0)){[void]$shCands.Add($pe0)}}}}catch{};$prefPrev=$false;if($la0){foreach($sf0 in @(\"$la0\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Packages\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\\LocalState\\settings.json\",\"$la0\\Microsoft\\Windows Terminal\\settings.json\")){if(![IO.File]::Exists($sf0)){continue};try{$raw0=[IO.File]::ReadAllText($sf0);$cfg0=$null;try{$cfg0=$raw0|ConvertFrom-Json}catch{$cfg0=($raw0 -replace '(?m)^\\s*//.*$','')|ConvertFrom-Json};$dp0=[string]$cfg0.defaultProfile;if($dp0 -and $cfg0.profiles -and $cfg0.profiles.list){foreach($wtPr in @($cfg0.profiles.list)){if(([string]$wtPr.guid).Equals($dp0,$O)){if($dp0.Equals('{61c54bbd-c2c6-5271-96e7-009a87ff44bf}',$O)){return $px0};$cl0=([string]$wtPr.commandline).Trim();if($cl0){$exe0=if($cl0 -match '^\"([^\"]+)\"'){$Matches[1]}elseif($cl0 -match '(?i)^(.+?\\.exe)(?:\\s|$)'){$Matches[1]}else{$cl0.Split(' ')[0]};$exe0=([Environment]::ExpandEnvironmentVariables($exe0)).Replace('/','\\');if($exe0 -match '(?i)(^|\\\\)powershell\\.exe$' -and (!$exe0.Contains('\\') -or (FpTrP $exe0))){return $px0};if($exe0 -match '(?i)\\\\pwsh(-preview)?\\.exe$' -and (FpTrP $exe0)){return $exe0}};if($dp0.Equals('{a3a2e83a-884a-5379-baa8-16f193a13b21}',$O) -or ([string]$wtPr.name) -match '(?i)preview'){$prefPrev=$true};break}}};break}catch{}}};if($prefPrev){foreach($cFile in $shCands){if($cFile -match '(?i)(7-preview|pwsh-preview)'){return $cFile}}};$bestSh='';$bestV=[Version]'0.0.0.0';foreach($cFile in $shCands){$cVer=[Version]'0.0.0.0';try{$fvi=[Diagnostics.FileVersionInfo]::GetVersionInfo($cFile);$cVer=[Version]::new([Math]::Max(0,$fvi.FileMajorPart),[Math]::Max(0,$fvi.FileMinorPart),[Math]::Max(0,$fvi.FileBuildPart),[Math]::Max(0,$fvi.FilePrivatePart))}catch{};if(!$bestSh -or $cVer -gt $bestV){$bestSh=$cFile;$bestV=$cVer}};if($bestSh){$bestSh}else{$px0}}",
-    `$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${argsJsonB64}')) | ConvertFrom-Json;`,
-    "$a = @($raw | ForEach-Object { [string]$_ });",
-    "$sr = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\\Windows' };",
-    "$pf = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\\Program Files' };",
-    "$la = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { '' };",
-    "$ssh = '';",
-    "foreach ($cand in @((Join-Path $sr 'System32\\OpenSSH\\ssh.exe'), (Join-Path $pf 'OpenSSH\\ssh.exe'), (Join-Path $pf 'Git\\usr\\bin\\ssh.exe'))) { if ([IO.File]::Exists($cand)) { $ssh = $cand; break } };",
-    "if (-not $ssh) { FpBlk 'NO_SSH' }",
+    "$ErrorActionPreference='Stop';",
+    WIN_PS_SHELL_RESOLVER_FN,
+    `$ab = '${argsJsonB64}';`,
     `$preferPs = ${preferPs};`,
-    "$wt = if ($la) { Join-Path $la 'Microsoft\\WindowsApps\\wt.exe' } else { '' };",
-    "$launched = $false;",
-    "if (-not $preferPs -and $wt -and [IO.File]::Exists($wt)) {",
-    "  $psFallback = Join-Path $sr 'System32\\WindowsPowerShell\\v1.0\\powershell.exe';",
-    "  $psExe = FpShell $la $psFallback;",
-    "  $sshB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ssh));",
-    `  $inner = 'function FpA([string]$s){if($s.Length -eq 0){return ''""''};if($s -notmatch ''[\\s"]''){return $s};''"''+(($s -replace ''(\\\\*)"'',''$1$1\\"'') -replace ''(\\\\*)$'',''$1$1'')+''"''};$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''${argsJsonB64}''))|ConvertFrom-Json;$a=@($raw|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $sshB64 + '''));$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;$pr=[Diagnostics.Process]::Start($p);if($pr){$pr.WaitForExit();exit $pr.ExitCode}';`,
-    "  $innerB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner));",
-    "  $wtArgStr = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $innerB64;",
-    "  try {",
-    "    $psi = New-Object Diagnostics.ProcessStartInfo;",
-    "    $psi.FileName = $wt; $psi.Arguments = $wtArgStr; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
-    "    $pr = [Diagnostics.Process]::Start($psi);",
-    "    if ($pr) { $ex = $pr.WaitForExit(400); if (-not $ex -or $pr.ExitCode -eq 0) { $launched = $true; Write-Output '===FP_LAUNCH_TERM=WT==='; Write-Output '===FP_LAUNCH_OK===' } }",
-    "  } catch {}",
-    "}",
-    "if (-not $launched) {",
-    "  $sshArgStr = ($a | ForEach-Object { FpWinArg $_ }) -join ' ';",
-    "  try {",
-    "    $psi = New-Object Diagnostics.ProcessStartInfo;",
-    "    $psi.FileName = $ssh; $psi.Arguments = $sshArgStr; $psi.UseShellExecute = $true; $psi.WorkingDirectory = $sr;",
-    "    $pr = [Diagnostics.Process]::Start($psi);",
-    "    if (-not $pr) { FpBlk 'SPAWN_FAIL' }",
-    "    $ex = $pr.WaitForExit(300);",
-    "    if ($ex -and $pr.ExitCode -ne 0) { FpBlk 'SPAWN_FAIL' }",
-    "    Write-Output '===FP_LAUNCH_TERM=SSH==='; Write-Output '===FP_LAUNCH_OK===';",
-    "  } catch { FpBlk 'SPAWN_FAIL' }",
-    "}",
-    "Start-Sleep -Milliseconds 300",
+    ...WIN_SSH_LAUNCH_BODY_LINES,
   ].join("\n");
+}
+
+export interface WindowsSshLaunchCommand {
+  mode: "direct" | "stdin";
+  command: string;
+  args: string[];
+  script: string;
+  cmdLength: number;
+  stdinInput: string;
+}
+
+export function buildWindowsSshLaunchCommand(
+  argv: string[],
+  terminalId?: string,
+  maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
+): WindowsSshLaunchCommand {
+  const directScript = buildWindowsPowerShellLaunchSsh(argv, terminalId);
+  const directEncoded = encodePowerShellEncodedCommand(directScript);
+  const directCmdLength = WIN_PS_CMD_OVERHEAD + directEncoded.length;
+  if (maxCmdChars <= 0 || directCmdLength <= maxCmdChars) {
+    return {
+      mode: "direct",
+      command: WIN_PS_EXE,
+      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", directEncoded],
+      script: directScript,
+      cmdLength: directCmdLength,
+      stdinInput: "",
+    };
+  }
+  const stdinEncoded = encodePowerShellEncodedCommand(WIN_SSH_STDIN_SCRIPT);
+  const stdinCmdLength = WIN_PS_CMD_OVERHEAD + stdinEncoded.length;
+  if (maxCmdChars > 0 && stdinCmdLength > maxCmdChars) {
+    throw new Error(`Windows SSH stdin launch command length ${stdinCmdLength} exceeds budget ${maxCmdChars}`);
+  }
+  const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
+  const lines: string[] = [];
+  for (let i = 0; i < argsJsonB64.length; i += 180) {
+    lines.push(`A+${argsJsonB64.slice(i, i + 180)}`);
+  }
+  if (terminalId !== "powershell") {
+    const shellFnB64 = encodeUtf8Base64(WIN_PS_SHELL_RESOLVER_FN);
+    for (let i = 0; i < shellFnB64.length; i += 180) {
+      lines.push(`S+${shellFnB64.slice(i, i + 180)}`);
+    }
+  } else {
+    lines.push("PS=1");
+  }
+  lines.push("GO");
+  return {
+    mode: "stdin",
+    command: WIN_PS_EXE,
+    args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", stdinEncoded],
+    script: WIN_SSH_STDIN_SCRIPT,
+    cmdLength: stdinCmdLength,
+    stdinInput: `${lines.join("\n")}\n`,
+  };
 }
 
 const MAC_SSH_TERM_SCRIPT = [
@@ -3368,19 +3468,19 @@ async function runVerifiedLaunchTerminal(
 ): Promise<
   | { status: "ok"; launchedTerm?: string }
   | { status: "pending" }
-  | { status: "unauthorized" | "unsupported" | "blocked"; reason: string }
+  | { status: "unauthorized" | "unsupported" | "timeout" | "blocked"; reason: string }
 > {
   const deadline = Date.now() + VERIFIED_LAUNCH_TIMEOUT_MS;
   if (authorize) {
     const rem0 = deadline - Date.now();
-    if (rem0 <= 0) return { status: "blocked", reason: "Timed out before starting verified desktop launcher" };
+    if (rem0 <= 0) return { status: "timeout", reason: "Timed out before starting verified desktop launcher" };
     const auth0 = await withTimeout(authorize().catch(() => false), rem0, "timeout" as const);
-    if (auth0 === "timeout") return { status: "blocked", reason: "Timed out checking authorization before launch" };
+    if (auth0 === "timeout") return { status: "timeout", reason: "Timed out checking authorization before launch" };
     if (!auth0) return { status: "unauthorized", reason: "Desktop host authorization is no longer valid" };
   }
   const createRem = deadline - Date.now();
   if (createRem <= 0) {
-    return { status: "blocked", reason: "Timed out before starting verified desktop launcher" };
+    return { status: "timeout", reason: "Timed out before starting verified desktop launcher" };
   }
   const handle = await createBoundedTerminal(
     api,
@@ -3395,14 +3495,14 @@ async function runVerifiedLaunchTerminal(
     createRem,
   );
   if (!handle) {
-    return { status: "blocked", reason: "Failed to start verified desktop launcher on desktop host" };
+    return { status: "unsupported", reason: "Failed to start verified desktop launcher on desktop host" };
   }
   try {
     let stdinSent = !stdinInput;
     const sender = stdinInput ? resolveTerminalSender(handle) : null;
     if (stdinInput && !sender) {
       return {
-        status: "blocked",
+        status: "unsupported",
         reason: "Desktop terminal does not support stdin input required for verified desktop launch",
       };
     }
@@ -3435,6 +3535,8 @@ async function runVerifiedLaunchTerminal(
             code === "COMPILE_FAIL" ||
             code === "NO_CS" ||
             code === "NO_FS" ||
+            code === "NO_GO" ||
+            code === "NO_ARGS" ||
             code === "HANDOFF_UNCONFIRMED" ||
             code === "LAUNCH_PENDING" ||
             code === "PORTAL_TIMEOUT" ||
@@ -3472,10 +3574,10 @@ async function runVerifiedLaunchTerminal(
             return { status: "unauthorized", reason: "Desktop host authorization revoked before launch dispatch" };
           }
           if (writeStatus === "timeout") {
-            return { status: "blocked", reason: "Timed out sending verified launch parameters to desktop host" };
+            return { status: "timeout", reason: "Timed out sending verified launch parameters to desktop host" };
           }
           if (writeStatus === "failed") {
-            return { status: "blocked", reason: "Failed writing verified launch parameters to desktop host terminal" };
+            return { status: "unsupported", reason: "Failed writing verified launch parameters to desktop host terminal" };
           }
           stdinSent = true;
           unchangedPolls = 0;
@@ -3495,7 +3597,7 @@ async function runVerifiedLaunchTerminal(
       const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
       await delayMs(Math.min(stepDelay, afterWait));
     }
-    return { status: "blocked", reason: "Timed out waiting for daemon-side verified launch confirmation" };
+    return { status: "timeout", reason: "Timed out waiting for daemon-side verified launch confirmation" };
   } finally {
     await withTimeout(handle.kill().catch(() => undefined), PROBE_KILL_TIMEOUT_MS, undefined);
   }
@@ -3593,7 +3695,7 @@ async function spawnOnLocalDaemon(
 ): Promise<
   | { status: "launched"; targetLabel: string; detail: string }
   | { status: "pending"; targetLabel: string; detail: string }
-  | { status: "unauthorized" | "unsupported" | "blocked"; reason: string }
+  | { status: "unauthorized" | "unsupported" | "timeout" | "blocked"; reason: string }
 > {
   if (spec.action === "open-ssh-terminal" && spec.sshTarget) {
     const built = buildSshArgvClient({
@@ -3633,14 +3735,14 @@ async function spawnOnLocalDaemon(
     }
 
     if (state.os === "win32") {
-      const encoded = encodePowerShellEncodedCommand(buildWindowsPowerShellLaunchSsh(built.argv, spec.terminalId));
+      const sshCmd = buildWindowsSshLaunchCommand(built.argv, spec.terminalId);
       const runRes = await runVerifiedLaunchTerminal(
         api,
         state,
         "FilePort SSH",
-        WIN_PS_EXE,
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        undefined,
+        sshCmd.command,
+        sshCmd.args,
+        sshCmd.stdinInput || undefined,
         spec.authorize,
       );
       if (runRes.status !== "ok") {
@@ -5133,7 +5235,7 @@ function createZeroInstallBridge(
         if (launched.status === "unauthorized") {
           return unavailableGui();
         }
-        if (launched.status === "unsupported") {
+        if (launched.status === "unsupported" || launched.status === "timeout") {
           return {
             status: "unavailable",
             effectiveAction: null,

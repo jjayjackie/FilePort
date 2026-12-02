@@ -172,6 +172,41 @@ export function encodeBase64(bytes: Uint8Array): string {
   return chunks.join("");
 }
 
+/** Encodes a JavaScript string to UTF-8 bytes without requiring DOM TextEncoder or Node Buffer. */
+export function encodeUtf8Bytes(value: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    let cp = value.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < value.length) {
+      const low = value.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (cp <= 0x7f) {
+      bytes.push(cp);
+    } else if (cp <= 0x7ff) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp <= 0xffff) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+/** Encodes a string as UTF-8 canonical RFC 4648 base64 without DOM or Node dependencies. */
+export function encodeUtf8Base64(value: string): string {
+  return encodeBase64(encodeUtf8Bytes(value));
+}
+
 /**
  * Decodes canonical RFC 4648 base64 strictly: rejects whitespace, non-canonical trailing bits,
  * invalid padding, or oversized strings.

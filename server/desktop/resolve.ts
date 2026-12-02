@@ -794,6 +794,79 @@ export class DesktopActionResolver {
       });
     }
 
+    const issueFallbackSshTerminal = (
+      sshHost: string,
+      sshUser: string | null,
+      sshPort: number | null,
+    ): DesktopResolveResponse => {
+      const remoteDir =
+        input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
+          ? input.remoteParentDir
+          : remotePath;
+      const shellFlavor: RemoteShellFlavor =
+        input.remoteShellFlavor ?? (input.remoteFlavor === "posix" ? "posix" : "unknown");
+      const { displayPreview } = buildSshArgv({
+        host: sshHost,
+        user: sshUser,
+        port: sshPort,
+        remoteDir,
+        remoteFlavor: input.remoteFlavor,
+        remoteShellFlavor: shellFlavor,
+      });
+      const issued = this.createToken({
+        deviceId,
+        effectiveAction: "open-ssh-terminal",
+        mode: "remote_handoff",
+        localSession: null,
+        localTargetCap: null,
+        mappingId: null,
+        mappingRevision: null,
+        expectedMountId: null,
+        expectedLiveInstanceId: null,
+        expectedLocalDev: null,
+        containmentRoots: [],
+        localMountpoint: null,
+        localPath: null,
+        remoteUri: null,
+        verifiedEntryKind: "directory",
+        sshTarget: {
+          host: sshHost,
+          user: sshUser,
+          port: sshPort,
+          remoteDir,
+          remoteFlavor: input.remoteFlavor,
+          remoteShellFlavor: shellFlavor,
+        },
+      });
+      return {
+        status: "matched",
+        requestedAction: input.action,
+        effectiveAction: "open-ssh-terminal",
+        resolvedLocalPath: null,
+        sshCommandPreview: displayPreview,
+        actionToken: issued.token,
+        expiresAt: issued.expiresAt,
+        reason: null,
+        candidates: [],
+        availableTerminals,
+      };
+    };
+
+    // Fast path for open-ssh-terminal when no saved mapping matched and sshTargetHint already provides
+    // a complete explicit endpoint (host + user + port): skip unrelated OS mount discovery (e.g. slow Windows SMB probe)!
+    if (
+      input.action === "open-ssh-terminal" &&
+      parsedHint?.host &&
+      isSafeSshHost(parsedHint.host) &&
+      parsedHint.user?.trim() &&
+      typeof parsedHint.port === "number" &&
+      Number.isInteger(parsedHint.port) &&
+      parsedHint.port >= 1 &&
+      parsedHint.port <= 65535
+    ) {
+      return issueFallbackSshTerminal(parsedHint.host, parsedHint.user.trim(), parsedHint.port);
+    }
+
     // Case 3: Zero-config automatic mount discovery + ~/.ssh/config alias & home-prefix matching!
     const case3Snap = await ensureFreshSnapshot();
     const mounts = case3Snap.mounts;
@@ -832,59 +905,7 @@ export class DesktopActionResolver {
           sshAliases,
           compatibleMounts,
         });
-        const sshUser = fallbackEndpoint.user;
-        const sshPort = fallbackEndpoint.port;
-        const remoteDir =
-          input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
-            ? input.remoteParentDir
-            : remotePath;
-        const shellFlavor: RemoteShellFlavor =
-          input.remoteShellFlavor ?? (input.remoteFlavor === "posix" ? "posix" : "unknown");
-        const { displayPreview } = buildSshArgv({
-          host: sshHost,
-          user: sshUser,
-          port: sshPort,
-          remoteDir,
-          remoteFlavor: input.remoteFlavor,
-          remoteShellFlavor: shellFlavor,
-        });
-        const issued = this.createToken({
-          deviceId,
-          effectiveAction: "open-ssh-terminal",
-          mode: "remote_handoff",
-          localSession: null,
-          localTargetCap: null,
-          mappingId: null,
-          mappingRevision: null,
-          expectedMountId: null,
-          expectedLiveInstanceId: null,
-          expectedLocalDev: null,
-          containmentRoots: [],
-          localMountpoint: null,
-          localPath: null,
-          remoteUri: null,
-          verifiedEntryKind: "directory",
-          sshTarget: {
-            host: sshHost,
-            user: sshUser,
-            port: sshPort,
-            remoteDir,
-            remoteFlavor: input.remoteFlavor,
-            remoteShellFlavor: shellFlavor,
-          },
-        });
-        return {
-          status: "matched",
-          requestedAction: input.action,
-          effectiveAction: "open-ssh-terminal",
-          resolvedLocalPath: null,
-          sshCommandPreview: displayPreview,
-          actionToken: issued.token,
-          expiresAt: issued.expiresAt,
-          reason: null,
-          candidates: [],
-          availableTerminals,
-        };
+        return issueFallbackSshTerminal(sshHost, fallbackEndpoint.user, fallbackEndpoint.port);
       }
     }
 

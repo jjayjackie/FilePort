@@ -141,15 +141,25 @@ export async function verifySingleWindowsMountLive(
     }
     return null;
   };
+  const stripWinExtendedPrefix = (p: string) => {
+    const trimmed = p.trim();
+    if (/^\\\\\?\\UNC\\/i.test(trimmed)) return `\\\\${trimmed.slice(8)}`;
+    if (trimmed.startsWith("\\\\?\\")) return trimmed.slice(4);
+    return trimmed;
+  };
   const checkNestedMountVolLines = (
     mvLines: readonly string[],
     baseRoot: string,
     pathsToCheck: readonly string[],
   ): { ok: boolean; reason: string | null } => {
-    const baseLen = normalizeWinSlash(baseRoot).length;
+    const normBase = normalizeWinSlash(stripWinExtendedPrefix(baseRoot));
+    const baseLen = normBase.length;
+    const baseIsUnc = normBase.startsWith("\\\\");
     for (const rawLine of mvLines) {
-      const mt = rawLine.trim();
-      if (/^[A-Za-z]:\\/.test(mt)) {
+      const mt = stripWinExtendedPrefix(rawLine);
+      const isDrive = /^[A-Za-z]:\\/.test(mt);
+      const isUnc = /^\\\\[^\\]+\\[^\\]+/.test(mt);
+      if ((baseIsUnc && isUnc) || (!baseIsUnc && isDrive)) {
         const mc = normalizeWinSlash(mt);
         if (mc.length > baseLen && pathsToCheck.some((p) => isWinWithin(mc, p))) {
           return { ok: false, reason: `Target path is shadowed by nested Windows volume mount (${mt})` };
@@ -158,6 +168,7 @@ export async function verifySingleWindowsMountLive(
     }
     return { ok: true, reason: null };
   };
+  const psExe = join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const runStandaloneMountVol = async (
     baseRoot: string,
     pathsToCheck: readonly string[],
@@ -172,10 +183,70 @@ export async function verifySingleWindowsMountLive(
     })
       .then((res) => res.stdout)
       .catch(() => null);
-    if (mvOut === null) {
+    if (mvOut !== null) {
+      return checkNestedMountVolLines(mvOut.split(/\r?\n/), baseRoot, pathsToCheck);
+    }
+    // Non-admin fallback when `mountvol.exe` returns Access Denied: query targeted unprivileged `GetVolumePathNameW`.
+    const cleanCheckPaths = pathsToCheck
+      .map((p) => p.replaceAll("/", "\\").trim())
+      .filter((p) => p.length > 0);
+    if (cleanCheckPaths.length === 0) return { ok: true, reason: null };
+    const b64Paths = Buffer.from(JSON.stringify(cleanCheckPaths), "utf8").toString("base64");
+    const gvpPs =
+      "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
+      "$ok=$false;$vols=@();" +
+      "try{" +
+      "$da=[Runtime.InteropServices.DllImportAttribute];" +
+      "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpGvp',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpK32',0x100181);" +
+      "$fn=$tb.DefineMethod('GetVolumePathNameW',0x2016,[bool],[type[]]@([string],[Text.StringBuilder],[uint32]));" +
+      "$fn.SetImplementationFlags(128);" +
+      "$fn.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($da.GetConstructor([type[]]@([string])),[object[]]@('kernel32'),[Reflection.FieldInfo[]]@($da.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
+      "$kt=$tb.CreateType();" +
+      `$cps=@([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Paths}'))|ConvertFrom-Json);` +
+      "$allOk=($cps.Count -gt 0);" +
+      "foreach($cp in $cps){$vsb=[Text.StringBuilder]::new(1024);if($cp -and $kt::GetVolumePathNameW(([string]$cp).Replace('/','\\'),$vsb,1024)){$vp=$vsb.ToString().Trim();if($vp){$vols+=$vp}else{$allOk=$false}}else{$allOk=$false}};" +
+      "$ok=$allOk" +
+      "}catch{$ok=$false};" +
+      "@{Ok=$ok;Volumes=$vols} | ConvertTo-Json -Compress";
+    const gvpOut = await execRunner(psExe, ["-NoProfile", "-NonInteractive", "-Command", gvpPs], {
+      cwd: sysRoot,
+      timeout: 3000,
+      maxBuffer: 64 * 1024,
+      windowsHide: true,
+    })
+      .then((res) => res.stdout)
+      .catch(() => "");
+    let parsedOk = false;
+    let volumes: string[] = [];
+    const trimmed = gvpOut.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed) as { Ok?: unknown; Volumes?: unknown };
+        if (obj && obj.Ok === true) {
+          parsedOk = true;
+          if (Array.isArray(obj.Volumes)) {
+            volumes = obj.Volumes.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+          } else if (typeof obj.Volumes === "string" && obj.Volumes.trim()) {
+            volumes = [obj.Volumes];
+          }
+        }
+      } catch {
+        parsedOk = false;
+      }
+    }
+    if (!parsedOk || volumes.length === 0) {
       return { ok: false, reason: "Windows mountvol.exe topology check failed before launch" };
     }
-    return checkNestedMountVolLines(mvOut.split(/\r?\n/), baseRoot, pathsToCheck);
+    const normBase = normalizeWinSlash(stripWinExtendedPrefix(baseRoot));
+    if (normBase.startsWith("\\\\")) {
+      for (const vol of volumes) {
+        const cleanVol = normalizeWinSlash(stripWinExtendedPrefix(vol));
+        if (!isWinWithin(normBase, cleanVol)) {
+          return { ok: false, reason: `Windows UNC volume root (${vol}) does not match expected share` };
+        }
+      }
+    }
+    return checkNestedMountVolLines(volumes, baseRoot, pathsToCheck);
   };
 
   const driveMatch = /^([a-zA-Z]):(?:\\|$)/.exec(mp);
@@ -205,7 +276,6 @@ export async function verifySingleWindowsMountLive(
   const driveLetter = driveMatch[1].toUpperCase();
   const driveColon = `${driveLetter}:`;
   const driveRoot = `${driveColon}\\`;
-  const psExe = join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const needsMountVol = Boolean(localTargetPath || originalDrivePath);
 
   const b64CheckPaths = needsMountVol
@@ -227,7 +297,7 @@ export async function verifySingleWindowsMountLive(
     "$r=$null;$c=-1;$nu=$null;$nt=$null;" +
     "try{" +
     "$da=[Runtime.InteropServices.DllImportAttribute];" +
-    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpWNet',1).DefineDynamicModule('M').DefineType('FpMpr',0x100181);" +
+    "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpWNet',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpMpr',0x100181);" +
     "$m=$tb.DefineMethod('WNetGetConnectionW',0x2016,[uint32],[type[]]@([string],[Text.StringBuilder],[uint32].MakeByRefType()));" +
     "$m.SetImplementationFlags(128);" +
     "$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($da.GetConstructor([type[]]@([string])),[object[]]@('mpr'),[Reflection.FieldInfo[]]@($da.GetField('CharSet')),[object[]]@([Runtime.InteropServices.CharSet]3)));" +
@@ -245,7 +315,7 @@ export async function verifySingleWindowsMountLive(
     `if(-not $r){$d=Get-PSDrive -Name '${driveLetter}' -PSProvider FileSystem -ErrorAction SilentlyContinue;if($d -and $d.DisplayRoot){$r=[string]$d.DisplayRoot}}` +
     "};" +
     (needsMountVol
-      ? `$mvOk=$false;$mvLines=@();try{$global:LASTEXITCODE=0;$rawMv=& "$sr\\System32\\mountvol.exe" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvOk=$true;$mvLines=@($rawMv|ForEach-Object{[string]$_}|Where-Object{$_.Trim() -match '^[A-Za-z]:\\\\'})}}catch{};if(-not $mvOk -and $nt){try{$cps=@([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64CheckPaths}'))|ConvertFrom-Json);foreach($cp in $cps){$vsb=[Text.StringBuilder]::new(1024);if($cp -and $nt::GetVolumePathNameW(([string]$cp).Replace('/','\\'),$vsb,1024)){$vp=$vsb.ToString().Trim();if($vp -match '^[A-Za-z]:\\\\'){$mvLines+=$vp}}};$mvOk=$true}catch{}};`
+      ? `$mvOk=$false;$mvLines=@();try{$global:LASTEXITCODE=0;$rawMv=& "$sr\\System32\\mountvol.exe" 2>$null;if($? -and $LASTEXITCODE -eq 0){$mvOk=$true;$mvLines=@($rawMv|ForEach-Object{[string]$_}|Where-Object{$_.Trim() -match '^[A-Za-z]:\\\\'})}}catch{};if(-not $mvOk -and $nt){try{$cps=@([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64CheckPaths}'))|ConvertFrom-Json);$gvpOk=($cps.Count -gt 0);foreach($cp in $cps){$vsb=[Text.StringBuilder]::new(1024);if($cp -and $nt::GetVolumePathNameW(([string]$cp).Replace('/','\\'),$vsb,1024)){$vp=$vsb.ToString().Trim();if($vp -match '^[A-Za-z]:\\\\' -or $vp -match '^\\\\\\\\'){$mvLines+=$vp}else{$gvpOk=$false}}else{$gvpOk=$false}};$mvOk=$gvpOk}catch{$mvOk=$false}};`
       : "$mvOk=$true;$mvLines=@();") +
     `@{LocalPath='${driveColon}';RemotePath=$r;WNetCode=$c;NetUse=$nu;MountVolOk=$mvOk;MountVol=$mvLines} | ConvertTo-Json -Compress`;
 
@@ -440,6 +510,12 @@ export async function verifySingleWindowsMountLive(
       const mvCheck = checkNestedMountVolLines(psMountVolLines ?? [], driveRoot, drivePathsForMountVol);
       if (!mvCheck.ok) {
         return { live: false, reason: mvCheck.reason };
+      }
+      if (localTargetPath && localTargetPath.replaceAll("/", "\\").startsWith("\\\\")) {
+        const uncMvCheck = checkNestedMountVolLines(psMountVolLines ?? [], liveRemote, [localTargetPath]);
+        if (!uncMvCheck.ok) {
+          return { live: false, reason: uncMvCheck.reason };
+        }
       }
     } else {
       const mvCheck = await runStandaloneMountVol(driveRoot, drivePathsForMountVol);

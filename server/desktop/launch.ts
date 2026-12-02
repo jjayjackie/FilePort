@@ -290,22 +290,30 @@ let cachedDefaultTerminals: { platform: NodeJS.Platform; terminals: string[]; at
 
 async function defaultResolveExecutablePath(executable: string, forbiddenDir?: string): Promise<string | null> {
   const now = Date.now();
+  const flavor = process.platform === "win32" ? "win32" : "linux";
   const cacheKey = `${process.platform}:${executable}`;
   const cached = defaultExecPathCache.get(cacheKey);
   if (cached && now - cached.atMs < EXEC_CACHE_TTL_MS) {
     if (!cached.resolved) return null;
-    if (!forbiddenDir || !isPathWithin(forbiddenDir, cached.resolved, process.platform === "win32" ? "win32" : "linux")) {
+    if (!forbiddenDir || !isPathWithin(forbiddenDir, cached.resolved, flavor)) {
       return cached.resolved;
     }
+    return process.platform === "win32"
+      ? resolveTrustedWindowsExecutable(executable, forbiddenDir)
+      : resolveTrustedPosixExecutable(executable, forbiddenDir);
   }
-  const resolved =
+  const unfiltered =
     process.platform === "win32"
-      ? await resolveTrustedWindowsExecutable(executable, forbiddenDir)
-      : await resolveTrustedPosixExecutable(executable, forbiddenDir);
-  if (!forbiddenDir) {
-    defaultExecPathCache.set(cacheKey, { resolved, atMs: now });
+      ? await resolveTrustedWindowsExecutable(executable)
+      : await resolveTrustedPosixExecutable(executable);
+  defaultExecPathCache.set(cacheKey, { resolved: unfiltered, atMs: now });
+  if (!unfiltered) return null;
+  if (!forbiddenDir || !isPathWithin(forbiddenDir, unfiltered, flavor)) {
+    return unfiltered;
   }
-  return resolved;
+  return process.platform === "win32"
+    ? resolveTrustedWindowsExecutable(executable, forbiddenDir)
+    : resolveTrustedPosixExecutable(executable, forbiddenDir);
 }
 
 async function defaultIsExecutableAvailable(executable: string): Promise<boolean> {
@@ -1394,23 +1402,33 @@ export function parseWindowsTerminalDefaultShellPref(
   const record = parsed as Record<string, unknown>;
   const defaultProfile = typeof record.defaultProfile === "string" ? record.defaultProfile.trim() : "";
   if (!defaultProfile) return { kind: "prefer_pwsh" };
-  if (defaultProfile.toLowerCase() === "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}") {
-    return { kind: "legacy_powershell" };
-  }
-  const profilesObj = record.profiles && typeof record.profiles === "object"
-    ? (record.profiles as Record<string, unknown>)
-    : null;
+  const dpLower = defaultProfile.toLowerCase();
+  const LEGACY_PS_GUID = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}";
+  const PWSH_PREVIEW_GUID = "{a3a2e83a-884a-5379-baa8-16f193a13b21}";
+
+  const profilesObj =
+    record.profiles && typeof record.profiles === "object"
+      ? (record.profiles as Record<string, unknown>)
+      : null;
   const list = Array.isArray(profilesObj?.list) ? profilesObj.list : [];
+  let matchedProf: Record<string, unknown> | null = null;
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const prof = item as Record<string, unknown>;
     const guid = typeof prof.guid === "string" ? prof.guid.trim() : "";
-    if (!guid || guid.toLowerCase() !== defaultProfile.toLowerCase()) continue;
-    const rawCmd = typeof prof.commandline === "string"
-      ? prof.commandline.trim()
-      : typeof prof.commandLine === "string"
-        ? prof.commandLine.trim()
-        : "";
+    const name = typeof prof.name === "string" ? prof.name.trim() : "";
+    if ((guid && guid.toLowerCase() === dpLower) || (name && name.toLowerCase() === dpLower)) {
+      matchedProf = prof;
+      break;
+    }
+  }
+  if (matchedProf) {
+    const rawCmd =
+      typeof matchedProf.commandline === "string"
+        ? matchedProf.commandline.trim()
+        : typeof matchedProf.commandLine === "string"
+          ? matchedProf.commandLine.trim()
+          : "";
     if (rawCmd) {
       let exe = "";
       const quoted = /^"([^"]+)"/.exec(rawCmd);
@@ -1430,14 +1448,21 @@ export function parseWindowsTerminalDefaultShellPref(
         return { kind: "explicit_pwsh", executable: exe };
       }
     }
-    const name = typeof prof.name === "string" ? prof.name : "";
-    if (
-      defaultProfile.toLowerCase() === "{a3a2e83a-884a-5379-baa8-16f193a13b21}" ||
-      /preview/i.test(name)
-    ) {
+    const guid = typeof matchedProf.guid === "string" ? matchedProf.guid.trim().toLowerCase() : "";
+    const name = typeof matchedProf.name === "string" ? matchedProf.name.trim() : "";
+    if (guid === LEGACY_PS_GUID || name.toLowerCase() === "windows powershell") {
+      return { kind: "legacy_powershell" };
+    }
+    if (guid === PWSH_PREVIEW_GUID || /preview/i.test(name)) {
       return { kind: "prefer_pwsh_preview" };
     }
-    break;
+    return { kind: "prefer_pwsh" };
+  }
+  if (dpLower === LEGACY_PS_GUID || dpLower === "windows powershell") {
+    return { kind: "legacy_powershell" };
+  }
+  if (dpLower === PWSH_PREVIEW_GUID || dpLower === "powershell preview") {
+    return { kind: "prefer_pwsh_preview" };
   }
   return { kind: "prefer_pwsh" };
 }

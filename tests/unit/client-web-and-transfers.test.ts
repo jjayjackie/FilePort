@@ -10967,14 +10967,74 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     actions.buildIntegratedTerminalCdCommand("/Users/alice/my dir/o'neil", "/Users/alice/repo", "posix"),
     "cd -- '/Users/alice/my dir/o'\\''neil'\r",
   );
+  const winCdParent = actions.buildIntegratedTerminalCdCommand("C:\\Work\\Parent", "C:\\Work\\App", "win32");
   assert.equal(
-    actions.buildIntegratedTerminalCdCommand("C:\\Work\\Parent", "C:\\Work\\App", "win32"),
-    'cd "C:\\Work\\Parent"\r',
+    winCdParent,
+    `Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from("C:\\Work\\Parent", "utf8").toString("base64")}')))\r`,
   );
+  const winCdOtherDrive = actions.buildIntegratedTerminalCdCommand("D:\\Other\\Dir", "C:\\Work\\App", "win32");
   assert.equal(
-    actions.buildIntegratedTerminalCdCommand("D:\\Other\\Dir", "C:\\Work\\App", "win32"),
-    'D:\rcd "D:\\Other\\Dir"\r',
+    winCdOtherDrive,
+    `Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from("D:\\Other\\Dir", "utf8").toString("base64")}')))\r`,
   );
+  // P0 security check: PowerShell expandable directory names like `$(calc)` or backticks MUST be passed strictly as Base64 data, NEVER double-quoted!
+  const evilWinPath = "C:\\Work\\$(calc)\\`tick\\O'Neil\\[1]";
+  const winCdEvil = actions.buildIntegratedTerminalCdCommand(evilWinPath, "C:\\Work\\App", "win32");
+  assert.ok(winCdEvil && winCdEvil.startsWith("Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"));
+  assert.equal(winCdEvil.includes("$(calc)"), false, "Windows cd command MUST NEVER interpolate raw $() expressions");
+  assert.equal(winCdEvil.includes('cd "'), false, "Windows cd command MUST NEVER use double-quoted cd");
+  const evilB64Match = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(winCdEvil);
+  assert.ok(evilB64Match);
+  assert.equal(Buffer.from(evilB64Match[1], "base64").toString("utf8"), evilWinPath);
   assert.equal(actions.buildIntegratedTerminalCdCommand("/bad\nrm -rf /", "/Users/alice/repo", "posix"), null);
   assert.equal(actions.buildIntegratedTerminalCdCommand('C:\\bad"dir', "C:\\Work", "win32"), null);
+
+  // P1 queue cancellation: cancelAll() aborts queued creates AND suppresses late in-flight onCreatedLatest!
+  let resolveFirst!: (h: { id: string }) => void;
+  const createdCwds: string[] = [];
+  const focusedIds: string[] = [];
+  const q = actions.createTerminalLaunchQueue<{ id: string }>(
+    (cwd) => {
+      createdCwds.push(cwd);
+      return new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    },
+    (handle) => {
+      focusedIds.push(handle.id);
+    },
+  );
+  const p1 = q.enqueue("/a");
+  const p2 = q.enqueue("/b");
+  q.cancelAll();
+  await assert.rejects(p2, (err: unknown) => err instanceof actions.TerminalLaunchCancelledError);
+  resolveFirst({ id: "term-1" });
+  await assert.rejects(p1, (err: unknown) => err instanceof actions.TerminalLaunchCancelledError);
+  assertDeepEqualPlain(createdCwds, ["/a"], "Queued second launch MUST NOT execute after cancelAll()");
+  assertDeepEqualPlain(focusedIds, [], "In-flight launch finishing after cancelAll() MUST NOT focus");
+
+  // P1 focus-steal cancellation guard: first user pointerdown/keydown cancels settle retries once and detaches listeners
+  const listeners = new Map<string, Set<() => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, fn: () => void) {
+      const set = listeners.get(type) ?? new Set<() => void>();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  let cancelCount = 0;
+  const detachGuard = actions.installFocusRetryCancelGuard(() => {
+    cancelCount += 1;
+  }, fakeWindow);
+  assert.equal(listeners.get("pointerdown")?.size, 1);
+  assert.equal(listeners.get("keydown")?.size, 1);
+  for (const fn of [...(listeners.get("pointerdown") ?? [])]) fn();
+  assert.equal(cancelCount, 1);
+  assert.equal(listeners.get("pointerdown")?.size, 0, "All capture listeners MUST be removed after first interaction");
+  assert.equal(listeners.get("keydown")?.size, 0);
+  detachGuard();
+  assert.equal(cancelCount, 1);
 });

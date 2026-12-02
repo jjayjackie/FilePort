@@ -4801,7 +4801,321 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
   assert.ok(
     actionsSrc.includes("INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS") &&
       actionsSrc.includes("isDirWithinWorkspaceRoot(") &&
-      actionsSrc.includes("buildIntegratedTerminalCdCommand("),
-    "Integrated terminal launcher MUST settle-refocus across workspace reconciliation and support out-of-workspace cd fallback",
+      actionsSrc.includes("buildIntegratedTerminalCdCommand(") &&
+      actionsSrc.includes("installFocusRetryCancelGuard(") &&
+      actionsSrc.includes("queueController.cancelAll()"),
+    "Integrated terminal launcher MUST settle-refocus with user-interaction cancel guard, cancel pending launches on unmount/switch, and use safe out-of-workspace cd fallback",
   );
+});
+
+test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, WT profile name/builtin defaults, long-path pwsh/reveal, stale mappings guard, explicit SSH skip-discovery, exec cache, and launcher timeout status", async () => {
+  const env = await loadZeroInstallBundle({});
+
+  // 1. P1 #2: Direct UNC share verification falls back to targeted unprivileged GetVolumePathNameW when mountvol.exe fails (non-admin!)
+  const uncMount = parseWindowsSmbMappingsJson(
+    JSON.stringify([{ LocalPath: "\\\\files.internal\\share", RemotePath: "\\\\files.internal\\share", Status: "OK" }]),
+  )[0];
+  assert.ok(uncMount);
+  const nonAdminUncLiveRunner: WinMountExecRunner = async (file) => {
+    if (file.toLowerCase().endsWith("mountvol.exe")) {
+      throw new Error("Access is denied.");
+    }
+    return { stdout: JSON.stringify({ Ok: true, Volumes: ["\\\\files.internal\\share\\"] }) };
+  };
+  const uncLive = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    nonAdminUncLiveRunner,
+    "\\\\files.internal\\share\\proj\\app.ts",
+  );
+  assert.equal(uncLive.live, true, "Live direct UNC share MUST succeed for non-admin user via GetVolumePathNameW fallback");
+
+  const nonAdminUncNestedRunner: WinMountExecRunner = async (file) => {
+    if (file.toLowerCase().endsWith("mountvol.exe")) {
+      throw new Error("Access is denied.");
+    }
+    return { stdout: JSON.stringify({ Ok: true, Volumes: ["\\\\files.internal\\share\\proj\\"] }) };
+  };
+  const uncNested = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    nonAdminUncNestedRunner,
+    "\\\\files.internal\\share\\proj\\app.ts",
+  );
+  assert.equal(uncNested.live, false, "Nested volume inside direct UNC share MUST fail closed under GetVolumePathNameW fallback");
+
+  const nonAdminUncFailRunner: WinMountExecRunner = async (file) => {
+    if (file.toLowerCase().endsWith("mountvol.exe")) {
+      throw new Error("Access is denied.");
+    }
+    return { stdout: JSON.stringify({ Ok: false, Volumes: [] }) };
+  };
+  const uncQueryFailed = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    nonAdminUncFailRunner,
+    "\\\\files.internal\\share\\proj\\app.ts",
+  );
+  assert.equal(uncQueryFailed.live, false, "Failed GetVolumePathNameW query on direct UNC share MUST fail closed");
+
+  // 2. P1 #3: Windows SSH wrapper stays within CreateProcessW budget even for 3,000+ char POSIX paths via fixed-size stdin fallback!
+  const shortSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "-t", "dev@box", "cd '/srv/app' && exec sh"]);
+  assert.equal(shortSshCmd.mode, "direct");
+  assert.equal(shortSshCmd.stdinInput, "");
+  assert.ok(shortSshCmd.cmdLength <= 24_000);
+
+  const longPosixDir = `/${Array.from({ length: 280 }, (_, idx) => `seg_${idx}_12345`).join("/")}`;
+  assert.ok(longPosixDir.length > 3000);
+  const longSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "-p", "22", "dev@box", "-t", `cd '${longPosixDir}' && exec "\${SHELL:-/bin/sh}" -l`],
+    "wt",
+  );
+  assert.equal(longSshCmd.mode, "stdin", "3,000-char remote path MUST automatically switch to fixed-size Windows SSH stdin bootstrap");
+  assert.ok(longSshCmd.cmdLength <= 24_000, `Windows SSH stdin cmdLength must be <= 24000, got ${longSshCmd.cmdLength}`);
+  assert.ok(longSshCmd.stdinInput.includes("A+") && longSshCmd.stdinInput.includes("S+") && longSshCmd.stdinInput.endsWith("\nGO\n"));
+  for (const line of longSshCmd.stdinInput.trimEnd().split("\n")) {
+    assert.ok(line.length <= 184, `Windows SSH stdin chunk must stay ConPTY-safe <= 184 chars, got ${line.length}`);
+  }
+
+  // 3. P1 #4: Windows Terminal defaultProfile matching by profile name AND built-in GUID with omitted profiles.list
+  const winEnvVars: NodeJS.ProcessEnv = {
+    SystemRoot: "C:\\Windows",
+    ProgramFiles: "C:\\Program Files",
+    "ProgramFiles(x86)": "C:\\Program Files (x86)",
+    LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+  };
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(JSON.stringify({ defaultProfile: "Windows PowerShell" }), winEnvVars),
+    { kind: "legacy_powershell" },
+    "defaultProfile by name 'Windows PowerShell' with omitted profiles.list MUST resolve to legacy_powershell",
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({ defaultProfile: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}" }),
+      winEnvVars,
+    ),
+    { kind: "legacy_powershell" },
+    "defaultProfile by built-in legacy GUID with omitted profiles.list MUST resolve to legacy_powershell",
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({
+        defaultProfile: "Work Pwsh 7.7",
+        profiles: { list: [{ guid: "{work-77}", name: "Work Pwsh 7.7", commandline: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }] },
+      }),
+      winEnvVars,
+    ),
+    { kind: "explicit_pwsh", executable: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" },
+    "defaultProfile by custom profile name MUST match profiles.list by name",
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(JSON.stringify({ defaultProfile: "PowerShell Preview" }), winEnvVars),
+    { kind: "prefer_pwsh_preview" },
+  );
+  assert.ok(
+    env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("$dp0.Equals('Windows PowerShell',$oc0)") &&
+      env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("$n0.Equals($dp0,$oc0)"),
+    "Client FpShell MUST match defaultProfile by name OR GUID and handle omitted profiles.list",
+  );
+
+  // 4. P1 #5, P1 #6, P2 #10: Extended-path (>=248 chars) launcher uses FpShell + ChildPsPwsh + 0x00100080/7 + /select,/parent fallback Reveal
+  const longTermCmd = env.localDesktop.buildWindowsVerifiedLaunchCommand({
+    action: "open-native-terminal",
+    isDirectory: true,
+    lexicalTarget: `Z:\\repo\\${"deep\\".repeat(52)}dir`,
+    lexicalPrefix: "Z:\\repo",
+    lexicalMountpoint: "Z:\\",
+  });
+  assert.equal(longTermCmd.fastPath, false);
+  assert.ok(longTermCmd.cmdLength <= 10_000, `C# stdin cmdLength must stay <= 10000, got ${longTermCmd.cmdLength}`);
+  assert.ok(longTermCmd.stdinInput.includes("SH+"), "Extended-path External Terminal MUST stream FpShell over stdin (SH+)");
+  assert.ok(
+    env.localDesktop.WIN_FP_CSHARP_SOURCE.includes("ChildPsPwsh(") &&
+      env.localDesktop.WIN_FP_CSHARP_SOURCE.includes("[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly") &&
+      env.localDesktop.WIN_FP_CSHARP_SOURCE.includes('"/select,"+QWt(tp)') &&
+      env.localDesktop.WIN_FP_CSHARP_SOURCE.includes("Sp(ex,QE(hp),false,sr)"),
+    "Extended-path C# launcher MUST support pwsh 7.x via ChildPsPwsh AND /select,/parent-fallback Reveal parity",
+  );
+
+  // 5. P1 #9: Panel stale-mappings guard binds state to bridge + selectionKey + monotonic generation
+  const panelSrc = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8");
+  assert.ok(
+    panelSrc.includes("mappingsRefreshGenRef") &&
+      panelSrc.includes("activeRemoteDesktopRef.current?.bridge !== bridge") &&
+      panelSrc.includes("remoteHostMappingsState.bridge !== remoteDesktopBridge"),
+    "panel.tsx MUST bind mapping snapshots to active bridge + selectionKey + monotonic request generation",
+  );
+
+  // 6. P2 #11: Explicit complete SSH endpoint (host + user + port) skips unrelated mount discovery when no saved mapping exists
+  const tmpDirSsh = mkdtempSync(join(tmpdir(), "fp-r1-ssh-skip-"));
+  try {
+    let discoverCalls = 0;
+    const discSvc = new MountDiscoveryService(async () => {
+      discoverCalls += 1;
+      return [];
+    });
+    const hostSettings = HostSettingsSchema.parse({});
+    const store = new MountMappingStore(tmpDirSsh, "win32");
+    const roots = new RootManager(tmpDirSsh, () => hostSettings);
+    const launchEnvMock: DesktopLaunchEnvironment = {
+      platform: "win32",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    };
+    const resolver = new DesktopActionResolver(discSvc, store, launchEnvMock, roots, () => hostSettings);
+    const sshResolved = await resolver.resolveAction({
+      deviceId: "dev-r1",
+      mode: "remote_handoff",
+      action: "open-ssh-terminal",
+      remoteHostId: "srv_remote_ssh_fast",
+      remoteHostName: "build.internal",
+      remotePath: "/srv/app/index.ts",
+      remoteParentDir: "/srv/app",
+      remoteFlavor: "posix",
+      sshTargetHint: "ssh://alice@build.internal:2222",
+    });
+    assert.equal(sshResolved.status, "matched");
+    assert.equal(sshResolved.effectiveAction, "open-ssh-terminal");
+    assert.equal(discoverCalls, 0, "Complete explicit SSH endpoint MUST skip unrelated Windows mount discovery");
+  } finally {
+    rmSync(tmpDirSsh, { recursive: true, force: true });
+  }
+
+  // 7. P2 #12: Server executable resolver caches unfiltered lookup even when forbiddenDir is provided
+  const launchSrc = readFileSync(join(repoRoot, "server/desktop/launch.ts"), "utf8");
+  assert.ok(
+    launchSrc.includes("defaultExecPathCache.set(cacheKey, { resolved: unfiltered, atMs: now });"),
+    "defaultResolveExecutablePath MUST populate unfiltered cache even when called with forbiddenDir",
+  );
+
+  // 8. P2 #13: Launcher failure/timeout returns `unavailable` WITHOUT invalidating healthy mount cache!
+  let timeoutProbeCalls = 0;
+  let createReturnsNull = false;
+  const timeoutEnv = await loadZeroInstallBundle({
+    navigatorMock: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+    initialLocalStorage: {
+      "@paseo:daemon-registry": JSON.stringify([
+        { serverId: "srv_win_to", label: "WIN-TO", connections: [{ id: "s-wto", type: "directSocket", path: "\\\\.\\pipe\\p-wto" }] },
+        { serverId: "srv_rem_to", label: "REM-TO", connections: [{ id: "s-rto", type: "remoteSsh", host: "alice@tobox.internal", daemonPort: 6767 }] },
+      ]),
+    },
+    paseoClients: new Map<string, unknown>([
+      [
+        "srv_win_to",
+        {
+          hosts: { list: async () => ({ self: { serverId: "srv_win_to", label: "WIN-TO" }, hosts: [{ serverId: "srv_rem_to", label: "REM-TO" }] }) },
+          workspaces: {
+            list: async () => ({ entries: [{ id: "wks_wto", name: "FilePort Desktop Bridge", workspaceDirectory: "C:\\Users\\alice" }] }),
+            create: async () => ({ id: "wks_wto", directory: "C:\\Users\\alice" }),
+          },
+          terminals: {
+            create: async (opts: { name?: string }) => {
+              if (opts.name === "FilePort Probe") {
+                timeoutProbeCalls += 1;
+                const lines = [
+                  "WIN32",
+                  "HOME=C:\\Users\\alice",
+                  "GUI=1",
+                  "===FP_SMB===",
+                  JSON.stringify([{ LocalPath: "Z:", RemotePath: "\\\\tobox.internal\\share", Status: "OK" }]),
+                  "===FP_NET===",
+                  "===FP_VOL_OK=1===",
+                  "===FP_VOL===",
+                  "C:\\",
+                  "===FP_SSH===",
+                  "===FP_END===",
+                ];
+                return { id: `probe-wto-${timeoutProbeCalls}`, capture: async () => ({ lines, totalLines: lines.length }), kill: async () => {} };
+              }
+              if (createReturnsNull) return null;
+              return { id: "launch-wto", capture: async () => ({ lines: ["===FP_LAUNCH_OK==="], totalLines: 1 }), kill: async () => {} };
+            },
+          },
+        },
+      ],
+    ]),
+  });
+  const toTarget = await timeoutEnv.localDesktop.resolveDesktopExecutionTarget({
+    currentHostId: "srv_rem_to",
+    hosts: [
+      { serverId: "srv_win_to", label: "WIN-TO", status: "online" },
+      { serverId: "srv_rem_to", label: "REM-TO", status: "online" },
+    ],
+  });
+  assert.equal(toTarget.kind, "remote_bridge");
+  if (toTarget.kind !== "remote_bridge") throw new Error("unreachable");
+  const listedTo = await toTarget.bridge.listMappings();
+  await toTarget.bridge.saveMapping(listedTo.revision, {
+    id: "map-r1-timeout",
+    desktopHostId: "srv_win_to",
+    remoteHostId: "srv_rem_to",
+    remoteHostLabel: "REM-TO",
+    remotePrefix: "/srv/share",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
+    localPrefix: "Z:\\",
+    protocol: "smb",
+    mountIdentity: null,
+    sshHost: null,
+    sshUser: null,
+    sshPort: null,
+    enabled: true,
+  });
+  createReturnsNull = true;
+  const failedStart = await toTarget.bridge.executeDesktop({
+    mode: "remote_mount",
+    action: "reveal",
+    remoteHostId: "srv_rem_to",
+    remoteHostName: "tobox.internal",
+    remotePath: "/srv/share/app.ts",
+    remoteParentDir: "/srv/share",
+    remoteFlavor: "posix",
+    targetKind: "file",
+  });
+  assert.equal(failedStart.status, "unavailable", "Launcher spawn/confirmation timeout MUST report unavailable (not mount_offline)");
+  createReturnsNull = false;
+  const afterStartFail = await toTarget.bridge.executeDesktop({
+    mode: "remote_mount",
+    action: "reveal",
+    remoteHostId: "srv_rem_to",
+    remoteHostName: "tobox.internal",
+    remotePath: "/srv/share/app.ts",
+    remoteParentDir: "/srv/share",
+    remoteFlavor: "posix",
+    targetKind: "file",
+  });
+  assert.equal(afterStartFail.status, "launched");
+  assert.equal(timeoutProbeCalls, 1, "Launcher startup/timeout failure MUST preserve healthy mount probe cache");
+
+  // 9. Real Windows live verification of FpShell (profile name + omitted profiles.list) & ChildPsPwsh (on Windows CI)!
+  if (process.platform === "win32") {
+    const tmpR1Win = mkdtempSync(join(tmpdir(), "fp-r1-win-"));
+    try {
+      const fakeLa = join(tmpR1Win, "LocalAppData");
+      const wtSettingsDir = join(fakeLa, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState");
+      mkdirSync(wtSettingsDir, { recursive: true });
+      const psExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      // Write WT settings with defaultProfile: "Windows PowerShell" and NO profiles.list!
+      writeFileSync(join(wtSettingsDir, "settings.json"), JSON.stringify({ defaultProfile: "Windows PowerShell" }), "utf8");
+      const fpShellMatch = /function FpShell\(\$la0,\$px0\)\{[^\n]+\}/.exec(env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT);
+      assert.ok(fpShellMatch);
+      const testPs = [
+        "$ErrorActionPreference='Stop';",
+        fpShellMatch[0],
+        `$r1 = FpShell '${fakeLa.replaceAll("'", "''")}' '${psExe}';`,
+        "Write-Output ('R1=' + $r1);",
+      ].join("\n");
+      const outR1 = execFileSync(psExe, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(testPs, "utf16le").toString("base64")], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.ok(
+        outR1.includes(`R1=${psExe}`),
+        `Client FpShell with defaultProfile='Windows PowerShell' and omitted profiles.list MUST return legacy powershell.exe, got: ${outR1}`,
+      );
+    } finally {
+      rmSync(tmpR1Win, { recursive: true, force: true });
+    }
+  }
 });

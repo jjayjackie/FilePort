@@ -972,27 +972,62 @@ export function FilePortPanel({
   const activeRemoteDesktopRef = useRef(activeRemoteDesktop);
   activeRemoteDesktopRef.current = activeRemoteDesktop;
   const remoteDesktopBridge = activeRemoteDesktop?.bridge ?? null;
-  const [remoteHostMappings, setRemoteHostMappings] = useState<MountMapping[]>([]);
+  const mappingsRefreshGenRef = useRef(0);
+  const [remoteHostMappingsState, setRemoteHostMappingsState] = useState<{
+    bridge: RegisteredDesktopHostBridge;
+    selectionKey: string;
+    mappings: MountMapping[];
+  } | null>(null);
+  const remoteHostMappings = useMemo(() => {
+    if (
+      !remoteHostMappingsState ||
+      !remoteDesktopBridge ||
+      remoteHostMappingsState.bridge !== remoteDesktopBridge ||
+      remoteHostMappingsState.selectionKey !== desktopSelectionKey
+    ) {
+      return [];
+    }
+    return remoteHostMappingsState.mappings;
+  }, [desktopSelectionKey, remoteDesktopBridge, remoteHostMappingsState]);
   const refreshRemoteHostMappings = useCallback(
     async (bridge: RegisteredDesktopHostBridge | null, expectedSelectionKey: string) => {
+      const reqGen = ++mappingsRefreshGenRef.current;
       if (!bridge) {
-        setRemoteHostMappings([]);
+        setRemoteHostMappingsState(null);
         return;
       }
+      // Immediately discard any snapshot belonging to a different desktop bridge or host selection.
+      setRemoteHostMappingsState((prev) =>
+        prev && prev.bridge === bridge && prev.selectionKey === expectedSelectionKey ? prev : null,
+      );
       try {
         const res =
           typeof bridge.listMappingsReadOnly === "function"
             ? await bridge.listMappingsReadOnly()
             : await bridge.listMappings();
-        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+        if (
+          !mountedRef.current ||
+          mappingsRefreshGenRef.current !== reqGen ||
+          desktopSelectionKeyRef.current !== expectedSelectionKey ||
+          activeRemoteDesktopRef.current?.bridge !== bridge
+        ) {
           return;
         }
-        setRemoteHostMappings(res.mappings);
+        setRemoteHostMappingsState({
+          bridge,
+          selectionKey: expectedSelectionKey,
+          mappings: res.mappings,
+        });
       } catch {
-        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+        if (
+          !mountedRef.current ||
+          mappingsRefreshGenRef.current !== reqGen ||
+          desktopSelectionKeyRef.current !== expectedSelectionKey ||
+          activeRemoteDesktopRef.current?.bridge !== bridge
+        ) {
           return;
         }
-        setRemoteHostMappings([]);
+        setRemoteHostMappingsState(null);
       }
     },
     [],

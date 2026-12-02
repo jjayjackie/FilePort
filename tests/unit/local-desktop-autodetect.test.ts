@@ -5023,11 +5023,11 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
     const svAccess = Array.isArray(res.shareViolAccess) ? res.shareViolAccess : [res.shareViolAccess];
     assertDeepEqualPlain(
       svAccess,
-      [0x00100081],
-      "OpenVerified MUST request non-zero FILE_READ_DATA/FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE (0x00100081) for real SMB deny-delete",
+      [0x00100080],
+      "OpenVerified MUST request open-file-safe FILE_READ_ATTRIBUTES | SYNCHRONIZE (0x00100080) matching short-path verifier",
     );
     const svModes = Array.isArray(res.shareViolModes) ? res.shareViolModes : [res.shareViolModes];
-    assertDeepEqualPlain(svModes, [3], "OpenVerified MUST attempt ONLY share=3 (no FILE_SHARE_DELETE retry with 7)");
+    assertDeepEqualPlain(svModes, [7], "OpenVerified MUST use share=7 (FILE_SHARE_READ | WRITE | DELETE) so open SMB files never fail with sharing violation 32");
     assert.equal(res.ovBadSerial, "ERR:MOUNT_SERIAL", "Mismatched volume serial MUST block launch");
     assert.equal(res.ovBadGuid, "ERR:MOUNT_GUID", "Mismatched volume GUID MUST block launch");
     assert.equal(res.ovBadShare, "ERR:MOUNT_SHARE", "Mismatched UNC share MUST block launch");
@@ -6487,15 +6487,15 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   // explicit CreateProcessW + EventWaitHandle + child '.' identity confirmation, zero Start-Process/saps, explicit GO!)
   const csSrc = winIdEnv.localDesktop.WIN_FP_CSHARP_SOURCE;
   const childCsSrc = winIdEnv.localDesktop.WIN_FP_CHILD_VERIFY_CSHARP_SOURCE;
-  assert.ok(csSrc.includes("Ops.Open(exp,0x00100081u,3,0x2200000"), "OpenVerified MUST open with non-zero desiredAccess (0x00100081u) and share=3 (no FILE_SHARE_DELETE)");
-  assert.equal(csSrc.includes("ce==32"), false, "OpenVerified MUST NOT retry with FILE_SHARE_DELETE on sharing violation (32)");
+  assert.ok(csSrc.includes("Ops.Open(exp,0x00100080u,7,0x2200000"), "OpenVerified MUST open with open-file-safe 0x00100080u and share=7");
+  assert.equal(csSrc.includes("0x00100081u"), false, "Extended-path C# helper MUST NOT request FILE_READ_DATA (0x00100081u) or drop FILE_SHARE_DELETE");
   assert.ok(csSrc.includes("WNetGetConnectionW"), "Windows launch guard MUST verify live drive-letter UNC share via WNetGetConnectionW");
   assert.ok(
     csSrc.includes("CreateProcessW") && csSrc.includes("EventWaitHandle") && csSrc.includes("HANDOFF_UNCONFIRMED"),
     "Windows terminal launcher MUST use CreateProcessW + EventWaitHandle confirmation while holding OpenVerified handle",
   );
   assert.ok(
-    childCsSrc.includes('CreateFileW(".",0x00100081u,3,P.Zero,3,0x2200000') &&
+    childCsSrc.includes('CreateFileW(".",0x00100080u,7,P.Zero,3,0x2200000') &&
       childCsSrc.includes("GetFileInformationByHandle") &&
       childCsSrc.includes("GetFinalPathNameByHandleW") &&
       childCsSrc.includes("EventWaitHandle.OpenExisting"),
@@ -6706,7 +6706,7 @@ test("Round 10/11 #1-#5: mount identity plumbed to daemon-side launch helpers, o
   });
   assert.equal(verifySpawnCount, 0);
   assert.equal(launchStdinEntered, true);
-  assert.equal(r5c.status, "mount_offline", "Hung stdin write MUST fail cleanly with mount_offline on timeout");
+  assert.equal(r5c.status, "unavailable", "Hung stdin write timeout MUST return unavailable (preserving healthy mount cache instead of falsely reporting mount_offline)");
   assert.ok(Date.now() - tStart < 15_000, "Hung stdin write MUST be bounded by the verification deadline");
 });
 
