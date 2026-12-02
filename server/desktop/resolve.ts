@@ -2,6 +2,7 @@ import { access, constants, lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
+  areRemotePrefixesEqual,
   dirnameForFlavor,
   isAbsolutePathForFlavor,
   isSafeSshHost,
@@ -568,14 +569,32 @@ export class DesktopActionResolver {
             availableTerminals,
           };
         }
-        const liveStat = await lstat(chosen.localPath).catch(() => null);
+        // Use caller-supplied targetKind + validated remoteParentDir to avoid stalling on an
+        // offline/reconnecting mapped SMB filesystem; reserve local `lstat` strictly for callers
+        // that did not supply enough remote metadata.
         let remoteDir: string;
-        if (liveStat) {
-          remoteDir = liveStat.isDirectory() ? remotePath : dirnameForFlavor(remotePath, input.remoteFlavor);
-        } else if (input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)) {
+        if (input.targetKind === "directory") {
+          remoteDir = remotePath;
+        } else if (input.targetKind === "file") {
+          remoteDir =
+            input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)
+              ? input.remoteParentDir
+              : dirnameForFlavor(remotePath, input.remoteFlavor);
+        } else if (
+          input.remoteParentDir &&
+          isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor) &&
+          areRemotePrefixesEqual(input.remoteParentDir, remotePath, input.remoteFlavor)
+        ) {
           remoteDir = input.remoteParentDir;
         } else {
-          remoteDir = remotePath;
+          const liveStat = await lstat(chosen.localPath).catch(() => null);
+          if (liveStat) {
+            remoteDir = liveStat.isDirectory() ? remotePath : dirnameForFlavor(remotePath, input.remoteFlavor);
+          } else if (input.remoteParentDir && isAbsolutePathForFlavor(input.remoteParentDir, input.remoteFlavor)) {
+            remoteDir = input.remoteParentDir;
+          } else {
+            remoteDir = remotePath;
+          }
         }
         // Desktop owner's saved mapping controls shell flavor (NEVER overridden by remote handoff input!).
         const shellFlavor: RemoteShellFlavor = chosen.mapping.remoteShellFlavor ?? "unknown";

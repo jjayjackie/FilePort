@@ -25,6 +25,7 @@ import {
   wireEcho,
 } from "../shared/contracts";
 import {
+  encodeUtf16LeBase64,
   encodeUtf8Base64,
   formatByteSize,
   matchRemotePrefix,
@@ -271,20 +272,25 @@ export function isDirWithinWorkspaceRoot(
   return matchRemotePrefix(workspaceDir, targetCwd, flavor).matched;
 }
 
+// Reject ALL ASCII C0 controls (0x00-0x1F, e.g. CR/LF/NUL/ESC/Ctrl-U/Ctrl-C), DEL (0x7F),
+// and C1 controls (0x80-0x9F) so terminal line-editing / escape sequences can never be injected.
+// eslint-disable-next-line no-control-regex
+const TERMINAL_CONTROL_CHAR_RE = /[\x00-\x1f\x7f\u0080-\u009f]/;
+
 /**
  * Builds a shell-safe `cd` / `Set-Location` line to move an integrated terminal started at
  * `workspaceDir` into an out-of-workspace directory (e.g., parent folder browsing).
  * - On Windows (PowerShell), passes the literal path strictly as UTF-8 Base64 data into
  *   `Set-Location -LiteralPath` so `$()`, backticks, wildcards, quotes, and Unicode are NEVER expanded.
  * - On POSIX, single-quotes the literal path via `cd -- '...'`.
- * Returns `null` if the path contains control characters or invalid Windows quote characters.
+ * Returns `null` if the path contains any terminal control characters or invalid Windows quote characters.
  */
 export function buildIntegratedTerminalCdCommand(
   targetCwd: string,
   _workspaceDir: string | null | undefined,
   flavor: PlatformFlavor = "posix",
 ): string | null {
-  if (!targetCwd || /[\r\n\0]/.test(targetCwd)) return null;
+  if (!targetCwd || TERMINAL_CONTROL_CHAR_RE.test(targetCwd)) return null;
   if (flavor === "win32") {
     const normTarget = normalizePrefixPath(targetCwd, "win32");
     if (!normTarget || normTarget.includes('"')) return null;
@@ -296,6 +302,70 @@ export function buildIntegratedTerminalCdCommand(
   return `cd -- ${quotePosixSingleArg(normTarget)}\r`;
 }
 
+export interface IntegratedTerminalCreateOptions {
+  workspaceId: string;
+  cwd: string;
+  command?: string;
+  args?: string[];
+}
+
+/**
+ * Builds startup options for `paseo.terminals.create`:
+ * - When `targetCwd` is inside `workspaceDir` (or `workspaceDir` is unset), starts the host's native
+ *   default shell directly at `targetCwd`.
+ * - When `targetCwd` is outside `workspaceDir` (e.g., browsing a parent folder), sets `cwd` to
+ *   `workspaceDir` so Paseo keeps workspace tab ownership, and passes `targetCwd` strictly as process
+ *   startup data (`command` + `args`, ZERO PTY keystroke writes or delayed timers!) so user typing
+ *   and Readline control characters can NEVER collide with or rewrite directory navigation!
+ */
+export function buildIntegratedTerminalCreateOptions(
+  workspaceId: string,
+  targetCwd: string,
+  workspaceDir: string | null | undefined,
+  flavor: PlatformFlavor = "posix",
+): IntegratedTerminalCreateOptions | null {
+  if (!targetCwd || targetCwd.includes("\0")) return null;
+  const needsOutsideStartup = Boolean(workspaceDir) && !isDirWithinWorkspaceRoot(workspaceDir, targetCwd, flavor);
+  if (!needsOutsideStartup || !workspaceDir) {
+    return { workspaceId, cwd: targetCwd };
+  }
+  if (flavor === "win32") {
+    if (TERMINAL_CONTROL_CHAR_RE.test(targetCwd)) return null;
+    const normTarget = normalizePrefixPath(targetCwd, "win32");
+    if (!normTarget || normTarget.includes('"')) return null;
+    const b64 = encodeUtf8Base64(normTarget);
+    const startupPs = [
+      "$fpEap=$ErrorActionPreference;$ErrorActionPreference='Stop';",
+      `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));`,
+      "Set-Location -LiteralPath $d -EA 1;",
+      "[IO.Directory]::SetCurrentDirectory((Get-Location).ProviderPath);",
+      "$pf=if($env:ProgramFiles){$env:ProgramFiles}else{'C:\\Program Files'};",
+      "$la=if($env:LOCALAPPDATA){$env:LOCALAPPDATA}else{''};",
+      "$cands=[Collections.Generic.List[string]]::new();",
+      "foreach($c in @(\"$pf\\PowerShell\\7\\pwsh.exe\",\"$pf\\PowerShell\\7-preview\\pwsh.exe\",$(if($la){\"$la\\Microsoft\\WindowsApps\\pwsh.exe\"}))){if($c -and [IO.File]::Exists($c) -and !$cands.Contains($c)){[void]$cands.Add($c)}};",
+      "try{$pd=\"$pf\\PowerShell\";if([IO.Directory]::Exists($pd)){foreach($sd in [IO.Directory]::GetDirectories($pd)){$pe=\"$sd\\pwsh.exe\";if([IO.File]::Exists($pe) -and !$cands.Contains($pe)){[void]$cands.Add($pe)}}}}catch{};",
+      "$pw='';$bv=[Version]'0.0.0.0';",
+      "foreach($c in $cands){$cv=[Version]'0.0.0.0';try{$fv=[Diagnostics.FileVersionInfo]::GetVersionInfo($c);$cv=[Version]::new([Math]::Max(0,$fv.FileMajorPart),[Math]::Max(0,$fv.FileMinorPart),[Math]::Max(0,$fv.FileBuildPart),[Math]::Max(0,$fv.FilePrivatePart))}catch{};if(!$pw -or $cv -gt $bv){$pw=$c;$bv=$cv}};",
+      "$ErrorActionPreference=$fpEap;",
+      "if($pw){& $pw;exit $LASTEXITCODE}",
+    ].join("");
+    return {
+      workspaceId,
+      cwd: workspaceDir,
+      command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      args: ["-NoProfile", "-NoExit", "-EncodedCommand", encodeUtf16LeBase64(startupPs)],
+    };
+  }
+  const normTarget = normalizePrefixPath(targetCwd, "posix");
+  if (!normTarget) return null;
+  return {
+    workspaceId,
+    cwd: workspaceDir,
+    command: "/bin/sh",
+    args: ["-c", 'cd -- "$1" && exec "${SHELL:-/bin/sh}" -l', "fp-cd", normTarget],
+  };
+}
+
 const INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS = [140, 380] as const;
 
 interface MinimalEventTarget {
@@ -305,7 +375,8 @@ interface MinimalEventTarget {
 
 /**
  * Installs capture-phase user-interaction listeners so clicking another tab or pressing any key
- * immediately cancels pending integrated-terminal settle focus retries (never steals focus back!).
+ * immediately cancels pending integrated-terminal focus intent (from enqueue through create and
+ * settle retries — never steals focus back after the user switches tabs!).
  */
 export function installFocusRetryCancelGuard(
   onCancel: () => void,
@@ -354,11 +425,10 @@ export function installFocusRetryCancelGuard(
 
 /**
  * Creates Paseo integrated terminals at target `cwd`s in FIFO order (queueing rapid clicks
- * instead of dropping them), handles Paseo's workspace-root terminal subscription & tab
- * reconciliation race (re-focusing after `useWorkspaceTerminals` settles unless the user
- * interacts first, and starting at `workspaceDir` + literal `cd`/`Set-Location` when targeting
- * a parent/outside directory), cancels queued launches & timers on unmount or host/workspace
- * switch, and tracks ONLY the latest user focus intent!
+ * instead of dropping them), sets out-of-workspace directories at shell startup via process args
+ * (zero PTY keystroke writes or typing collisions), tracks focus intent from enqueue through
+ * slow terminal creation and workspace tab reconciliation (cancelling immediately on any user
+ * pointer/key interaction), and cancels queued launches on unmount or host/workspace switch!
  */
 export function useOpenPaseoTerminalAtDir(
   hostId: string,
@@ -379,46 +449,56 @@ export function useOpenPaseoTerminalAtDir(
   scopeKeyRef.current = scopeKey;
   const mountedRef = useRef(true);
   const focusSeqRef = useRef(0);
+  const focusIntentCancelledRef = useRef(false);
   const focusTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const focusCancelGuardRef = useRef<(() => void) | null>(null);
-  const cdTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const [latestPendingFocusId, setLatestPendingFocusId] = useState<string | null>(null);
 
-  const clearFocusTimers = useCallback(() => {
-    focusCancelGuardRef.current?.();
-    focusCancelGuardRef.current = null;
+  const clearFocusTimersOnly = useCallback(() => {
     for (const timer of focusTimersRef.current) {
       clearTimeout(timer);
     }
     focusTimersRef.current = [];
   }, []);
 
-  const clearCdTimers = useCallback(() => {
-    for (const timer of cdTimersRef.current) {
-      clearTimeout(timer);
-    }
-    cdTimersRef.current = [];
-  }, []);
+  const clearFocusState = useCallback(() => {
+    focusCancelGuardRef.current?.();
+    focusCancelGuardRef.current = null;
+    clearFocusTimersOnly();
+  }, [clearFocusTimersOnly]);
 
-  const clearAllTimers = useCallback(() => {
-    clearFocusTimers();
-    clearCdTimers();
-  }, [clearCdTimers, clearFocusTimers]);
+  const armFocusCancelGuard = useCallback(
+    (seq: number) => {
+      if (focusCancelGuardRef.current) return;
+      focusCancelGuardRef.current = installFocusRetryCancelGuard(() => {
+        focusCancelGuardRef.current = null;
+        if (focusSeqRef.current === seq) {
+          focusIntentCancelledRef.current = true;
+          focusSeqRef.current += 1;
+          clearFocusTimersOnly();
+          setLatestPendingFocusId(null);
+        }
+      });
+    },
+    [clearFocusTimersOnly],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      clearAllTimers();
+      clearFocusState();
     };
-  }, [clearAllTimers]);
+  }, [clearFocusState]);
 
   const focusTerminalWithSettle = useCallback(
     (targetId: string) => {
-      clearFocusTimers();
-      const seq = ++focusSeqRef.current;
+      if (!mountedRef.current || focusIntentCancelledRef.current) return;
+      clearFocusTimersOnly();
+      const seq = focusSeqRef.current;
+      armFocusCancelGuard(seq);
       const tryFocus = () => {
-        if (!mountedRef.current || focusSeqRef.current !== seq) return;
+        if (!mountedRef.current || focusIntentCancelledRef.current || focusSeqRef.current !== seq) return;
         const currentMatch = terminalsRef.current.find((ref) => ref.id === targetId);
         if (!currentMatch) return;
         try {
@@ -432,12 +512,6 @@ export function useOpenPaseoTerminalAtDir(
       // `pluginTerminals` delivers before `useWorkspaceTerminals`'s React Query updates, and then
       // `addMissingEntityTabs` opens it unfocused. Bounded settle re-focus passes recover focus,
       // and cancel immediately on ANY user pointer/key interaction so we never steal focus after a tab switch!
-      focusCancelGuardRef.current = installFocusRetryCancelGuard(() => {
-        if (focusSeqRef.current === seq) {
-          focusSeqRef.current += 1;
-        }
-        clearFocusTimers();
-      });
       const lastIndex = INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS.length - 1;
       INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS.forEach((delayMs, idx) => {
         const timer = setTimeout(() => {
@@ -451,54 +525,42 @@ export function useOpenPaseoTerminalAtDir(
         focusTimersRef.current.push(timer);
       });
     },
-    [clearFocusTimers, paseo],
+    [armFocusCancelGuard, clearFocusTimersOnly, paseo],
   );
 
   useEffect(() => {
     if (!latestPendingFocusId) return;
+    if (focusIntentCancelledRef.current) {
+      setLatestPendingFocusId(null);
+      return;
+    }
     const match = terminals.find((ref) => ref.id === latestPendingFocusId);
     if (match) {
       setLatestPendingFocusId(null);
       focusTerminalWithSettle(match.id);
-      return;
     }
-    return installFocusRetryCancelGuard(() => {
-      setLatestPendingFocusId(null);
-    });
   }, [focusTerminalWithSettle, latestPendingFocusId, terminals]);
 
   const queueController = useMemo(
     () =>
       createTerminalLaunchQueue(
         async (targetCwd) => {
-          const capturedScope = `${hostId}::${workspaceId}`;
           const wsDir = workspaceDirRef.current;
           const flavor = pathFlavorRef.current;
-          const needsCdFallback = Boolean(wsDir) && !isDirWithinWorkspaceRoot(wsDir, targetCwd, flavor);
-          const createCwd = needsCdFallback && wsDir ? wsDir : targetCwd;
-          const handle = await paseo.terminals.create({ workspaceId, cwd: createCwd });
-          if (!mountedRef.current || scopeKeyRef.current !== capturedScope) {
-            return handle;
+          const createOpts = buildIntegratedTerminalCreateOptions(workspaceId, targetCwd, wsDir, flavor);
+          if (!createOpts) {
+            throw new Error("Cannot open integrated terminal at a directory containing unsupported control characters");
           }
-          if (needsCdFallback) {
-            const cdCmd = buildIntegratedTerminalCdCommand(targetCwd, wsDir, flavor);
-            if (cdCmd) {
-              const cdTimer = setTimeout(() => {
-                cdTimersRef.current = cdTimersRef.current.filter((t) => t !== cdTimer);
-                if (!mountedRef.current || scopeKeyRef.current !== capturedScope) return;
-                try {
-                  handle.write(cdCmd);
-                } catch {
-                  // Best-effort shell navigation; terminal remains open at workspaceDir.
-                }
-              }, 260);
-              cdTimersRef.current.push(cdTimer);
-            }
-          }
-          return handle;
+          return paseo.terminals.create(createOpts);
         },
         (handle) => {
-          if (!mountedRef.current || scopeKeyRef.current !== `${hostId}::${workspaceId}`) return;
+          if (
+            !mountedRef.current ||
+            scopeKeyRef.current !== `${hostId}::${workspaceId}` ||
+            focusIntentCancelledRef.current
+          ) {
+            return;
+          }
           const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
           if (immediate) {
             setLatestPendingFocusId(null);
@@ -508,22 +570,25 @@ export function useOpenPaseoTerminalAtDir(
           }
         },
         () => {
-          clearFocusTimers();
-          focusSeqRef.current += 1;
+          clearFocusState();
+          const seq = ++focusSeqRef.current;
+          focusIntentCancelledRef.current = false;
           setLatestPendingFocusId(null);
+          armFocusCancelGuard(seq);
         },
       ),
-    [clearFocusTimers, focusTerminalWithSettle, hostId, paseo, workspaceId],
+    [armFocusCancelGuard, clearFocusState, focusTerminalWithSettle, hostId, paseo, workspaceId],
   );
 
   useEffect(() => {
     return () => {
       queueController.cancelAll();
-      clearAllTimers();
+      clearFocusState();
+      focusIntentCancelledRef.current = true;
       focusSeqRef.current += 1;
       setLatestPendingFocusId(null);
     };
-  }, [clearAllTimers, queueController]);
+  }, [clearFocusState, queueController]);
 
   return useCallback(
     (cwd: string) =>

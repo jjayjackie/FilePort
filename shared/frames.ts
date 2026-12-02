@@ -207,6 +207,17 @@ export function encodeUtf8Base64(value: string): string {
   return encodeBase64(encodeUtf8Bytes(value));
 }
 
+/** Encodes a JavaScript string as UTF-16LE canonical RFC 4648 base64 (for PowerShell `-EncodedCommand`). */
+export function encodeUtf16LeBase64(value: string): string {
+  const bytes = new Uint8Array(value.length * 2);
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    bytes[i * 2] = code & 0xff;
+    bytes[i * 2 + 1] = (code >>> 8) & 0xff;
+  }
+  return encodeBase64(bytes);
+}
+
 /**
  * Decodes canonical RFC 4648 base64 strictly: rejects whitespace, non-canonical trailing bits,
  * invalid padding, or oversized strings.

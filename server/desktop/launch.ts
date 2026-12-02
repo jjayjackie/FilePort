@@ -1384,6 +1384,90 @@ function expandWindowsEnvVars(raw: string, envVars: NodeJS.ProcessEnv): string {
  * Inspects a Windows Terminal `settings.json` payload to honor the user's configured default PowerShell
  * profile (e.g., PowerShell 7.7.0 `pwsh.exe`, PowerShell Preview, or explicit Windows PowerShell 5.1).
  */
+/**
+ * Strips JSONC `//` line comments, `/* ... *\/` block comments, and trailing commas before `}` or `]`
+ * while preserving all quoted JSON string contents verbatim (matching Windows Terminal's jsoncpp parser).
+ */
+export function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  // Pass 1: strip // and /* ... */ comments outside strings
+  let noComments = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      noComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      continue;
+    }
+    if (ch === "/" && i + 1 < raw.length && raw[i + 1] === "/") {
+      i += 1;
+      while (i + 1 < raw.length && raw[i + 1] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < raw.length && raw[i + 1] === "*") {
+      i += 1;
+      while (i + 1 < raw.length) {
+        i += 1;
+        if (raw[i] === "*" && i + 1 < raw.length && raw[i + 1] === "/") {
+          i += 1;
+          break;
+        }
+      }
+      continue;
+    }
+    noComments += ch;
+  }
+
+  // Pass 2: strip trailing commas before `}` or `]` outside strings
+  let out = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < noComments.length; i += 1) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j])) {
+        j += 1;
+      }
+      if (j < noComments.length && (noComments[j] === "}" || noComments[j] === "]")) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function parseWindowsTerminalDefaultShellPref(
   rawJson: string,
   envVars: NodeJS.ProcessEnv = process.env,
@@ -1393,7 +1477,7 @@ export function parseWindowsTerminalDefaultShellPref(
     parsed = JSON.parse(rawJson);
   } catch {
     try {
-      parsed = JSON.parse(rawJson.replace(/^\s*\/\/.*$/gm, ""));
+      parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(rawJson));
     } catch {
       return { kind: "prefer_pwsh" };
     }

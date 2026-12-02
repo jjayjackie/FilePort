@@ -4811,16 +4811,26 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
 test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, WT profile name/builtin defaults, long-path pwsh/reveal, stale mappings guard, explicit SSH skip-discovery, exec cache, and launcher timeout status", async () => {
   const env = await loadZeroInstallBundle({});
 
-  // 1. P1 #2: Direct UNC share verification falls back to targeted unprivileged GetVolumePathNameW when mountvol.exe fails (non-admin!)
+  // 1. P1 #2 / R2 P1 #7 / R2 P2 #10: Direct UNC share skips mountvol.exe completely and runs targeted unprivileged
+  //    GetVolumePathNameW + handle-level reparse/volume-serial boundary verification!
   const uncMount = parseWindowsSmbMappingsJson(
     JSON.stringify([{ LocalPath: "\\\\files.internal\\share", RemotePath: "\\\\files.internal\\share", Status: "OK" }]),
   )[0];
   assert.ok(uncMount);
+  let uncMountVolCalls = 0;
   const nonAdminUncLiveRunner: WinMountExecRunner = async (file) => {
     if (file.toLowerCase().endsWith("mountvol.exe")) {
+      uncMountVolCalls += 1;
       throw new Error("Access is denied.");
     }
-    return { stdout: JSON.stringify({ Ok: true, Volumes: ["\\\\files.internal\\share\\"] }) };
+    return {
+      stdout: JSON.stringify({
+        Ok: true,
+        Volumes: ["\\\\files.internal\\share\\"],
+        Reparse: false,
+        CrossVolume: false,
+      }),
+    };
   };
   const uncLive = await verifySingleWindowsMountLive(
     uncMount,
@@ -4828,35 +4838,53 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
     nonAdminUncLiveRunner,
     "\\\\files.internal\\share\\proj\\app.ts",
   );
-  assert.equal(uncLive.live, true, "Live direct UNC share MUST succeed for non-admin user via GetVolumePathNameW fallback");
+  assert.equal(uncLive.live, true, "Live direct UNC share MUST succeed for non-admin user via unprivileged check");
+  assert.equal(uncMountVolCalls, 0, "Direct UNC share verification MUST skip predictably failing mountvol.exe");
 
-  const nonAdminUncNestedRunner: WinMountExecRunner = async (file) => {
-    if (file.toLowerCase().endsWith("mountvol.exe")) {
-      throw new Error("Access is denied.");
-    }
-    return { stdout: JSON.stringify({ Ok: true, Volumes: ["\\\\files.internal\\share\\proj\\"] }) };
-  };
-  const uncNested = await verifySingleWindowsMountLive(
+  // Realistic Microsoft behavior: GetVolumePathNameW still returns share root for remote mounted folder,
+  // but handle-level reparse/cross-volume check catches server-side mounted folders & volume crossings!
+  const uncReparseRunner: WinMountExecRunner = async () => ({
+    stdout: JSON.stringify({
+      Ok: true,
+      Volumes: ["\\\\files.internal\\share\\"],
+      Reparse: true,
+      CrossVolume: false,
+    }),
+  });
+  const uncReparse = await verifySingleWindowsMountLive(
     uncMount,
     uncMount.mountId,
-    nonAdminUncNestedRunner,
-    "\\\\files.internal\\share\\proj\\app.ts",
+    uncReparseRunner,
+    "\\\\files.internal\\share\\mounted_folder\\app.ts",
   );
-  assert.equal(uncNested.live, false, "Nested volume inside direct UNC share MUST fail closed under GetVolumePathNameW fallback");
+  assert.equal(uncReparse.live, false, "Server-side mounted folder / junction on direct UNC share MUST fail closed via reparse check");
 
-  const nonAdminUncFailRunner: WinMountExecRunner = async (file) => {
-    if (file.toLowerCase().endsWith("mountvol.exe")) {
-      throw new Error("Access is denied.");
-    }
-    return { stdout: JSON.stringify({ Ok: false, Volumes: [] }) };
-  };
+  const uncCrossVolRunner: WinMountExecRunner = async () => ({
+    stdout: JSON.stringify({
+      Ok: true,
+      Volumes: ["\\\\files.internal\\share\\"],
+      Reparse: false,
+      CrossVolume: true,
+    }),
+  });
+  const uncCrossVol = await verifySingleWindowsMountLive(
+    uncMount,
+    uncMount.mountId,
+    uncCrossVolRunner,
+    "\\\\files.internal\\share\\other_vol\\app.ts",
+  );
+  assert.equal(uncCrossVol.live, false, "Server-side volume boundary crossing inside direct UNC share MUST fail closed");
+
+  const nonAdminUncFailRunner: WinMountExecRunner = async () => ({
+    stdout: JSON.stringify({ Ok: false, Volumes: [], Reparse: false, CrossVolume: false }),
+  });
   const uncQueryFailed = await verifySingleWindowsMountLive(
     uncMount,
     uncMount.mountId,
     nonAdminUncFailRunner,
     "\\\\files.internal\\share\\proj\\app.ts",
   );
-  assert.equal(uncQueryFailed.live, false, "Failed GetVolumePathNameW query on direct UNC share MUST fail closed");
+  assert.equal(uncQueryFailed.live, false, "Failed unprivileged query on direct UNC share MUST fail closed");
 
   // 2. P1 #3: Windows SSH wrapper stays within CreateProcessW budget even for 3,000+ char POSIX paths via fixed-size stdin fallback!
   const shortSshCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "-t", "dev@box", "cd '/srv/app' && exec sh"]);
@@ -5088,7 +5116,111 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   assert.equal(afterStartFail.status, "launched");
   assert.equal(timeoutProbeCalls, 1, "Launcher startup/timeout failure MUST preserve healthy mount probe cache");
 
-  // 9. Real Windows live verification of FpShell (profile name + omitted profiles.list) & ChildPsPwsh (on Windows CI)!
+  // 9. Round 2 security, JSONC, reveal boundary, and SSH saved-mapping fast-path checks
+  // 9a. R2 P0 #1: Oversized Windows SSH NEVER passes raw args to wt.exe (which splits on ';'); uses ACL'd NamedPipe channel!
+  const sshBodySrc = env.localDesktop.buildWindowsPowerShellLaunchSsh(["ssh", "dev@box"]);
+  assert.equal(sshBodySrc.includes("$wtSshArgs"), false, "Oversized Windows SSH MUST NOT pass raw args to wt.exe");
+  assert.ok(
+    sshBodySrc.includes("NamedPipeServerStream($pn") &&
+      sshBodySrc.includes("NamedPipeClientStream") &&
+      sshBodySrc.includes("PipeSecurity"),
+    "Oversized Windows SSH MUST tunnel arguments to wt.exe child PowerShell over a current-user-ACL'd NamedPipe",
+  );
+
+  // 9b. R2 P1 #3 & P1 #4: Integrated terminal tracks focus intent from enqueue (before create finishes) and uses startup args (no delayed handle.write)!
+  const actionsR2Src = readFileSync(join(repoRoot, "client/actions.tsx"), "utf8");
+  assert.ok(
+    actionsR2Src.includes("armFocusCancelGuard(seq);") &&
+      actionsR2Src.includes("focusIntentCancelledRef.current") &&
+      actionsR2Src.includes("buildIntegratedTerminalCreateOptions(") &&
+      !actionsR2Src.includes("handle.write("),
+    "Integrated terminal MUST arm focus cancellation at enqueue and pass out-of-workspace dir via startup args (zero PTY handle.write)",
+  );
+
+  // 9c. R2 P1 #5: Windows Terminal JSONC inline // comments, /* */ block comments, trailing commas, and quoted URLs preserve Windows PowerShell 5.1 preference!
+  const jsoncWtSettings = [
+    "{",
+    '  /* user default */ "defaultProfile": "Windows PowerShell", // keep legacy PS 5.1',
+    '  "profiles": {',
+    '    "list": [',
+    '      { "guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", "name": "Windows PowerShell", "icon": "https://example.com/ps.png", },',
+    "    ],",
+    "  },",
+    "}",
+  ].join("\n");
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(jsoncWtSettings, winEnvVars),
+    { kind: "legacy_powershell" },
+    "Server Windows Terminal JSONC parser MUST handle inline // comments, /* */ comments, trailing commas, and quoted URLs",
+  );
+  assert.ok(
+    env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("function FpJsonC("),
+    "Client FpShell MUST strip JSONC inline/block comments & trailing commas safely",
+  );
+
+  // 9d. R2 P1 #6: Panel validates bridge & selection BEFORE mutating mappingsRefreshGenRef!
+  assert.ok(
+    panelSrc.indexOf("(activeRemoteDesktopRef.current?.bridge ?? null) !== bridge") >= 0 &&
+      panelSrc.indexOf("(activeRemoteDesktopRef.current?.bridge ?? null) !== bridge") <
+        panelSrc.indexOf("const reqGen = ++mappingsRefreshGenRef.current;"),
+    "panel.tsx MUST validate active bridge identity BEFORE incrementing mappingsRefreshGenRef or clearing state",
+  );
+
+  // 9e. R2 P2 #8: Extended-path Rv dispatches already-verified 259-char aliases directly (p.Length>259, not >=259)!
+  assert.ok(
+    env.localDesktop.WIN_FP_CSHARP_SOURCE.includes("var tp=p.Length>259?SP(p):p;"),
+    "Extended-path Rv MUST dispatch verified 259-char aliases directly without requiring GetShortPathNameW",
+  );
+
+  // 9f. R2 P2 #9: Saved-mapping open-ssh-terminal with supplied targetKind='file' & remoteParentDir resolves without waiting on local lstat!
+  const tmpDirSshSaved = mkdtempSync(join(tmpdir(), "fp-r2-ssh-saved-"));
+  try {
+    const discSvc2 = new MountDiscoveryService(async () => []);
+    const hostSettings2 = HostSettingsSchema.parse({});
+    const store2 = new MountMappingStore(tmpDirSshSaved, "linux");
+    const roots2 = new RootManager(tmpDirSshSaved, () => hostSettings2);
+    const listed2 = await store2.list();
+    await store2.save(listed2.revision, {
+      id: "map-r2-ssh-fast",
+      desktopHostId: "desktop-local",
+      remoteHostId: "srv_saved_ssh",
+      remoteHostLabel: "Build Box",
+      remotePrefix: "/srv/repo",
+      remoteFlavor: "posix",
+      remoteShellFlavor: "posix",
+      localPrefix: "/nonexistent/offline-unmounted-smb",
+      protocol: "smb",
+      mountIdentity: null,
+      sshHost: "build.internal",
+      sshUser: "dev",
+      sshPort: 2222,
+      enabled: true,
+    });
+    const launchEnv2: DesktopLaunchEnvironment = {
+      platform: "linux",
+      hasGuiSession: () => true,
+      isExecutableAvailable: async () => true,
+      exec: async () => {},
+    };
+    const resolver2 = new DesktopActionResolver(discSvc2, store2, launchEnv2, roots2, () => hostSettings2);
+    const sshSavedRes = await resolver2.resolveAction({
+      deviceId: "dev-r2",
+      mode: "remote_handoff",
+      action: "open-ssh-terminal",
+      remoteHostId: "srv_saved_ssh",
+      remoteHostName: "build.internal",
+      remotePath: "/srv/repo/src/index.ts",
+      remoteParentDir: "/srv/repo/src",
+      remoteFlavor: "posix",
+      targetKind: "file",
+    });
+    assert.equal(sshSavedRes.status, "matched");
+    assert.ok(sshSavedRes.sshCommandPreview?.includes("/srv/repo/src"), "Saved-mapping SSH MUST use supplied targetKind/remoteParentDir directly");
+  } finally {
+    rmSync(tmpDirSshSaved, { recursive: true, force: true });
+  }
+
+  // 10. Real Windows live verification of FpShell (JSONC inline/block comments + trailing commas + profile name + omitted profiles.list) on Windows CI!
   if (process.platform === "win32") {
     const tmpR1Win = mkdtempSync(join(tmpdir(), "fp-r1-win-"));
     try {
@@ -5096,8 +5228,8 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
       const wtSettingsDir = join(fakeLa, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState");
       mkdirSync(wtSettingsDir, { recursive: true });
       const psExe = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-      // Write WT settings with defaultProfile: "Windows PowerShell" and NO profiles.list!
-      writeFileSync(join(wtSettingsDir, "settings.json"), JSON.stringify({ defaultProfile: "Windows PowerShell" }), "utf8");
+      // Write WT JSONC settings with inline // comment, /* */ block comment, trailing comma, quoted URL, and defaultProfile by name!
+      writeFileSync(join(wtSettingsDir, "settings.json"), jsoncWtSettings, "utf8");
       const fpShellMatch = /function FpShell\(\$la0,\$px0\)\{[^\n]+\}/.exec(env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT);
       assert.ok(fpShellMatch);
       const testPs = [
@@ -5112,7 +5244,7 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
       });
       assert.ok(
         outR1.includes(`R1=${psExe}`),
-        `Client FpShell with defaultProfile='Windows PowerShell' and omitted profiles.list MUST return legacy powershell.exe, got: ${outR1}`,
+        `Client FpShell with JSONC inline/block comments & trailing commas MUST return legacy powershell.exe, got: ${outR1}`,
       );
     } finally {
       rmSync(tmpR1Win, { recursive: true, force: true });

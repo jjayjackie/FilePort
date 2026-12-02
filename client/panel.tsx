@@ -991,6 +991,15 @@ export function FilePortPanel({
   }, [desktopSelectionKey, remoteDesktopBridge, remoteHostMappingsState]);
   const refreshRemoteHostMappings = useCallback(
     async (bridge: RegisteredDesktopHostBridge | null, expectedSelectionKey: string) => {
+      // Validate selection AND active bridge identity BEFORE mutating generation or clearing state,
+      // so an obsolete bridge's prewarm/callback can NEVER discard the active bridge's mappings!
+      if (
+        !mountedRef.current ||
+        desktopSelectionKeyRef.current !== expectedSelectionKey ||
+        (activeRemoteDesktopRef.current?.bridge ?? null) !== bridge
+      ) {
+        return;
+      }
       const reqGen = ++mappingsRefreshGenRef.current;
       if (!bridge) {
         setRemoteHostMappingsState(null);
@@ -2307,7 +2316,12 @@ export function FilePortPanel({
           authorize: authorizeAutoMaterializeLive,
         })
           .then(() => {
-            if (active && mountedRef.current && desktopSelectionKeyRef.current === expectedSelectionKey) {
+            if (
+              active &&
+              mountedRef.current &&
+              desktopSelectionKeyRef.current === expectedSelectionKey &&
+              activeRemoteDesktopRef.current?.bridge === target.bridge
+            ) {
               void refreshRemoteHostMappings(target.bridge, expectedSelectionKey);
             }
           })
