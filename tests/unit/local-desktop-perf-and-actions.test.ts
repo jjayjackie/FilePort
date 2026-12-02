@@ -2058,11 +2058,13 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
   const regHarness = makeConnHarness({
     hosts: [
       { serverId: "srv_win_reg", label: "DESKTOP-REG", status: "online" },
+      { serverId: "srv_win_other", label: "DESKTOP-OTHER", status: "online" },
       { serverId: "srv_imac_ui", label: "victel的iMac", status: "online" },
     ],
     initialStorage: {
       "@paseo:daemon-registry": JSON.stringify([
         { serverId: "srv_win_reg", label: "DESKTOP-REG", connections: [{ id: "pipe-r", type: "directPipe", path: "\\\\.\\pipe\\paseo-r" }] },
+        { serverId: "srv_win_other", label: "DESKTOP-OTHER", connections: [{ id: "pipe-o", type: "directPipe", path: "\\\\.\\pipe\\paseo-o" }] },
         { serverId: "srv_imac_ui", label: "victel的iMac", connections: [{ id: "ssh-r", type: "remoteSsh", host: "victel@192.168.137.12", sshPort: 22, daemonPort: 6767 }] },
       ]),
     },
@@ -3609,7 +3611,7 @@ test("Round 3 Fixes (#1–#21): Win Base64/Pipe/Alias/LazySh, Linux re-walk/port
   assert.equal(winAmRes.addedCount, 1, "Wrapped ===FP_HIT=0=== emitted before stalled mount timeout MUST be retained and materialized (#16)");
 
   // #17: Native terminal action in client/panel.tsx MUST be gated strictly on `open-native-terminal` (NOT `open-ssh-terminal`!)
-  const panelSrc = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8");
+  const panelSrc = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(
     panelSrc.includes('const supportsExternalTerminalAction =\n    !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-native-terminal");'),
     "Native terminal action MUST gate strictly on open-native-terminal, keeping SSH independently available (#17)",
@@ -4408,7 +4410,7 @@ test("Round 5 Final Fixes (#1–#13): multi-drive UNC alias, Windows alias verif
     async (_f, args) => ({ stdout: args[0] === "mount" ? gioMountOut : "standard::type: 1\n" }),
   );
   assert.equal(gvfsWrongType.live, false, "Stale GVFS folder turned regular file MUST fail closed when directory is required (#8)");
-  const resolveSrcR5 = readFileSync(join(repoRoot, "server/desktop/resolve.ts"), "utf8");
+  const resolveSrcR5 = readFileSync(join(repoRoot, "server/desktop/resolve.ts"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(
     resolveSrcR5.includes("gvfsRequiredKind") && !resolveSrcR5.includes("if (reusableSnapshot) {\n          const targeted = await this.discovery.verifySelectedMountLive(\n            match,"),
     "URI-only GVFS openAction MUST run targeted target-URI check in BOTH fresh and aged/2-step paths (#8)",
