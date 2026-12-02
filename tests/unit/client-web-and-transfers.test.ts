@@ -11301,3 +11301,199 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
   detachGuard();
   assert.equal(cancelCount, 1);
 });
+
+test("Round 7 P1 fixes: private startup status channel immune to shell clear, cancellation during final capture/poll kills handle, and nested workspace paths preserve significant spaces", async () => {
+  const { actions } = await loadClientModules();
+
+  // R7 P1 #1a: buildIntegratedTerminalCreateOptions with statusFilePath emits ZERO stdout OK markers and writes to private status file
+  const zshStatusOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-1",
+    "/Users/alice",
+    "/Users/alice/repo",
+    "posix",
+    "/bin/zsh",
+    null,
+    { statusFilePath: "/tmp/fp-term-status/tok1.txt" },
+  );
+  assert.ok(zshStatusOpts && zshStatusOpts.command === "/bin/zsh");
+  assert.equal(zshStatusOpts.args?.[0], "-f");
+  assert.equal(zshStatusOpts.args?.[1], "-c");
+  assert.ok(
+    zshStatusOpts.args?.[2]?.includes('printf "OK\\n" > "$2"') &&
+      !zshStatusOpts.args?.[2]?.includes("===FP_TERM_CD_OK:") &&
+      zshStatusOpts.args?.[5] === "/tmp/fp-term-status/tok1.txt",
+    `POSIX zsh status-file wrapper MUST write OK\\n to $2 without stdout marker noise, got: ${JSON.stringify(zshStatusOpts.args)}`,
+  );
+
+  const shStatusOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-1",
+    "/srv/other",
+    "/srv/repo",
+    "posix",
+    "/bin/bash",
+    null,
+    { statusFilePath: "/tmp/fp-term-status/tok2.txt" },
+  );
+  assert.ok(shStatusOpts && shStatusOpts.command === "/bin/sh");
+  assert.ok(
+    shStatusOpts.args?.[1]?.includes('printf "OK\\n" > "$2"') &&
+      !shStatusOpts.args?.[1]?.includes("===FP_TERM_CD_OK:") &&
+      shStatusOpts.args?.[4] === "/tmp/fp-term-status/tok2.txt" &&
+      shStatusOpts.args?.[5] === "/bin/bash",
+  );
+
+  const winStatusOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-1",
+    "Z:\\repo",
+    "C:\\Work\\App",
+    "win32",
+    null,
+    null,
+    { statusFilePath: "C:\\Users\\alice\\.paseo\\plugin-data\\folder\\term-status\\tok3.txt" },
+  );
+  assert.ok(winStatusOpts && winStatusOpts.args?.[1] === "-EncodedCommand");
+  const decodedWinStatus = Buffer.from(winStatusOpts.args?.[2] ?? "", "base64").toString("utf16le");
+  assert.ok(
+    decodedWinStatus.includes("[IO.File]::WriteAllText") &&
+      decodedWinStatus.includes("'OK'+[char]10") &&
+      decodedWinStatus.includes("'ERR:'+$m+[char]10") &&
+      !decodedWinStatus.includes("===FP_TERM_CD_OK:") &&
+      !decodedWinStatus.includes("`"),
+    `Windows status-file wrapper MUST write OK/ERR via [IO.File]::WriteAllText with zero backticks or stdout markers, got: ${decodedWinStatus}`,
+  );
+
+  // R7 P1 #1b: verifyWrappedIntegratedTerminalStartup with pollStatus succeeds even when terminal screen is cleared/empty!
+  let pollStep = 0;
+  let cleanupCalls = 0;
+  let killCalls = 0;
+  await actions.verifyWrappedIntegratedTerminalStartup(
+    {
+      capture: async () => ({ lines: [] }),
+      refresh: async () => ({ id: "t-cleared" }),
+      kill: async () => {
+        killCalls += 1;
+      },
+    },
+    "/Users/alice",
+    {
+      pollStatus: async () => {
+        pollStep += 1;
+        return pollStep >= 2 ? { status: "ok" } : { status: "pending" };
+      },
+      cleanupStatus: () => {
+        cleanupCalls += 1;
+      },
+      deadlineMs: 300,
+      pollIntervalMs: 5,
+      captureTimeoutMs: 50,
+    },
+  );
+  assert.equal(killCalls, 0, "Healthy terminal whose screen was cleared MUST NOT be killed");
+  assert.equal(cleanupCalls, 1, "Status channel cleanup MUST run exactly once after success");
+
+  // R7 P1 #1c: pollStatus error immediately kills handle, cleans up, and propagates exact error message
+  let errKillCalls = 0;
+  let errCleanupCalls = 0;
+  await assert.rejects(
+    () =>
+      actions.verifyWrappedIntegratedTerminalStartup(
+        {
+          capture: async () => ({ lines: [] }),
+          refresh: async () => ({ id: "t-err" }),
+          kill: async () => {
+            errKillCalls += 1;
+          },
+        },
+        "/missing",
+        {
+          pollStatus: async () => ({ status: "error", error: "Cannot change directory: /missing" }),
+          cleanupStatus: () => {
+            errCleanupCalls += 1;
+          },
+          deadlineMs: 300,
+          pollIntervalMs: 5,
+          captureTimeoutMs: 50,
+        },
+      ),
+    /Cannot change directory: \/missing/,
+  );
+  assert.equal(errKillCalls, 1);
+  assert.equal(errCleanupCalls, 1);
+
+  // R7 P1 #2a: Cancellation DURING the final post-deadline capture MUST kill the handle and throw TerminalLaunchCancelledError!
+  let cancelledDuringFinal = false;
+  let finalCancelKills = 0;
+  await assert.rejects(
+    () =>
+      actions.verifyWrappedIntegratedTerminalStartup(
+        {
+          capture: async () => {
+            // Delay past deadlineMs (10ms) and flip cancelled BEFORE returning OK marker!
+            await new Promise<void>((r) => setTimeout(r, 25));
+            cancelledDuringFinal = true;
+            return { lines: ["===FP_TERM_CD_OK:lateok==="] };
+          },
+          refresh: async () => ({ id: "t-late-cancel" }),
+          kill: async () => {
+            finalCancelKills += 1;
+          },
+        },
+        "/outside",
+        {
+          startupToken: "lateok",
+          deadlineMs: 10,
+          pollIntervalMs: 5,
+          captureTimeoutMs: 80,
+          isCancelled: () => cancelledDuringFinal,
+        },
+      ),
+    (err: unknown) => err instanceof actions.TerminalLaunchCancelledError,
+  );
+  assert.equal(finalCancelKills, 1, "Terminal cancelled during final capture MUST be killed (never leaked!)");
+
+  // R7 P1 #2b: createTerminalLaunchQueue kills a newly created handle if cancelAll() raced with createFn resolution!
+  let resolveSlowCreate!: (h: { id: string; kill: () => Promise<void> }) => void;
+  let lateCreateKilled = 0;
+  const killOnCancelQ = actions.createTerminalLaunchQueue<{ id: string; kill: () => Promise<void> }>(
+    () =>
+      new Promise((resolve) => {
+        resolveSlowCreate = resolve;
+      }),
+    () => undefined,
+  );
+  const lateCancelP = killOnCancelQ.enqueue("/repo/a");
+  killOnCancelQ.cancelAll();
+  resolveSlowCreate({
+    id: "term-late",
+    kill: async () => {
+      lateCreateKilled += 1;
+    },
+  });
+  await assert.rejects(lateCancelP, (err: unknown) => err instanceof actions.TerminalLaunchCancelledError);
+  assert.equal(lateCreateKilled, 1, "Queue MUST kill handles whose createFn resolved after cancelAll()");
+
+  // R7 P1 #3: collectOtherWorkspaceDirsOnHost MUST preserve significant trailing/leading spaces on POSIX workspace paths!
+  const spacedWsScan = await actions.collectOtherWorkspaceDirsOnHost(
+    async () => ({
+      entries: [
+        { id: "wks-cur", workspaceDirectory: "/repo" },
+        { id: "wks-spaced", workspaceDirectory: "/repo/subproject " },
+        { id: "wks-lead", directory: "/repo/ leading" },
+      ],
+      pageInfo: { nextCursor: null, hasMore: false },
+    }),
+    "wks-cur",
+  );
+  assert.equal(spacedWsScan.complete, true);
+  assertDeepEqualPlain(spacedWsScan.dirs, ["/repo/subproject ", "/repo/ leading"]);
+  assert.equal(
+    actions.isDirOwnedByWorkspaceRoot("/repo", "/repo/subproject /src", spacedWsScan.dirs, "posix"),
+    false,
+    "Subdirectory beneath nested workspace '/repo/subproject ' MUST be recognized as owned by the nested workspace!",
+  );
+  assert.equal(
+    actions.isDirOwnedByWorkspaceRoot("/repo", "/repo/subproject/src", spacedWsScan.dirs, "posix"),
+    true,
+    "Unrelated sibling '/repo/subproject/src' (without trailing space) MUST still belong to '/repo'",
+  );
+});

@@ -36,6 +36,8 @@ import {
   rootsRevoke,
   searchStart,
   sessionOpen,
+  terminalStartupPoll,
+  terminalStartupPrepare,
   transferAbort,
   transferStatus,
   trashList,
@@ -421,6 +423,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(desktopClipboardStage, async (input) => {
     await ensureReady();
     return service.desktopClipboard.stageForRemoteUpload(input);
+  });
+  server.handle(terminalStartupPrepare, async (input) => {
+    await ensureReady();
+    return service.prepareTerminalStartup(input.session);
+  });
+  server.handle(terminalStartupPoll, async (input) => {
+    await ensureReady();
+    return service.pollTerminalStartup(input.session, input.token, Boolean(input.cleanup));
   });
 
   return async () => {

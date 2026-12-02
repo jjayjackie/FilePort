@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,6 +40,7 @@ import {
 } from "../../server/desktop/mounts/win32";
 import { DesktopActionResolver } from "../../server/desktop/resolve";
 import { RootManager } from "../../server/roots";
+import { FilePortService } from "../../server/service";
 import {
   computeWindowsMountId,
   doesDiscoveredMountMatchIdentity,
@@ -5474,5 +5476,127 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
     } finally {
       rmSync(tmpR1Win, { recursive: true, force: true });
     }
+  }
+});
+
+test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup status RPCs are idempotent & fail-closed, and Windows SSH direct/stdin paths enforce absolute $dlAt deadline before spawning", async () => {
+  // 1. Server prepareTerminalStartup + pollTerminalStartup lifecycle (pending -> OK + idempotent retry + cleanup, ERR, symlink rejection, wrong-session rejection)
+  const tmpSvc = mkdtempSync(join(tmpdir(), "fp-r7-term-status-"));
+  const wsDir = join(tmpSvc, "ws");
+  const dataDir = join(tmpSvc, "data");
+  mkdirSync(wsDir, { recursive: true });
+  const svc = new FilePortService({
+    dataDir,
+    resolveWorkspaceDirectory: async () => wsDir,
+  });
+  try {
+    await svc.init();
+    const { session: sess1 } = await svc.roots.openSession("wks-r7-1", wsDir);
+    const { session: sess2 } = await svc.roots.openSession("wks-r7-2", wsDir);
+
+    // a) Pending -> partial write without newline stays pending -> complete OK\n resolves & unlinks file & remains idempotent until cleanup!
+    const prepOk = await svc.prepareTerminalStartup(sess1.sessionId);
+    assertDeepEqualPlain(await svc.pollTerminalStartup(sess1.sessionId, prepOk.token), { status: "pending" });
+    writeFileSync(prepOk.statusPath, "OK", "utf8");
+    assertDeepEqualPlain(await svc.pollTerminalStartup(sess1.sessionId, prepOk.token), { status: "pending" });
+    writeFileSync(prepOk.statusPath, "OK\n", "utf8");
+    assertDeepEqualPlain(await svc.pollTerminalStartup(sess1.sessionId, prepOk.token), { status: "ok" });
+    assert.equal(existsSync(prepOk.statusPath), false, "Status file MUST be unlinked immediately once read");
+    assertDeepEqualPlain(
+      await svc.pollTerminalStartup(sess1.sessionId, prepOk.token),
+      { status: "ok" },
+      "Repeated poll before cleanup MUST remain idempotent across slow RPC retries",
+    );
+    // Cross-session access MUST be rejected!
+    const wrongSess = await svc.pollTerminalStartup(sess2.sessionId, prepOk.token);
+    assert.equal(wrongSess.status, "error");
+    // Explicit cleanup frees the token!
+    await svc.pollTerminalStartup(sess1.sessionId, prepOk.token, true);
+    assert.equal((await svc.pollTerminalStartup(sess1.sessionId, prepOk.token)).status, "error");
+
+    // b) Error response surfaces trimmed error detail and unlinks status file
+    const prepErr = await svc.prepareTerminalStartup(sess1.sessionId);
+    writeFileSync(prepErr.statusPath, "ERR:Cannot change directory: /nope\n", "utf8");
+    assertDeepEqualPlain(await svc.pollTerminalStartup(sess1.sessionId, prepErr.token), {
+      status: "error",
+      error: "Cannot change directory: /nope",
+    });
+    assert.equal(existsSync(prepErr.statusPath), false);
+
+    // c) Symlink planted at statusPath MUST be rejected and unlinked (POSIX)
+    if (process.platform !== "win32") {
+      const prepSym = await svc.prepareTerminalStartup(sess1.sessionId);
+      const decoy = join(tmpSvc, "decoy.txt");
+      writeFileSync(decoy, "OK\n", "utf8");
+      symlinkSync(decoy, prepSym.statusPath);
+      const symRes = await svc.pollTerminalStartup(sess1.sessionId, prepSym.token);
+      assert.equal(symRes.status, "error");
+      assert.match(symRes.error ?? "", /unsafe/i);
+      assert.equal(existsSync(prepSym.statusPath), false);
+    }
+  } finally {
+    await svc.dispose();
+    rmSync(tmpSvc, { recursive: true, force: true });
+  }
+
+  // 2. R7 P1 #4: Direct AND stdin Windows SSH launch commands enforce absolute UTC epoch deadline $dlAt before spawning wt.exe / ssh.exe!
+  const env = await loadZeroInstallBundle({});
+  const targetEpoch = Date.now() + 8_000;
+  const directWithEpoch = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "dev@box"],
+    "wt",
+    24_000,
+    4_000,
+    false,
+    targetEpoch,
+  );
+  assert.equal(directWithEpoch.mode, "direct");
+  assert.ok(
+    directWithEpoch.script.includes(`$dlAt=[int64]${Math.floor(targetEpoch)};`),
+    "Direct Windows SSH launch command MUST embed absolute UTC epoch deadline $dlAt",
+  );
+  assert.ok(
+    directWithEpoch.script.includes("[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()") &&
+      directWithEpoch.script.includes("FpBlk 'LAUNCH_TIMEOUT'"),
+    "Windows SSH launch body MUST abort with LAUNCH_TIMEOUT before spawning wt.exe or ssh.exe when $dlAt has insufficient time remaining",
+  );
+  const stdinWithEpoch = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "-t", "dev@box", `cd '/${"a".repeat(7000)}' && exec sh`],
+    "wt",
+    24_000,
+    4_000,
+    false,
+    targetEpoch,
+  );
+  assert.equal(stdinWithEpoch.mode, "stdin");
+  assert.ok(stdinWithEpoch.stdinInput.includes(`\nAT=${Math.floor(targetEpoch)}\nGO\n`));
+
+  const localDesktopSrc = readFileSync(join(repoRoot, "client", "local-desktop.ts"), "utf8");
+  assert.ok(
+    localDesktopSrc.includes('if (code === "LAUNCH_TIMEOUT")') &&
+      localDesktopSrc.includes("WIN_SSH_EPOCH_DELIVERY_RESERVE_MS"),
+    "Client launch parser MUST map LAUNCH_TIMEOUT to timeout status and compute epoch reserve",
+  );
+
+  // Live Windows CI check: expired $dlAt aborts cleanly with LAUNCH_TIMEOUT BEFORE spawning wt.exe or ssh.exe!
+  if (process.platform === "win32") {
+    const expiredCmd = env.localDesktop.buildWindowsSshLaunchCommand(
+      ["ssh", "dev@box"],
+      "wt",
+      24_000,
+      4_000,
+      false,
+      Date.now() - 2_000,
+    );
+    assert.equal(expiredCmd.mode, "direct");
+    const outExpired = execFileSync(
+      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      expiredCmd.args,
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.ok(
+      outExpired.includes("===FP_LAUNCH_BLOCKED=LAUNCH_TIMEOUT==="),
+      `Expired $dlAt direct Windows SSH launch MUST abort cleanly with LAUNCH_TIMEOUT before spawning SSH, got: ${outExpired}`,
+    );
   }
 });

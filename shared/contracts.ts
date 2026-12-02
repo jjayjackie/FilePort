@@ -773,3 +773,27 @@ export const desktopClipboardStage = defineRpc({
     reason: z.string().max(256).optional(),
   }),
 });
+
+export const terminalStartupPrepare = defineRpc({
+  name: "terminal.startup-prepare",
+  input: z.strictObject({
+    session: CapSchema,
+  }),
+  output: z.strictObject({
+    token: CapSchema,
+    statusPath: PathStringSchema,
+  }),
+});
+
+export const terminalStartupPoll = defineRpc({
+  name: "terminal.startup-poll",
+  input: z.strictObject({
+    session: CapSchema,
+    token: CapSchema,
+    cleanup: z.boolean().optional(),
+  }),
+  output: z.strictObject({
+    status: z.enum(["pending", "ok", "error"]),
+    error: z.string().max(1024).optional(),
+  }),
+});

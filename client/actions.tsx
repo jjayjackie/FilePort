@@ -12,6 +12,8 @@ import {
   jobCancel,
   jobStatus,
   opStatus,
+  terminalStartupPoll,
+  terminalStartupPrepare,
   transferAbort,
   transferStatus,
   trashList,
@@ -159,6 +161,10 @@ export function createTerminalLaunchQueue<THandle extends { id: string }>(
         try {
           const handle = await createFn(next.cwd, isCancelled);
           if (isCancelled()) {
+            const killable = handle as { kill?: () => Promise<void> };
+            if (typeof killable.kill === "function") {
+              void killable.kill().catch(() => undefined);
+            }
             next.reject(new TerminalLaunchCancelledError());
             continue;
           }
@@ -437,9 +443,9 @@ export async function collectOtherWorkspaceDirsOnHost(
       if (!entry || entry.id === currentWorkspaceId) continue;
       const rawDir =
         typeof entry.workspaceDirectory === "string" && entry.workspaceDirectory.trim().length > 0
-          ? entry.workspaceDirectory.trim()
+          ? entry.workspaceDirectory
           : typeof entry.directory === "string" && entry.directory.trim().length > 0
-            ? entry.directory.trim()
+            ? entry.directory
             : null;
       if (rawDir) {
         dirs.push(rawDir);
@@ -463,9 +469,13 @@ export async function collectOtherWorkspaceDirsOnHost(
 
 /**
  * Verifies a wrapped integrated terminal startup (out-of-workspace, nested-workspace, or Windows UNC)
- * before focusing the tab: waits until the per-launch `===FP_TERM_CD_OK:<token>===` marker confirms
- * `Set-Location` / `cd` succeeded, or kills the handle and throws immediately on `===FP_TERM_CD_ERR===`,
- * early process exit, cancellation, or startup deadline expiration (never focusing a broken/slow-failing tab!).
+ * before focusing the tab:
+ * - Preferred path (`pollStatus`): polls FilePort's private owner-only status file on the host
+ *   (100% immune to shell startup `clear`/`cls`/`Clear-Host` or verbose MOTDs, with zero marker noise
+ *   printed to the user's terminal).
+ * - Fallback path (`startupToken`): checks rendered capture for `===FP_TERM_CD_OK:<token>===`.
+ * Kills the terminal and throws immediately on `ERR:` / `===FP_TERM_CD_ERR===`, early process exit,
+ * cancellation (checked after EVERY async boundary, including the final capture/poll), or timeout.
  */
 export async function verifyWrappedIntegratedTerminalStartup(
   handle: {
@@ -476,6 +486,8 @@ export async function verifyWrappedIntegratedTerminalStartup(
   targetCwd: string,
   options?: {
     startupToken?: string | null;
+    pollStatus?: () => Promise<{ status: "pending" | "ok" | "error"; error?: string } | null>;
+    cleanupStatus?: () => void;
     deadlineMs?: number;
     pollIntervalMs?: number;
     captureTimeoutMs?: number;
@@ -484,13 +496,31 @@ export async function verifyWrappedIntegratedTerminalStartup(
 ): Promise<void> {
   const startupToken = options?.startupToken?.trim() || "";
   const okMarker = startupToken ? `${INTEGRATED_TERM_CD_OK_PREFIX}${startupToken}===` : "";
+  const pollStatusFn = options?.pollStatus;
   const deadlineMs = options?.deadlineMs ?? 5_000;
   const pollIntervalMs = options?.pollIntervalMs ?? 75;
   const capTimeout = options?.captureTimeoutMs ?? 180;
   const deadline = Date.now() + deadlineMs;
+  let cleanedUp = false;
+  const cleanupQuietly = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      options?.cleanupStatus?.();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  };
   const killQuietly = () => {
     if (typeof handle.kill === "function") {
       void handle.kill().catch(() => undefined);
+    }
+  };
+  const throwIfCancelled = () => {
+    if (options?.isCancelled?.()) {
+      cleanupQuietly();
+      killQuietly();
+      throw new TerminalLaunchCancelledError();
     }
   };
   const extractErr = (lines?: string[]): string | null => {
@@ -516,58 +546,118 @@ export async function verifyWrappedIntegratedTerminalStartup(
       new Promise<null>((resolve) => setTimeout(() => resolve(null), wait)),
     ]);
   };
+  let inFlightPoll: Promise<{ status: "pending" | "ok" | "error"; error?: string } | null> | null = null;
+  const safePollStatus = async (
+    remMs: number,
+  ): Promise<{ status: "pending" | "ok" | "error"; error?: string } | null> => {
+    if (typeof pollStatusFn !== "function") return null;
+    if (!inFlightPoll) {
+      const pending = pollStatusFn()
+        .catch(() => null)
+        .finally(() => {
+          if (inFlightPoll === pending) {
+            inFlightPoll = null;
+          }
+        });
+      inFlightPoll = pending;
+    }
+    const wait = Math.max(1, Math.min(Math.max(capTimeout, 500), remMs));
+    return Promise.race([
+      inFlightPoll,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), wait)),
+    ]);
+  };
 
-  while (true) {
-    if (options?.isCancelled?.()) {
-      killQuietly();
-      throw new TerminalLaunchCancelledError();
+  try {
+    while (true) {
+      throwIfCancelled();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+
+      if (pollStatusFn) {
+        const st = await safePollStatus(remaining);
+        throwIfCancelled();
+        if (st?.status === "ok") {
+          return;
+        }
+        if (st?.status === "error") {
+          killQuietly();
+          throw new Error(st.error || `Cannot open integrated terminal at ${targetCwd}`);
+        }
+      } else {
+        const cap = await safeCapture(remaining);
+        throwIfCancelled();
+        const errMsg = extractErr(cap?.lines);
+        if (errMsg) {
+          killQuietly();
+          throw new Error(errMsg);
+        }
+        if (okMarker && hasOkMarker(cap?.lines)) {
+          return;
+        }
+      }
+
+      if (typeof handle.refresh === "function") {
+        const refreshRem = Math.max(1, Math.min(capTimeout, deadline - Date.now()));
+        const alive = await Promise.race([
+          handle.refresh().catch(() => "err" as const),
+          new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), refreshRem)),
+        ]);
+        throwIfCancelled();
+        if (alive === null) {
+          let finalErr: string | null = null;
+          if (pollStatusFn) {
+            const finalSt = await safePollStatus(Math.max(capTimeout, 400));
+            throwIfCancelled();
+            if (finalSt?.status === "error") {
+              finalErr = finalSt.error || `Cannot open integrated terminal at ${targetCwd}`;
+            }
+          }
+          if (!finalErr) {
+            const finalCap = await safeCapture(capTimeout);
+            throwIfCancelled();
+            finalErr =
+              extractErr(finalCap?.lines) ?? `Integrated terminal exited immediately while opening ${targetCwd}`;
+          }
+          throw new Error(finalErr);
+        }
+      }
+
+      const afterCheck = deadline - Date.now();
+      if (afterCheck <= 0) break;
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), Math.min(pollIntervalMs, afterCheck)));
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    const cap = await safeCapture(remaining);
-    if (options?.isCancelled?.()) {
+
+    throwIfCancelled();
+    if (pollStatusFn) {
+      const finalSt = await safePollStatus(Math.max(capTimeout, 400));
+      throwIfCancelled();
+      if (finalSt?.status === "error") {
+        killQuietly();
+        throw new Error(finalSt.error || `Cannot open integrated terminal at ${targetCwd}`);
+      }
+      if (finalSt?.status === "ok") {
+        return;
+      }
       killQuietly();
-      throw new TerminalLaunchCancelledError();
+      throw new Error(`Timed out confirming directory change while opening integrated terminal at ${targetCwd}`);
     }
-    const errMsg = extractErr(cap?.lines);
-    if (errMsg) {
+
+    const finalCap = await safeCapture(capTimeout);
+    throwIfCancelled();
+    const finalErr = extractErr(finalCap?.lines);
+    if (finalErr) {
       killQuietly();
-      throw new Error(errMsg);
+      throw new Error(finalErr);
     }
-    if (okMarker && hasOkMarker(cap?.lines)) {
+    if (okMarker && hasOkMarker(finalCap?.lines)) {
       return;
     }
-    if (typeof handle.refresh === "function") {
-      const refreshRem = Math.max(1, Math.min(capTimeout, deadline - Date.now()));
-      const alive = await Promise.race([
-        handle.refresh().catch(() => "err" as const),
-        new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), refreshRem)),
-      ]);
-      if (options?.isCancelled?.()) {
-        killQuietly();
-        throw new TerminalLaunchCancelledError();
-      }
-      if (alive === null) {
-        const finalCap = await safeCapture(capTimeout);
-        const finalErr = extractErr(finalCap?.lines) ?? `Integrated terminal exited immediately while opening ${targetCwd}`;
-        throw new Error(finalErr);
-      }
-    }
-    const afterCheck = deadline - Date.now();
-    if (afterCheck <= 0) break;
-    await new Promise<void>((resolve) => setTimeout(() => resolve(), Math.min(pollIntervalMs, afterCheck)));
-  }
-  const finalCap = await safeCapture(capTimeout);
-  const finalErr = extractErr(finalCap?.lines);
-  if (finalErr) {
     killQuietly();
-    throw new Error(finalErr);
+    throw new Error(`Timed out confirming directory change while opening integrated terminal at ${targetCwd}`);
+  } finally {
+    cleanupQuietly();
   }
-  if (okMarker && hasOkMarker(finalCap?.lines)) {
-    return;
-  }
-  killQuietly();
-  throw new Error(`Timed out confirming directory change while opening integrated terminal at ${targetCwd}`);
 }
 
 /**
@@ -577,8 +667,9 @@ export async function verifyWrappedIntegratedTerminalStartup(
  *   passes `{ workspaceId, cwd: normTarget }` directly for native shell startup.
  * - Out-of-tree, under a deeper active nested workspace, or unverified subdirectory when workspace
  *   enumeration was incomplete: keeps `cwd: normWs` so Paseo v0.18.1 tab reconciliation never drops
- *   the tab, emits per-launch `===FP_TERM_CD_OK:<token>===` after `cd` / `Set-Location` succeeds,
- *   and exits 1 with `===FP_TERM_CD_ERR===` on failure.
+ *   the tab. When `statusFilePath` is provided, writes `OK\n` / `ERR:<msg>\n` to the private host
+ *   status file (immune to shell `clear`/`cls` and keeping the terminal output clean); otherwise
+ *   emits per-launch `===FP_TERM_CD_OK:<token>===` / `===FP_TERM_CD_ERR===`.
  * - Windows direct UNC (`\\server\share\...`), out-of-tree, or nested-workspace targets: launches a trusted
  *   UNC-capable PowerShell (`pwsh.exe` or `powershell.exe`, never `cmd.exe`) with `Set-Location -ErrorAction Stop`.
  */
@@ -589,12 +680,23 @@ export function buildIntegratedTerminalCreateOptions(
   flavor: PlatformFlavor = "posix",
   defaultShell?: string | null,
   otherWorkspaceDirs?: readonly string[] | null,
-  startupOptions?: { workspaceLookupComplete?: boolean; startupToken?: string | null },
+  startupOptions?: {
+    workspaceLookupComplete?: boolean;
+    startupToken?: string | null;
+    statusFilePath?: string | null;
+  },
 ): IntegratedTerminalCreateOptions | null {
   if (!targetCwd || targetCwd.includes("\0")) return null;
   const rawToken = startupOptions?.startupToken?.trim() ?? "";
   const safeToken = /^[a-zA-Z0-9_-]{4,64}$/.test(rawToken) ? rawToken : "ok";
   const okMarker = `${INTEGRATED_TERM_CD_OK_PREFIX}${safeToken}===`;
+  const rawStatusPath = startupOptions?.statusFilePath ?? "";
+  const statusFilePath =
+    rawStatusPath.length > 0 &&
+    !rawStatusPath.includes("\0") &&
+    !TERMINAL_CONTROL_CHAR_RE.test(rawStatusPath)
+      ? rawStatusPath
+      : null;
   const lookupComplete = startupOptions?.workspaceLookupComplete ?? true;
 
   if (flavor === "win32") {
@@ -614,7 +716,9 @@ export function buildIntegratedTerminalCreateOptions(
     const recordedCwd = ownedByWorkspace ? normTarget : normWs!;
     const winPsExe = resolveSafeWindowsPowerShell(defaultShell);
     const targetB64 = encodeUtf8Base64(normTarget);
-    const psStartup = `$fpEap=$ErrorActionPreference;try{Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'))) -ErrorAction Stop;Write-Output '${okMarker}'}catch{[Console]::Error.WriteLine('${INTEGRATED_TERM_CD_ERR_MARKER}'+$_.Exception.Message);exit 1};$ErrorActionPreference=$fpEap`;
+    const psStartup = statusFilePath
+      ? `$fpEap=$ErrorActionPreference;try{Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'))) -ErrorAction Stop;[IO.File]::WriteAllText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodeUtf8Base64(statusFilePath)}')),'OK'+[char]10)}catch{$m=($_.Exception.Message -replace '[\\r\\n]+',' ');try{[IO.File]::WriteAllText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodeUtf8Base64(statusFilePath)}')),'ERR:'+$m+[char]10)}catch{};[Console]::Error.WriteLine('${INTEGRATED_TERM_CD_ERR_MARKER}'+$m);exit 1};$ErrorActionPreference=$fpEap`
+      : `$fpEap=$ErrorActionPreference;try{Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'))) -ErrorAction Stop;Write-Output '${okMarker}'}catch{[Console]::Error.WriteLine('${INTEGRATED_TERM_CD_ERR_MARKER}'+$_.Exception.Message);exit 1};$ErrorActionPreference=$fpEap`;
     return {
       workspaceId,
       cwd: recordedCwd,
@@ -635,6 +739,21 @@ export function buildIntegratedTerminalCreateOptions(
   }
   const shellPath = sanitizePosixShellPath(defaultShell);
   if (shellPath && isZshShellPath(shellPath)) {
+    if (statusFilePath) {
+      return {
+        workspaceId,
+        cwd: normWs,
+        command: shellPath,
+        args: [
+          "-f",
+          "-c",
+          `builtin cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "$0"`,
+          shellPath,
+          normTarget,
+          statusFilePath,
+        ],
+      };
+    }
     return {
       workspaceId,
       cwd: normWs,
@@ -647,6 +766,29 @@ export function buildIntegratedTerminalCreateOptions(
         normTarget,
         safeToken,
       ],
+    };
+  }
+  if (statusFilePath) {
+    return {
+      workspaceId,
+      cwd: normWs,
+      command: "/bin/sh",
+      args: shellPath
+        ? [
+            "-c",
+            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "$3"`,
+            "fp-cd",
+            normTarget,
+            statusFilePath,
+            shellPath,
+          ]
+        : [
+            "-c",
+            `cd -- "$1" || { printf "ERR:Cannot change directory: %s\\n" "$1" > "$2" 2>/dev/null || true; printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; printf "OK\\n" > "$2" 2>/dev/null || true; exec "\${SHELL:-/bin/sh}"`,
+            "fp-cd",
+            normTarget,
+            statusFilePath,
+          ],
     };
   }
   return {
@@ -741,10 +883,21 @@ export function installFocusRetryCancelGuard(
 export function useOpenPaseoTerminalAtDir(
   hostId: string,
   workspaceId: string,
-  options?: { workspaceDir?: string | null; pathFlavor?: PlatformFlavor; defaultShell?: string | null },
+  options?: {
+    workspaceDir?: string | null;
+    pathFlavor?: PlatformFlavor;
+    defaultShell?: string | null;
+    sessionId?: string | null;
+  },
 ) {
   const paseo = usePaseo();
   const toast = useToast();
+  const callStartupPrepare = useRpc(terminalStartupPrepare);
+  const callStartupPoll = useRpc(terminalStartupPoll);
+  const callStartupPrepareRef = useRef(callStartupPrepare);
+  callStartupPrepareRef.current = callStartupPrepare;
+  const callStartupPollRef = useRef(callStartupPoll);
+  callStartupPollRef.current = callStartupPoll;
   const terminals = useTerminals({
     hosts: [hostId],
     where: (terminal) => terminal.workspace.id === workspaceId,
@@ -757,6 +910,8 @@ export function useOpenPaseoTerminalAtDir(
   pathFlavorRef.current = options?.pathFlavor ?? "posix";
   const defaultShellRef = useRef<string | null>(options?.defaultShell ?? null);
   defaultShellRef.current = options?.defaultShell ?? null;
+  const sessionIdRef = useRef<string | null>(options?.sessionId ?? null);
+  sessionIdRef.current = options?.sessionId ?? null;
   const scopeKey = `${hostId}::${workspaceId}`;
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
@@ -873,7 +1028,7 @@ export function useOpenPaseoTerminalAtDir(
             throw new TerminalLaunchCancelledError();
           }
           const startupToken = randomUuidClient().replace(/-/g, "").slice(0, 16);
-          const createOpts = buildIntegratedTerminalCreateOptions(
+          let createOpts = buildIntegratedTerminalCreateOptions(
             workspaceId,
             targetCwd,
             wsDir,
@@ -885,16 +1040,74 @@ export function useOpenPaseoTerminalAtDir(
           if (!createOpts) {
             throw new Error("Cannot open integrated terminal at a directory containing unsupported control characters");
           }
-          const handle = await paseo.terminals.create(createOpts);
+          const activeSession = sessionIdRef.current;
+          let preparedStartup: { token: string; statusPath: string } | null = null;
+          const cleanupPrepared = () => {
+            if (!preparedStartup || !activeSession) return;
+            const tok = preparedStartup.token;
+            preparedStartup = null;
+            void callStartupPollRef.current({ session: activeSession, token: tok, cleanup: true }).catch(() => undefined);
+          };
+          if (createOpts.command && activeSession) {
+            const prep = await Promise.race([
+              callStartupPrepareRef.current({ session: activeSession }).catch(() => null),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_000)),
+            ]);
+            if (prep) {
+              preparedStartup = prep;
+              if (checkCancelled()) {
+                cleanupPrepared();
+                throw new TerminalLaunchCancelledError();
+              }
+              const withStatusOpts = buildIntegratedTerminalCreateOptions(
+                workspaceId,
+                targetCwd,
+                wsDir,
+                flavor,
+                hostShell,
+                wsScan.dirs,
+                {
+                  workspaceLookupComplete: wsScan.complete,
+                  startupToken,
+                  statusFilePath: prep.statusPath,
+                },
+              );
+              if (withStatusOpts) {
+                createOpts = withStatusOpts;
+              } else {
+                cleanupPrepared();
+              }
+            } else if (checkCancelled()) {
+              throw new TerminalLaunchCancelledError();
+            }
+          }
+          let handle: Awaited<ReturnType<typeof paseo.terminals.create>>;
+          try {
+            handle = await paseo.terminals.create(createOpts);
+          } catch (err) {
+            cleanupPrepared();
+            throw err;
+          }
           if (checkCancelled()) {
+            cleanupPrepared();
             void handle.kill().catch(() => undefined);
             throw new TerminalLaunchCancelledError();
           }
           if (createOpts.command) {
+            const activePrepToken = preparedStartup?.token ?? null;
             await verifyWrappedIntegratedTerminalStartup(handle, targetCwd, {
               startupToken,
+              pollStatus:
+                activePrepToken && activeSession
+                  ? () => callStartupPollRef.current({ session: activeSession, token: activePrepToken })
+                  : undefined,
+              cleanupStatus: activePrepToken ? cleanupPrepared : undefined,
               isCancelled: checkCancelled,
             });
+            if (checkCancelled()) {
+              void handle.kill().catch(() => undefined);
+              throw new TerminalLaunchCancelledError();
+            }
           }
           return handle;
         },

@@ -1,4 +1,6 @@
+import { lstat, readFile, unlink } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import { BASE64_RAW_CHUNK_BYTES, BINARY_CHUNK_BYTES } from "../shared/frames";
 import {
   HostSettingsSchema,
@@ -382,7 +384,113 @@ export class FilePortService {
     }
   }
 
+  private readonly pendingTermStartups = new Map<
+    string,
+    {
+      sessionId: string;
+      statusPath: string;
+      expiresAtMs: number;
+      resolved?: { status: "ok" | "error"; error?: string };
+    }
+  >();
+
+  private pruneExpiredTermStartups(now = Date.now()): void {
+    for (const [token, entry] of this.pendingTermStartups) {
+      if (entry.expiresAtMs <= now) {
+        this.pendingTermStartups.delete(token);
+        void unlink(entry.statusPath).catch(() => {});
+      }
+    }
+  }
+
+  async prepareTerminalStartup(sessionId: string): Promise<{ token: string; statusPath: string }> {
+    this.roots.requireSession(sessionId);
+    const now = Date.now();
+    this.pruneExpiredTermStartups(now);
+    while (this.pendingTermStartups.size >= 64) {
+      const oldest = this.pendingTermStartups.keys().next().value;
+      if (!oldest) break;
+      const entry = this.pendingTermStartups.get(oldest);
+      this.pendingTermStartups.delete(oldest);
+      if (entry) void unlink(entry.statusPath).catch(() => {});
+    }
+    const statusDir = join(this.dataDir, "term-status");
+    await ensurePrivateDir(statusDir);
+    const token = randomCap();
+    const statusPath = join(statusDir, `${token}.txt`);
+    this.pendingTermStartups.set(token, {
+      sessionId,
+      statusPath,
+      expiresAtMs: now + 30_000,
+    });
+    return { token, statusPath };
+  }
+
+  async pollTerminalStartup(
+    sessionId: string,
+    token: string,
+    cleanup = false,
+  ): Promise<{ status: "pending" | "ok" | "error"; error?: string }> {
+    this.roots.requireSession(sessionId);
+    this.pruneExpiredTermStartups();
+    const entry = this.pendingTermStartups.get(token);
+    if (!entry || entry.sessionId !== sessionId) {
+      return { status: "error", error: "Terminal startup status token expired or invalid" };
+    }
+    if (cleanup) {
+      this.pendingTermStartups.delete(token);
+      await unlink(entry.statusPath).catch(() => {});
+      return { status: "pending" };
+    }
+    if (entry.resolved) {
+      return entry.resolved;
+    }
+    let st;
+    try {
+      st = await lstat(entry.statusPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return { status: "pending" };
+      const resolved = { status: "error" as const, error: "Failed to read terminal startup status" };
+      entry.resolved = resolved;
+      return resolved;
+    }
+    const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 2048 || (myUid !== null && st.uid !== myUid)) {
+      await unlink(entry.statusPath).catch(() => {});
+      const resolved = { status: "error" as const, error: "Rejected unsafe terminal startup status file" };
+      entry.resolved = resolved;
+      return resolved;
+    }
+    const raw = await readFile(entry.statusPath, "utf8").catch(() => "");
+    if (!raw.includes("\n")) {
+      return { status: "pending" };
+    }
+    await unlink(entry.statusPath).catch(() => {});
+    const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (firstLine === "OK") {
+      const resolved = { status: "ok" as const };
+      entry.resolved = resolved;
+      return resolved;
+    }
+    if (firstLine.startsWith("ERR:")) {
+      const resolved = {
+        status: "error" as const,
+        error: firstLine.slice(4).trim().slice(0, 1000) || "Failed to change directory in integrated terminal",
+      };
+      entry.resolved = resolved;
+      return resolved;
+    }
+    const resolved = { status: "error" as const, error: "Unexpected terminal startup status response" };
+    entry.resolved = resolved;
+    return resolved;
+  }
+
   async dispose(): Promise<void> {
+    for (const entry of this.pendingTermStartups.values()) {
+      await unlink(entry.statusPath).catch(() => {});
+    }
+    this.pendingTermStartups.clear();
     this.jobs.dispose();
     await this.transfers.dispose();
     this.journal.dispose();

@@ -759,6 +759,7 @@ export function FilePortPanel({
     workspaceDir,
     pathFlavor: capabilities?.pathFlavor ?? "posix",
     defaultShell: capabilities?.defaultShell ?? null,
+    sessionId,
   });
   const [currentDir, setCurrentDir] = useState<DirectoryContext | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
