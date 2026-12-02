@@ -24,8 +24,8 @@ import {
   uploadPut64,
   wireEcho,
 } from "../shared/contracts";
-import { formatByteSize } from "../shared/frames";
-import type { MutationConflict, RootGrant, TransferPhase, TrashItem } from "../shared/schemas";
+import { formatByteSize, matchRemotePrefix, normalizePrefixPath, quotePosixSingleArg } from "../shared/frames";
+import type { MutationConflict, PlatformFlavor, RootGrant, TransferPhase, TrashItem } from "../shared/schemas";
 import { randomUuidClient } from "./crypto";
 import { messages } from "./messages";
 import type { TransferErrorCode, TransferItemState, TransferRpcBindings } from "./transfers";
@@ -223,48 +223,172 @@ export function useTransferRpc(): TransferRpcBindings {
 }
 
 /**
- * Creates Paseo integrated terminals at target `cwd`s in FIFO order (queueing rapid clicks
- * instead of dropping them) and tracks ONLY the latest user focus intent so an older terminal
- * arriving after a newer one can NEVER steal focus back!
+ * Returns true when `targetCwd` is identical to or strictly beneath `workspaceDir` at whole-segment
+ * boundaries (matching Paseo's `useWorkspaceTerminals` directory ownership scope).
  */
-export function useOpenPaseoTerminalAtDir(hostId: string, workspaceId: string) {
+export function isDirWithinWorkspaceRoot(
+  workspaceDir: string | null | undefined,
+  targetCwd: string,
+  flavor: PlatformFlavor = "posix",
+): boolean {
+  if (!workspaceDir || !targetCwd) return false;
+  return matchRemotePrefix(workspaceDir, targetCwd, flavor).matched;
+}
+
+/**
+ * Builds a shell-safe `cd` line to move an integrated terminal started at `workspaceDir` into an
+ * out-of-workspace directory (e.g., parent folder browsing). Returns `null` if the path contains
+ * control characters or unsafe quotes.
+ */
+export function buildIntegratedTerminalCdCommand(
+  targetCwd: string,
+  workspaceDir: string | null | undefined,
+  flavor: PlatformFlavor = "posix",
+): string | null {
+  if (!targetCwd || /[\r\n\0]/.test(targetCwd)) return null;
+  if (flavor === "win32") {
+    const normTarget = normalizePrefixPath(targetCwd, "win32");
+    if (!normTarget || normTarget.includes('"')) return null;
+    const normWs = workspaceDir ? normalizePrefixPath(workspaceDir, "win32") : "";
+    const targetDrive = /^[a-zA-Z]:/.test(normTarget) ? normTarget.slice(0, 2).toUpperCase() : "";
+    const wsDrive = /^[a-zA-Z]:/.test(normWs) ? normWs.slice(0, 2).toUpperCase() : "";
+    const driveSwitch = targetDrive && wsDrive && targetDrive !== wsDrive ? `${targetDrive}\r` : "";
+    return `${driveSwitch}cd "${normTarget}"\r`;
+  }
+  const normTarget = normalizePrefixPath(targetCwd, "posix");
+  if (!normTarget) return null;
+  return `cd -- ${quotePosixSingleArg(normTarget)}\r`;
+}
+
+const INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS = [140, 420, 900] as const;
+
+/**
+ * Creates Paseo integrated terminals at target `cwd`s in FIFO order (queueing rapid clicks
+ * instead of dropping them), handles Paseo's workspace-root terminal subscription & tab
+ * reconciliation race (re-focusing after `useWorkspaceTerminals` settles, and starting at
+ * `workspaceDir` + `cd` when targeting a parent/outside directory), and tracks ONLY the latest
+ * user focus intent so an older terminal arriving after a newer one can NEVER steal focus back!
+ */
+export function useOpenPaseoTerminalAtDir(
+  hostId: string,
+  workspaceId: string,
+  options?: { workspaceDir?: string | null; pathFlavor?: PlatformFlavor },
+) {
   const paseo = usePaseo();
+  const toast = useToast();
   const terminals = useTerminals({ hosts: [hostId] });
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
+  const workspaceDirRef = useRef(options?.workspaceDir ?? null);
+  workspaceDirRef.current = options?.workspaceDir ?? null;
+  const pathFlavorRef = useRef<PlatformFlavor>(options?.pathFlavor ?? "posix");
+  pathFlavorRef.current = options?.pathFlavor ?? "posix";
+  const mountedRef = useRef(true);
+  const focusSeqRef = useRef(0);
+  const focusTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const [latestPendingFocusId, setLatestPendingFocusId] = useState<string | null>(null);
+
+  const clearFocusTimers = useCallback(() => {
+    for (const timer of focusTimersRef.current) {
+      clearTimeout(timer);
+    }
+    focusTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFocusTimers();
+    };
+  }, [clearFocusTimers]);
+
+  const focusTerminalWithSettle = useCallback(
+    (targetId: string) => {
+      clearFocusTimers();
+      const seq = ++focusSeqRef.current;
+      const tryFocus = () => {
+        if (!mountedRef.current || focusSeqRef.current !== seq) return;
+        const currentMatch = terminalsRef.current.find((ref) => ref.id === targetId);
+        if (!currentMatch) return;
+        try {
+          paseo.terminals.ref(currentMatch).focus();
+        } catch {
+          // Terminal ref may not yet be registered in Paseo's layout store; settle passes retry.
+        }
+      };
+      tryFocus();
+      // Paseo's workspace-screen `collapseStaleEntityTabs` can close a newly focused terminal tab if
+      // `pluginTerminals` delivers before `useWorkspaceTerminals`'s React Query updates, and then
+      // `addMissingEntityTabs` opens it unfocused. Bounded settle re-focus passes recover focus!
+      for (const delayMs of INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS) {
+        focusTimersRef.current.push(setTimeout(tryFocus, delayMs));
+      }
+    },
+    [clearFocusTimers, paseo],
+  );
 
   useEffect(() => {
     if (!latestPendingFocusId) return;
     const match = terminals.find((ref) => ref.id === latestPendingFocusId);
     if (!match) return;
     setLatestPendingFocusId(null);
-    paseo.terminals.ref(match).focus();
-  }, [latestPendingFocusId, paseo, terminals]);
+    focusTerminalWithSettle(match.id);
+  }, [focusTerminalWithSettle, latestPendingFocusId, terminals]);
 
   const queueController = useMemo(
     () =>
       createTerminalLaunchQueue(
-        (cwd) => paseo.terminals.create({ workspaceId, cwd }),
+        async (targetCwd) => {
+          const wsDir = workspaceDirRef.current;
+          const flavor = pathFlavorRef.current;
+          const needsCdFallback = Boolean(wsDir) && !isDirWithinWorkspaceRoot(wsDir, targetCwd, flavor);
+          const createCwd = needsCdFallback && wsDir ? wsDir : targetCwd;
+          const handle = await paseo.terminals.create({ workspaceId, cwd: createCwd });
+          if (needsCdFallback) {
+            const cdCmd = buildIntegratedTerminalCdCommand(targetCwd, wsDir, flavor);
+            if (cdCmd) {
+              setTimeout(() => {
+                try {
+                  handle.write(cdCmd);
+                } catch {
+                  // Best-effort shell navigation; terminal remains open at workspaceDir.
+                }
+              }, 260);
+            }
+          }
+          return handle;
+        },
         (handle) => {
+          if (!mountedRef.current) return;
           const immediate = terminalsRef.current.find((ref) => ref.id === handle.id);
           if (immediate) {
             setLatestPendingFocusId(null);
-            paseo.terminals.ref(immediate).focus();
+            focusTerminalWithSettle(immediate.id);
           } else {
             setLatestPendingFocusId(handle.id);
           }
         },
         () => {
+          clearFocusTimers();
+          focusSeqRef.current += 1;
           setLatestPendingFocusId(null);
         },
       ),
-    [paseo, workspaceId],
+    [clearFocusTimers, focusTerminalWithSettle, paseo, workspaceId],
   );
 
   return useCallback(
-    (cwd: string) => queueController.enqueue(cwd).then(() => undefined),
-    [queueController],
+    (cwd: string) =>
+      queueController
+        .enqueue(cwd)
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          if (mountedRef.current) {
+            toast.error(error instanceof Error ? error.message : String(error));
+          }
+        }),
+    [queueController, toast],
   );
 }
 

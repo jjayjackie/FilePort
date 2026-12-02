@@ -251,10 +251,11 @@ test("two-daemon zero-pairing scenario: direct executeAction, auto-matched SSH m
       assert.ok(ecIdx >= 0 && lastCmd?.args[ecIdx + 1], "Windows file Reveal MUST pass -EncodedCommand PIDL selection");
       const decodedPs = Buffer.from(lastCmd!.args[ecIdx + 1], "base64").toString("utf16le");
       assert.ok(
-        decodedPs.includes("ILCreateFromPathW") && decodedPs.includes("SHOpenFolderAndSelectItems"),
-        "Windows file Reveal MUST use PIDL selection (SHOpenFolderAndSelectItems) instead of /select,",
+        decodedPs.includes("ILCreateFromPathW") &&
+          decodedPs.includes("SHOpenFolderAndSelectItems") &&
+          decodedPs.includes("if(!$sel.Contains(','))"),
+        "Windows file Reveal MUST gate /select, to non-comma files and use PIDL selection (SHOpenFolderAndSelectItems) for comma files",
       );
-      assert.equal(decodedPs.includes("/select,"), false);
     } else {
       assert.equal(openedReveal.targetLabel, "Finder");
       assert.equal(executedCommands.at(-1)?.command, "/usr/bin/open");

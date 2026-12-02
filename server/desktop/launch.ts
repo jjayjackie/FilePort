@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { access, constants, stat } from "node:fs/promises";
+import { access, constants, readdir, readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, posix as pathPosix, win32 as pathWin32 } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -80,6 +80,14 @@ function defaultTrustedWindowsPath(executable: string): string {
   const sysRoot = getTrustedWindowsSystemRoot();
   if (lower === "explorer.exe") return `${sysRoot}\\explorer.exe`;
   if (lower === "powershell.exe") return `${sysRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  if (lower === "pwsh.exe") {
+    const pf = process.env.ProgramFiles?.trim();
+    return `${pf && /^[a-zA-Z]:\\/.test(pf) ? pf : "C:\\Program Files"}\\PowerShell\\7\\pwsh.exe`;
+  }
+  if (lower === "pwsh-preview.exe") {
+    const pf = process.env.ProgramFiles?.trim();
+    return `${pf && /^[a-zA-Z]:\\/.test(pf) ? pf : "C:\\Program Files"}\\PowerShell\\7-preview\\pwsh.exe`;
+  }
   if (lower === "ssh.exe") return `${sysRoot}\\System32\\OpenSSH\\ssh.exe`;
   if (lower === "wt.exe") {
     const localAppData = process.env.LOCALAPPDATA?.trim();
@@ -114,6 +122,50 @@ export async function resolveTrustedWindowsExecutable(
     directCandidates.push(
       pathWin32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     );
+  } else if (lower === "pwsh.exe" || lower === "pwsh-preview.exe") {
+    const programFiles86 = envVars["ProgramFiles(x86)"]?.trim();
+    const localAppData = envVars.LOCALAPPDATA?.trim();
+    const pushUnique = (p: string) => {
+      if (!directCandidates.some((c) => c.toLowerCase() === p.toLowerCase())) {
+        directCandidates.push(p);
+      }
+    };
+    const preferPreview = lower === "pwsh-preview.exe";
+    if (programFiles && /^[a-zA-Z]:\\/.test(programFiles)) {
+      if (preferPreview) {
+        pushUnique(pathWin32.join(programFiles, "PowerShell", "7-preview", "pwsh.exe"));
+      }
+      pushUnique(pathWin32.join(programFiles, "PowerShell", "7", "pwsh.exe"));
+      if (!preferPreview) {
+        pushUnique(pathWin32.join(programFiles, "PowerShell", "7-preview", "pwsh.exe"));
+      }
+      try {
+        const subdirs = await readdir(pathWin32.join(programFiles, "PowerShell"));
+        // Prefer highest numeric/versioned PowerShell directory (e.g. 7.7.0 > 7.5 > 7)
+        subdirs
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }))
+          .forEach((sub) => {
+            if (sub && sub !== "." && sub !== "..") {
+              pushUnique(pathWin32.join(programFiles, "PowerShell", sub, "pwsh.exe"));
+            }
+          });
+      } catch {
+        // PowerShell install root not present.
+      }
+    }
+    if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
+      if (preferPreview) {
+        pushUnique(pathWin32.join(localAppData, "Microsoft", "WindowsApps", "pwsh-preview.exe"));
+      }
+      pushUnique(pathWin32.join(localAppData, "Microsoft", "WindowsApps", "pwsh.exe"));
+      if (!preferPreview) {
+        pushUnique(pathWin32.join(localAppData, "Microsoft", "WindowsApps", "pwsh-preview.exe"));
+      }
+    }
+    if (programFiles86 && /^[a-zA-Z]:\\/.test(programFiles86)) {
+      pushUnique(pathWin32.join(programFiles86, "PowerShell", "7", "pwsh.exe"));
+      pushUnique(pathWin32.join(programFiles86, "PowerShell", "7-preview", "pwsh.exe"));
+    }
   } else if (lower === "ssh.exe") {
     directCandidates.push(pathWin32.join(sysRoot, "System32", "OpenSSH", "ssh.exe"));
     if (programFiles && /^[a-zA-Z]:\\/.test(programFiles)) {
@@ -699,7 +751,7 @@ export function buildWindowsVerifiedExplorerAliasCommand(
     "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
     "function FpQE([string]$x){$r=FpR $x;if($r.Length -eq 3 -and $r[1] -eq ':' -and $r[2] -eq '\\'){$r}else{'\"'+$r.TrimEnd('\\')+'\"'}}",
     "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
-    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvExA',1).DefineDynamicModule('M').DefineType('FpSrvEx',0x100181)",
+    "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvExA',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpSrvEx',0x100181)",
     "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
     "$nt=$tb.CreateType()",
@@ -735,7 +787,7 @@ export function buildWindowsPidlRevealEncodedCommand(absPath: string, aliasPath?
     "$da=[Runtime.InteropServices.DllImportAttribute]",
     "$ca=$da.GetConstructor([type[]]@([string]))",
     "$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
-    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvShA',1).DefineDynamicModule('M').DefineType('FpSrvSh',0x100181)",
+    "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvShA',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpSrvSh',0x100181)",
     "$specs=@(@('kernel32','CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr]),$true),@('kernel32','GetFileInformationByHandle',[bool],@([IntPtr],[byte[]]),$true),@('kernel32','GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32]),$true),@('kernel32','CloseHandle',[bool],@([IntPtr]),$false),@('mpr','WNetGetConnectionW',[uint32],@([string],[Text.StringBuilder],[uint32].MakeByRefType()),$false),@('ole32','CoInitializeEx',[int],@([IntPtr],[uint32]),$false),@('ole32','CoUninitialize',[void],@(),$false),@('shell32','ILCreateFromPathW',[IntPtr],@([string]),$false),@('shell32','SHOpenFolderAndSelectItems',[int],@([IntPtr],[uint32],[IntPtr],[uint32]),$false),@('shell32','ILFree',[void],@([IntPtr]),$false))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[1],0x2016,$s[2],[type[]]$s[3]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@($s[0]),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,[bool]$s[4])))}",
     "$sh=$tb.CreateType()",
@@ -751,7 +803,7 @@ export function buildWindowsPidlRevealEncodedCommand(absPath: string, aliasPath?
 }
 
 const WIN_SRV_TERM_CHILD_TPL = [
-  "$ErrorActionPreference='Stop';",
+  "$fpEap=$ErrorActionPreference;$ErrorActionPreference='Stop';",
   "$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CFG__'))|ConvertFrom-Json;",
   "$ok=$false;$go=$false;",
   "try{",
@@ -760,7 +812,7 @@ const WIN_SRV_TERM_CHILD_TPL = [
   "[IO.Directory]::SetCurrentDirectory([string]$c.d);",
   "if($gp){",
   "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'));",
-  "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSCA',1).DefineDynamicModule('M').DefineType('FpSCN',0x100181);",
+  "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpSCA',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpSCN',0x100181);",
   "$sp=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('CloseHandle',[bool],@([IntPtr])));",
   "foreach($x in $sp){$m=$tb.DefineMethod($x[0],0x2016,$x[1],[type[]]$x[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))};",
   "$cn=$tb.CreateType();",
@@ -779,7 +831,7 @@ const WIN_SRV_TERM_CHILD_TPL = [
   "if($ok){$buf=[byte[]]::new(128);$got=New-Object Text.StringBuilder;$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt 2500){$ar=$cl.BeginRead($buf,0,$buf.Length,$null,$null);$rem=[Math]::Max(1,2500-[int]$sw.ElapsedMilliseconds);if(-not $ar.AsyncWaitHandle.WaitOne($rem)){break};$nr=$cl.EndRead($ar);if($nr -le 0){break};[void]$got.Append([Text.Encoding]::UTF8.GetString($buf,0,$nr));if($got.ToString().IndexOf(\"`n\") -ge 0){break}};if($got.ToString().Trim() -eq ('GO:'+[string]$c.t)){$go=$true}}",
   "}finally{$cl.Dispose()}",
   "}catch{$go=$false};",
-  "if(-not $ok -or -not $go){exit 77}",
+  "if(-not $ok -or -not $go){exit 77};$ErrorActionPreference=$fpEap",
 ].join("");
 
 const WIN_SRV_TERM_CHILD_TPL_B64 = Buffer.from(WIN_SRV_TERM_CHILD_TPL, "utf8").toString("base64");
@@ -795,12 +847,18 @@ const WIN_SRV_TERM_CHILD_TPL_B64 = Buffer.from(WIN_SRV_TERM_CHILD_TPL, "utf8").t
  */
 export function buildWindowsVerifiedTerminalEncodedCommand(
   absDir: string,
-  opts: { aliasDir?: string | null; wtPath?: string | null; psPath: string; preferPowerShell: boolean },
+  opts: {
+    aliasDir?: string | null;
+    wtPath?: string | null;
+    psPath: string;
+    childShellPath?: string | null;
+    preferPowerShell: boolean;
+  },
 ): string {
   const b64Dir = Buffer.from(absDir, "utf8").toString("base64");
   const b64Alias = opts.aliasDir ? Buffer.from(opts.aliasDir, "utf8").toString("base64") : "";
   const b64Wt = opts.wtPath ? Buffer.from(opts.wtPath, "utf8").toString("base64") : "";
-  const b64Ps = Buffer.from(opts.psPath, "utf8").toString("base64");
+  const b64Ps = Buffer.from(opts.childShellPath || opts.psPath, "utf8").toString("base64");
   const useWt = !opts.preferPowerShell && Boolean(opts.wtPath);
   const script = [
     "$ErrorActionPreference='Stop'",
@@ -814,7 +872,7 @@ export function buildWindowsVerifiedTerminalEncodedCommand(
     "function FpExt([string]$x){$r=FpR $x;if($r.StartsWith('\\\\?\\')){$r}elseif($r.StartsWith('\\\\')){'\\\\?\\UNC\\'+$r.Substring(2)}else{'\\\\?\\'+$r}}",
     "function FpQW([string]$a){'\"'+(($a -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\+)$','$1$1')+'\"'}",
     "$da=[Runtime.InteropServices.DllImportAttribute];$ca=$da.GetConstructor([type[]]@([string]));$fi=[Reflection.FieldInfo[]]@($da.GetField('CharSet'),$da.GetField('SetLastError'))",
-    "$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvTA',1).DefineDynamicModule('M').DefineType('FpSrvT',0x100181)",
+    "$tb=[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([Reflection.AssemblyName]'FpSrvTA',[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('FpSrvT',0x100181)",
     "$specs=@(@('CreateFileW',[IntPtr],@([string],[uint32],[uint32],[IntPtr],[uint32],[uint32],[IntPtr])),@('GetFileInformationByHandle',[bool],@([IntPtr],[byte[]])),@('GetShortPathNameW',[uint32],@([string],[Text.StringBuilder],[uint32])),@('CloseHandle',[bool],@([IntPtr])))",
     "foreach($s in $specs){$m=$tb.DefineMethod($s[0],0x2016,$s[1],[type[]]$s[2]);$m.SetImplementationFlags(128);$m.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($ca,[object[]]@('kernel32'),$fi,[object[]]@([Runtime.InteropServices.CharSet]3,$true)))}",
     "$nt=$tb.CreateType()",
@@ -836,7 +894,7 @@ export function buildWindowsVerifiedTerminalEncodedCommand(
     useWt
       ? "$psi=[Diagnostics.ProcessStartInfo]::new($wt,'new-tab -d '+(FpQW($pw.Replace(';','\\;')))+' -- '+(FpQW $px)+' -NoExit -EncodedCommand '+$ic);$psi.UseShellExecute=$false;$psi.WorkingDirectory=$sr;try{$proc=[Diagnostics.Process]::Start($psi)}catch{exit 79};if(!$proc){exit 79}"
       : "$psi=[Diagnostics.ProcessStartInfo]::new($px,'-NoExit -EncodedCommand '+$ic);$psi.UseShellExecute=$true;$psi.WorkingDirectory=$pw;try{$proc=[Diagnostics.Process]::Start($psi)}catch{exit 78};if(!$proc){exit 78}",
-    "$sw=[Diagnostics.Stopwatch]::StartNew();$waitMs=3500;$conn=$false",
+    "$sw=[Diagnostics.Stopwatch]::StartNew();$waitMs=7000;$conn=$false",
     "while($sw.ElapsedMilliseconds -lt $waitMs){if($ar.AsyncWaitHandle.WaitOne(40)){$srv.EndWaitForConnection($ar);$conn=$true;break};" +
       (useWt
         ? "if($proc.HasExited -and $proc.ExitCode -ne 0){exit 79}"
@@ -1301,6 +1359,137 @@ export async function launchOpenWithDefaultApp(
   throw new Error(`Default app open is not supported on platform: ${env.platform}`);
 }
 
+export type WindowsTerminalDefaultShellPref =
+  | { kind: "legacy_powershell" }
+  | { kind: "explicit_pwsh"; executable: string }
+  | { kind: "prefer_pwsh_preview" }
+  | { kind: "prefer_pwsh" };
+
+function expandWindowsEnvVars(raw: string, envVars: NodeJS.ProcessEnv): string {
+  return raw.replace(/%([^%]+)%/g, (full, name: string) => {
+    const key = Object.keys(envVars).find((k) => k.toLowerCase() === name.toLowerCase());
+    return key && envVars[key] !== undefined ? envVars[key]! : full;
+  });
+}
+
+/**
+ * Inspects a Windows Terminal `settings.json` payload to honor the user's configured default PowerShell
+ * profile (e.g., PowerShell 7.7.0 `pwsh.exe`, PowerShell Preview, or explicit Windows PowerShell 5.1).
+ */
+export function parseWindowsTerminalDefaultShellPref(
+  rawJson: string,
+  envVars: NodeJS.ProcessEnv = process.env,
+): WindowsTerminalDefaultShellPref {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    try {
+      parsed = JSON.parse(rawJson.replace(/^\s*\/\/.*$/gm, ""));
+    } catch {
+      return { kind: "prefer_pwsh" };
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return { kind: "prefer_pwsh" };
+  const record = parsed as Record<string, unknown>;
+  const defaultProfile = typeof record.defaultProfile === "string" ? record.defaultProfile.trim() : "";
+  if (!defaultProfile) return { kind: "prefer_pwsh" };
+  if (defaultProfile.toLowerCase() === "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}") {
+    return { kind: "legacy_powershell" };
+  }
+  const profilesObj = record.profiles && typeof record.profiles === "object"
+    ? (record.profiles as Record<string, unknown>)
+    : null;
+  const list = Array.isArray(profilesObj?.list) ? profilesObj.list : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const prof = item as Record<string, unknown>;
+    const guid = typeof prof.guid === "string" ? prof.guid.trim() : "";
+    if (!guid || guid.toLowerCase() !== defaultProfile.toLowerCase()) continue;
+    const rawCmd = typeof prof.commandline === "string"
+      ? prof.commandline.trim()
+      : typeof prof.commandLine === "string"
+        ? prof.commandLine.trim()
+        : "";
+    if (rawCmd) {
+      let exe = "";
+      const quoted = /^"([^"]+)"/.exec(rawCmd);
+      if (quoted) {
+        exe = quoted[1];
+      } else {
+        const unquotedExe = /^(.+?\.exe)(?:\s|$)/i.exec(rawCmd);
+        exe = unquotedExe ? unquotedExe[1] : rawCmd.split(/\s+/)[0] ?? "";
+      }
+      exe = expandWindowsEnvVars(exe, envVars).replaceAll("/", "\\");
+      if (/(?:^|\\)powershell\.exe$/i.test(exe)) {
+        if (!exe.includes("\\") || isTrustedWindowsInstallPath(exe, envVars)) {
+          return { kind: "legacy_powershell" };
+        }
+      }
+      if (/\\pwsh(?:-preview)?\.exe$/i.test(exe) && isTrustedWindowsInstallPath(exe, envVars)) {
+        return { kind: "explicit_pwsh", executable: exe };
+      }
+    }
+    const name = typeof prof.name === "string" ? prof.name : "";
+    if (
+      defaultProfile.toLowerCase() === "{a3a2e83a-884a-5379-baa8-16f193a13b21}" ||
+      /preview/i.test(name)
+    ) {
+      return { kind: "prefer_pwsh_preview" };
+    }
+    break;
+  }
+  return { kind: "prefer_pwsh" };
+}
+
+async function resolvePreferredWindowsShellForEnv(
+  env: DesktopLaunchEnvironment,
+  preferredTerminalId: string | undefined,
+  fallbackPsPath: string,
+  forbiddenDir?: string,
+  envVars: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  if (preferredTerminalId === "powershell") {
+    return fallbackPsPath;
+  }
+  const isDefaultResolver = env.resolveExecutablePath === defaultResolveExecutablePath;
+  let pref: WindowsTerminalDefaultShellPref = { kind: "prefer_pwsh" };
+  if (isDefaultResolver) {
+    const localAppData = envVars.LOCALAPPDATA?.trim();
+    if (localAppData && /^[a-zA-Z]:\\/.test(localAppData)) {
+      const settingsCandidates = [
+        pathWin32.join(localAppData, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        pathWin32.join(localAppData, "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        pathWin32.join(localAppData, "Microsoft", "Windows Terminal", "settings.json"),
+      ];
+      for (const settingsPath of settingsCandidates) {
+        try {
+          const raw = await readFile(settingsPath, "utf8");
+          pref = parseWindowsTerminalDefaultShellPref(raw, envVars);
+          break;
+        } catch {
+          // Try next Windows Terminal settings location.
+        }
+      }
+    }
+  }
+  if (pref.kind === "legacy_powershell") {
+    return fallbackPsPath;
+  }
+  if (pref.kind === "explicit_pwsh") {
+    const ok = await access(pref.executable, constants.F_OK)
+      .then(() => !forbiddenDir || !isPathWithin(forbiddenDir, pref.executable, "win32"))
+      .catch(() => false);
+    if (ok) return pref.executable;
+  }
+  if (pref.kind === "prefer_pwsh_preview") {
+    const previewExe = await resolveWindowsExecForEnv(env, "pwsh-preview.exe", forbiddenDir);
+    if (previewExe) return previewExe;
+  }
+  const pwshExe = await resolveWindowsExecForEnv(env, "pwsh.exe", forbiddenDir);
+  return pwshExe ?? fallbackPsPath;
+}
+
 /**
  * Opens an allowlisted native OS terminal at the verified local directory,
  * always executing the exact verified absolute executable path outside `localDir`.
@@ -1326,12 +1515,14 @@ export async function launchNativeTerminalAtDir(
     const psPath =
       (await resolveWindowsExecForEnv(env, "powershell.exe", absDir)) ??
       defaultTrustedWindowsPath("powershell.exe");
+    const childShellPath = await resolvePreferredWindowsShellForEnv(env, preferredTerminalId, psPath, absDir);
     const wtPath = preferredTerminalId !== "powershell" ? await resolveWindowsExecForEnv(env, "wt.exe", absDir) : null;
     if (wtPath) {
       const wtEncoded = buildWindowsVerifiedTerminalEncodedCommand(absDir, {
         aliasDir,
         wtPath,
         psPath,
+        childShellPath,
         preferPowerShell: false,
       });
       try {
@@ -1355,6 +1546,7 @@ export async function launchNativeTerminalAtDir(
       aliasDir,
       wtPath: null,
       psPath,
+      childShellPath,
       preferPowerShell: true,
     });
     await env.exec({

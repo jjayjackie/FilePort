@@ -27,6 +27,7 @@ import {
   launchOpenContainingFolder,
   launchOpenWithDefaultApp,
   launchRevealInFileManager,
+  parseWindowsTerminalDefaultShellPref,
 } from "../../server/desktop/launch";
 import { MountMappingStore } from "../../server/desktop/mappings";
 import { MountDiscoveryService } from "../../server/desktop/mounts/index";
@@ -4634,5 +4635,154 @@ test("Round 5 Final Fixes (#1–#13): multi-drive UNC alias, Windows alias verif
   assert.ok(
     ldSrcR5.includes("void writeChunkedStdinToTerminal(sender, stdinInput, true, deadline, authorize)"),
     "Windows AutoMap MUST stream stdin concurrently while polling PTY captures in parallel (#12)",
+  );
+});
+
+test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat, deflated BMP14 direct launcher & clean panel menu UX", async () => {
+  const env = await loadZeroInstallBundle({});
+
+  // 1. Both FILE and TERM normal <248-char launches fit cleanly in zero-stdin direct -EncodedCommand (<= 24K) via BMP14+Deflate!
+  const fileDirect = env.localDesktop.buildWindowsVerifiedLaunchCommand({
+    action: "reveal",
+    isDirectory: false,
+    lexicalTarget: `Z:\\${"a".repeat(235)}`,
+    lexicalPrefix: "Z:\\",
+    lexicalMountpoint: "Z:\\",
+    expectedMountSource: "\\\\192.168.137.12\\share",
+  });
+  const termDirect = env.localDesktop.buildWindowsVerifiedLaunchCommand({
+    action: "open-native-terminal",
+    isDirectory: true,
+    lexicalTarget: `Z:\\${"a".repeat(235)}`,
+    lexicalPrefix: "Z:\\",
+    lexicalMountpoint: "Z:\\",
+    expectedMountSource: "\\\\192.168.137.12\\share",
+  });
+  assert.equal(fileDirect.mode, "direct");
+  assert.equal(fileDirect.stdinInput, "");
+  assert.ok(fileDirect.cmdLength <= 24_000, `FILE direct cmdLength must be <= 24000, got ${fileDirect.cmdLength}`);
+  assert.equal(termDirect.mode, "direct");
+  assert.equal(termDirect.stdinInput, "");
+  assert.ok(termDirect.cmdLength <= 24_000, `TERM direct cmdLength must be <= 24000, got ${termDirect.cmdLength}`);
+
+  // 2. Reflection.Emit uses AssemblyBuilder::DefineDynamicAssembly (compatible with BOTH pwsh 7.x .NET Core AND PS 5.1 .NET 4.8)
+  //    and saves/restores $ErrorActionPreference before handing the interactive shell to the user!
+  assert.ok(
+    termDirect.script.includes("[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly") &&
+      !termDirect.script.includes("[AppDomain]::CurrentDomain.DefineDynamicAssembly") &&
+      termDirect.script.includes("$ErrorActionPreference=$fpEap") &&
+      termDirect.script.includes("function FpShell("),
+    "Windows fast terminal launcher MUST be pwsh 7.x compatible and include FpShell default shell resolver",
+  );
+  assert.ok(
+    env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("function FpShell(") &&
+      env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("function FpRunT(") &&
+      !env.localDesktop.WIN_FAST_VERIFY_LAUNCH_SCRIPT.includes("[AppDomain]::CurrentDomain.DefineDynamicAssembly"),
+    "Windows stdin fallback fast verifier MUST also define FpShell, FpRunT, and AssemblyBuilder::DefineDynamicAssembly",
+  );
+
+  // 3. Server Windows Terminal settings.json defaultProfile parsing honors pwsh 7.7.0, Preview, and explicit legacy PowerShell 5.1
+  const winEnvVars: NodeJS.ProcessEnv = {
+    SystemRoot: "C:\\Windows",
+    ProgramFiles: "C:\\Program Files",
+    "ProgramFiles(x86)": "C:\\Program Files (x86)",
+    LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+  };
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      `// user comments allowed\n{"defaultProfile":"{custom-pwsh7}","profiles":{"list":[{"guid":"{custom-pwsh7}","commandline":"\\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\\" -NoLogo"}]}}`,
+      winEnvVars,
+    ),
+    { kind: "explicit_pwsh", executable: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" },
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({
+        defaultProfile: "{unquoted-pwsh7}",
+        profiles: { list: [{ guid: "{unquoted-pwsh7}", commandline: "C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe -NoLogo" }] },
+      }),
+      winEnvVars,
+    ),
+    { kind: "explicit_pwsh", executable: "C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe" },
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({
+        defaultProfile: "{a3a2e83a-884a-5379-baa8-16f193a13b21}",
+        profiles: { list: [{ guid: "{a3a2e83a-884a-5379-baa8-16f193a13b21}", name: "PowerShell Preview" }] },
+      }),
+      winEnvVars,
+    ),
+    { kind: "prefer_pwsh_preview" },
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({
+        defaultProfile: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+        profiles: { list: [{ guid: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", name: "Windows PowerShell" }] },
+      }),
+      winEnvVars,
+    ),
+    { kind: "legacy_powershell" },
+  );
+  assertDeepEqualPlain(
+    parseWindowsTerminalDefaultShellPref(
+      JSON.stringify({
+        defaultProfile: "{untrusted}",
+        profiles: { list: [{ guid: "{untrusted}", commandline: "D:\\Untrusted\\pwsh.exe" }] },
+      }),
+      winEnvVars,
+    ),
+    { kind: "prefer_pwsh" },
+    "Untrusted commandline path MUST NOT be accepted as explicit_pwsh",
+  );
+
+  // 4. Server launchNativeTerminalAtDir prefers trusted pwsh.exe inside Windows Terminal (and respects explicit preferredTerminalId='powershell')
+  const launchedWin: ExecCommand[] = [];
+  const pwshEnv: DesktopLaunchEnvironment = {
+    platform: "win32",
+    hasGuiSession: () => true,
+    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "pwsh.exe" || bin === "powershell.exe",
+    resolveExecutablePath: async (bin) => {
+      if (bin === "wt.exe") return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
+      if (bin === "pwsh.exe") return "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+      if (bin === "powershell.exe") return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      return null;
+    },
+    exec: async (cmd) => {
+      launchedWin.push(cmd);
+    },
+  };
+  await launchNativeTerminalAtDir(pwshEnv, "Z:\\project");
+  await launchNativeTerminalAtDir(pwshEnv, "Z:\\project", "powershell");
+  assert.equal(launchedWin.length, 2);
+  const autoTermScript = Buffer.from(launchedWin[0].args[3] ?? "", "base64").toString("utf16le");
+  const explicitPsScript = Buffer.from(launchedWin[1].args[3] ?? "", "base64").toString("utf16le");
+  const extractPx = (ps: string) => {
+    const m = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(ps);
+    return m ? Buffer.from(m[1], "base64").toString("utf8") : "";
+  };
+  assert.equal(extractPx(autoTermScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Auto Windows terminal MUST launch pwsh.exe when installed");
+  assert.equal(extractPx(explicitPsScript), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "Explicit preferredTerminalId='powershell' MUST launch Windows PowerShell");
+  assert.ok(
+    autoTermScript.includes("[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly") &&
+      !autoTermScript.includes("[AppDomain]::CurrentDomain.DefineDynamicAssembly"),
+    "Server Windows terminal verifier MUST use AssemblyBuilder::DefineDynamicAssembly for pwsh 7.x compat",
+  );
+
+  // 5. Panel UX invariants: deduplicate open-containing-folder when reveal is supported & hide configure-local-mount when already configured
+  const panelSrc = readFileSync(join(repoRoot, "client/panel.tsx"), "utf8");
+  assert.ok(
+    panelSrc.includes("const showOpenContainingFolderAction = !supportsRevealAction && supportsOpenContainingFolderAction;") &&
+      panelSrc.includes("if (remoteDesktopBridge && !isTargetMountConfigured)") &&
+      panelSrc.includes("hasConfiguredMountForPath("),
+    "Panel MUST deduplicate open-containing-folder when reveal is supported and hide configure-local-mount when target path is already mapped",
+  );
+  const actionsSrc = readFileSync(join(repoRoot, "client/actions.tsx"), "utf8");
+  assert.ok(
+    actionsSrc.includes("INTEGRATED_TERMINAL_SETTLE_FOCUS_DELAYS_MS") &&
+      actionsSrc.includes("isDirWithinWorkspaceRoot(") &&
+      actionsSrc.includes("buildIntegratedTerminalCdCommand("),
+    "Integrated terminal launcher MUST settle-refocus across workspace reconciliation and support out-of-workspace cd fallback",
   );
 });

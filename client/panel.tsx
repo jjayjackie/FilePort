@@ -48,6 +48,8 @@ import {
   type FileEntry,
   type HostCapabilities,
   type LinkTargetKind,
+  type MountMapping,
+  type PlatformFlavor,
   type RootGrant,
   type RootMode,
   type SearchHit,
@@ -111,6 +113,7 @@ import {
   scrollElementIntoViewNearest,
   setSharedFileClipboard,
   subscribeActiveWorkspaceFile,
+  subscribeDesktopMappingsChanged,
   subscribeSharedFileClipboard,
   subscribeWorkspaceFsMutated,
   syncSystemClipboardText,
@@ -129,6 +132,26 @@ const PARENT_DROP_TARGET_ID = "__fileport_parent_drop__";
 function normalizePathForCompare(raw: string): string {
   const trimmed = raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
   return trimmed.length > 0 ? trimmed : "/";
+}
+
+/**
+ * Returns true when at least one enabled saved/auto-materialized local mount mapping on the active
+ * desktop host already covers `remotePath` for `remoteHostId`.
+ */
+export function hasConfiguredMountForPath(
+  mappings: readonly MountMapping[],
+  remoteHostId: string,
+  remotePath: string,
+  remoteFlavor: PlatformFlavor = "posix",
+): boolean {
+  if (!remoteHostId || !remotePath) return false;
+  return mappings.some(
+    (mapping) =>
+      mapping.enabled !== false &&
+      mapping.remoteHostId === remoteHostId &&
+      Boolean(mapping.localPrefix?.trim()) &&
+      matchRemotePrefix(mapping.remotePrefix, remotePath, remoteFlavor).matched,
+  );
 }
 
 interface ParentGrantPrompt {
@@ -673,7 +696,6 @@ export function FilePortPanel({
   const [tabState, setTabState] = useTabState(tab, PanelTabStateSchema, DEFAULT_PANEL_TAB_STATE);
   const transferRpc = useTransferRpc();
   const { queue, items: transferItems } = useTransferQueue(host.id);
-  const openPaseoTerminal = useOpenPaseoTerminalAtDir(host.id, workspaceId);
   const isMac = useMemo(() => detectClientMacLike(), []);
   const hostsKey = useMemo(
     () => hosts.map((h) => `${h.serverId}:${h.status}:${h.label}`).join("|"),
@@ -733,6 +755,10 @@ export function FilePortPanel({
   const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null);
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
+  const openPaseoTerminal = useOpenPaseoTerminalAtDir(host.id, workspaceId, {
+    workspaceDir,
+    pathFlavor: capabilities?.pathFlavor ?? "posix",
+  });
   const [currentDir, setCurrentDir] = useState<DirectoryContext | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -946,6 +972,42 @@ export function FilePortPanel({
   const activeRemoteDesktopRef = useRef(activeRemoteDesktop);
   activeRemoteDesktopRef.current = activeRemoteDesktop;
   const remoteDesktopBridge = activeRemoteDesktop?.bridge ?? null;
+  const [remoteHostMappings, setRemoteHostMappings] = useState<MountMapping[]>([]);
+  const refreshRemoteHostMappings = useCallback(
+    async (bridge: RegisteredDesktopHostBridge | null, expectedSelectionKey: string) => {
+      if (!bridge) {
+        setRemoteHostMappings([]);
+        return;
+      }
+      try {
+        const res =
+          typeof bridge.listMappingsReadOnly === "function"
+            ? await bridge.listMappingsReadOnly()
+            : await bridge.listMappings();
+        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+          return;
+        }
+        setRemoteHostMappings(res.mappings);
+      } catch {
+        if (!mountedRef.current || desktopSelectionKeyRef.current !== expectedSelectionKey) {
+          return;
+        }
+        setRemoteHostMappings([]);
+      }
+    },
+    [],
+  );
+  useEffect(() => {
+    void refreshRemoteHostMappings(remoteDesktopBridge, desktopSelectionKey);
+  }, [desktopSelectionKey, refreshRemoteHostMappings, remoteDesktopBridge]);
+  useEffect(() => {
+    return subscribeDesktopMappingsChanged(() => {
+      void refreshRemoteHostMappings(
+        activeRemoteDesktopRef.current?.bridge ?? null,
+        desktopSelectionKeyRef.current,
+      );
+    });
+  }, [refreshRemoteHostMappings]);
   const quickBindInstanceSeqRef = useRef(0);
   const [quickBindState, setQuickBindState] = useState<{
     instanceId: number;
@@ -2208,7 +2270,13 @@ export function FilePortPanel({
           remoteFlavor: capabilities.pathFlavor,
           isStillValid: checkAutoMaterializeSync,
           authorize: authorizeAutoMaterializeLive,
-        }).catch(() => {});
+        })
+          .then(() => {
+            if (active && mountedRef.current && desktopSelectionKeyRef.current === expectedSelectionKey) {
+              void refreshRemoteHostMappings(target.bridge, expectedSelectionKey);
+            }
+          })
+          .catch(() => {});
       } else {
         setRemoteDesktopState(null);
         setQuickBindState(null);
@@ -2224,6 +2292,7 @@ export function FilePortPanel({
     host.id,
     host.label,
     preferredDesktopHostId,
+    refreshRemoteHostMappings,
     stableHosts,
     workspaceRoot?.displayPath,
   ]);
@@ -3705,6 +3774,8 @@ export function FilePortPanel({
     !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-default");
   const supportsOpenContainingFolderAction =
     !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-containing-folder");
+  // Avoid showing two overlapping File Explorer/Finder open actions when Reveal is already supported.
+  const showOpenContainingFolderAction = !supportsRevealAction && supportsOpenContainingFolderAction;
   const supportsExternalTerminalAction =
     !activeDesktopSupportedActions || activeDesktopSupportedActions.includes("open-native-terminal");
   const supportsSshTerminalAction =
@@ -3905,7 +3976,7 @@ export function FilePortPanel({
           }),
       });
     }
-    if (supportsOpenContainingFolderAction) {
+    if (showOpenContainingFolderAction) {
       items.push({
         id: "open-containing-folder",
         group: "open",
@@ -3953,7 +4024,13 @@ export function FilePortPanel({
           }),
       });
     }
-    if (remoteDesktopBridge) {
+    const isTargetMountConfigured = hasConfiguredMountForPath(
+      remoteHostMappings,
+      host.id,
+      dirPathForTarget,
+      capabilities?.pathFlavor ?? "posix",
+    );
+    if (remoteDesktopBridge && !isTargetMountConfigured) {
       items.push({
         id: "configure-local-mount",
         group: "open",
@@ -4186,10 +4263,11 @@ export function FilePortPanel({
     openFileDirectly,
     openPaseoTerminal,
     remoteDesktopBridge,
+    remoteHostMappings,
     revealLabel,
     sessionId,
+    showOpenContainingFolderAction,
     supportsExternalTerminalAction,
-    supportsOpenContainingFolderAction,
     supportsOpenDefaultAction,
     supportsRevealAction,
     supportsSshTerminalAction,
@@ -4291,7 +4369,7 @@ export function FilePortPanel({
             },
           ]
         : []),
-      ...(supportsOpenContainingFolderAction
+      ...(showOpenContainingFolderAction
         ? [
             {
               id: "tb-open-containing-folder",
@@ -4391,10 +4469,10 @@ export function FilePortPanel({
     selectedParentCap,
     selectedParentPath,
     showHidden,
+    showOpenContainingFolderAction,
     sortDirection,
     sortField,
     supportsExternalTerminalAction,
-    supportsOpenContainingFolderAction,
     supportsOpenDefaultAction,
     supportsRevealAction,
     supportsSshTerminalAction,
@@ -5291,7 +5369,7 @@ export function FilePortPanel({
                         }
                       />
                     ) : null}
-                    {supportsOpenContainingFolderAction ? (
+                    {showOpenContainingFolderAction ? (
                       <Button
                         theme={theme}
                         label={t("menu.openContainingFolder")}

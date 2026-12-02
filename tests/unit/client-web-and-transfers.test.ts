@@ -10922,3 +10922,28 @@ test("Round 6 client regressions: queued locality recheck, nested-mount target v
     assert.equal(modalRemoves, 0, "QuickMountBindModal MUST NOT remove when revalidateBridge returns false");
   }
 });
+
+test("Integrated terminal workspace containment & out-of-workspace cd command helpers", async () => {
+  const { actions } = await loadClientModules();
+  assert.equal(actions.isDirWithinWorkspaceRoot("/Users/alice/repo", "/Users/alice/repo", "posix"), true);
+  assert.equal(actions.isDirWithinWorkspaceRoot("/Users/alice/repo", "/Users/alice/repo/src/client", "posix"), true);
+  assert.equal(actions.isDirWithinWorkspaceRoot("/Users/alice/repo", "/Users/alice/repo-other", "posix"), false);
+  assert.equal(actions.isDirWithinWorkspaceRoot("/Users/alice/repo", "/Users/alice", "posix"), false);
+  assert.equal(actions.isDirWithinWorkspaceRoot("C:\\Work\\App", "c:\\work\\app\\sub", "win32"), true);
+  assert.equal(actions.isDirWithinWorkspaceRoot("C:\\Work\\App", "C:\\Work", "win32"), false);
+
+  assert.equal(
+    actions.buildIntegratedTerminalCdCommand("/Users/alice/my dir/o'neil", "/Users/alice/repo", "posix"),
+    "cd -- '/Users/alice/my dir/o'\\''neil'\r",
+  );
+  assert.equal(
+    actions.buildIntegratedTerminalCdCommand("C:\\Work\\Parent", "C:\\Work\\App", "win32"),
+    'cd "C:\\Work\\Parent"\r',
+  );
+  assert.equal(
+    actions.buildIntegratedTerminalCdCommand("D:\\Other\\Dir", "C:\\Work\\App", "win32"),
+    'D:\rcd "D:\\Other\\Dir"\r',
+  );
+  assert.equal(actions.buildIntegratedTerminalCdCommand("/bad\nrm -rf /", "/Users/alice/repo", "posix"), null);
+  assert.equal(actions.buildIntegratedTerminalCdCommand('C:\\bad"dir', "C:\\Work", "win32"), null);
+});
