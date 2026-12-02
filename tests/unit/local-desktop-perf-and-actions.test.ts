@@ -3905,7 +3905,6 @@ test("Round 4 Fixes (#1–#23): Windows mapped-drive UNC verify, C# alias/WT/Eve
 
   // #7, #8, #9: Registered Windows launchers (SSH powershell pref + Base64 argv + fallback, native terminal exit 79 fallback vs exit 77 fail-closed, PIDL alias)
   const winExec789: ExecCommand[] = [];
-  let failWtLaunch = false;
   let failTermCode: number | null = null;
   const winEnv789: DesktopLaunchEnvironment = {
     platform: "win32",
@@ -3919,9 +3918,6 @@ test("Round 4 Fixes (#1–#23): Windows mapped-drive UNC verify, C# alias/WT/Eve
     },
     exec: async (cmd) => {
       winExec789.push(cmd);
-      if (failWtLaunch && cmd.command.endsWith("wt.exe")) {
-        throw new Error("wt launch failed");
-      }
       if (failTermCode !== null && cmd.command.endsWith("powershell.exe") && winExec789.length === 1) {
         const err = new Error(`exit ${failTermCode}`) as Error & { code?: number };
         err.code = failTermCode;
@@ -3929,8 +3925,10 @@ test("Round 4 Fixes (#1–#23): Windows mapped-drive UNC verify, C# alias/WT/Eve
       }
     },
   };
-  // #7: wt.exe launch error falls back to direct trusted ssh.exe!
-  failWtLaunch = true;
+  // #7 & R5 P1 #3: Verified WT SSH launcher falls back to direct ssh.exe ONLY on exit 79 (confirmed pre-start / FAIL ack),
+  // NEVER on exit 78 (HANDOFF_UNCONFIRMED) or exit 77 (child-started ssh exited non-zero)!
+  winExec789.length = 0;
+  failTermCode = 79;
   const sshFallback = await launchNativeSshTerminal(winEnv789, {
     host: "dev.internal",
     user: "alice",
@@ -3940,8 +3938,43 @@ test("Round 4 Fixes (#1–#23): Windows mapped-drive UNC verify, C# alias/WT/Eve
     remoteShellFlavor: "posix",
   });
   assert.equal(sshFallback.targetLabel, "OpenSSH");
+  assert.equal(winExec789.length, 2, "Confirmed WT SSH exit 79 MUST trigger direct ssh.exe fallback");
   assert.equal(winExec789.at(-1)?.command, "C:\\Windows\\System32\\OpenSSH\\ssh.exe");
-  failWtLaunch = false;
+
+  winExec789.length = 0;
+  failTermCode = 78;
+  await assert.rejects(
+    () =>
+      launchNativeSshTerminal(winEnv789, {
+        host: "dev.internal",
+        user: "alice",
+        port: 2222,
+        remoteDir: "/srv/a;b",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+      }),
+    /exit 78/,
+    "Unconfirmed SSH handoff (exit 78) MUST fail closed and NEVER spawn a duplicate ssh.exe",
+  );
+  assert.equal(winExec789.length, 1);
+
+  winExec789.length = 0;
+  failTermCode = 77;
+  await assert.rejects(
+    () =>
+      launchNativeSshTerminal(winEnv789, {
+        host: "dev.internal",
+        user: "alice",
+        port: 2222,
+        remoteDir: "/srv/a;b",
+        remoteFlavor: "posix",
+        remoteShellFlavor: "posix",
+      }),
+    /exit 77/,
+    "Child-started ssh failure (exit 77) MUST fail closed and NEVER spawn a duplicate ssh.exe",
+  );
+  assert.equal(winExec789.length, 1);
+  failTermCode = null;
 
   // #8: Exit 79 (confirmed WT failure) falls back to verified PowerShell; exit 77 (mismatch) fails closed!
   winExec789.length = 0;
@@ -4791,13 +4824,14 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
   assert.equal(launchedWin.length, 3);
   const autoTermScript = Buffer.from(launchedWin[0].args[3] ?? "", "base64").toString("utf16le");
   const explicitPsScript = Buffer.from(launchedWin[1].args[3] ?? "", "base64").toString("utf16le");
+  const sshWtScript = Buffer.from(launchedWin[2].args[3] ?? "", "base64").toString("utf16le");
   const extractPx = (ps: string) => {
     const m = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(ps);
     return m ? Buffer.from(m[1], "base64").toString("utf8") : "";
   };
   assert.equal(extractPx(autoTermScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Auto Windows terminal MUST launch pwsh.exe when installed");
   assert.equal(extractPx(explicitPsScript), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "Explicit preferredTerminalId='powershell' MUST launch Windows PowerShell");
-  assert.equal(launchedWin[2].args[2], "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Windows SSH terminal MUST launch inside pwsh.exe when installed");
+  assert.equal(extractPx(sshWtScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Windows SSH terminal MUST launch inside pwsh.exe when installed");
   const sshClientPs = env.localDesktop.buildWindowsPowerShellLaunchSsh(["ssh", "-t", "dev@build.example.com"]);
   assert.ok(
     sshClientPs.includes("function FpShell(") && sshClientPs.includes("$psExe = FpShell $la $psFallback;"),
@@ -5304,25 +5338,40 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   );
   assert.equal(uncLexicalEscape.live, false, "Direct UNC verifier MUST reject lexical path outside share root");
 
-  // 9i. R3/R4 P1 #1/#2/#3/#4:
-  //     - Out-of-workspace integrated terminal keeps workspace cwd + zsh -f -c preserving ZDOTDIR (zero -l!)
+  // 9i. R3/R4/R5 P1 #1/#2/#3/#4:
+  //     - Out-of-workspace & nested-workspace integrated terminals keep parent workspace cwd + fail-closed startup (zsh -f / Set-Location -ErrorAction Stop)
   //     - Direct UNC integrated terminal on Windows uses UNC-capable PowerShell (never cmd.exe!)
-  //     - ALL Windows Terminal SSH launches (short AND oversized) use unified duplex NamedPipe ack and
-  //       emit HANDOFF_UNCONFIRMED (no duplicate ssh.exe!) on missing/late ack after dispatch!
+  //     - ALL Windows Terminal SSH launches (short, oversized, AND server-side registered bridge) use unified duplex NamedPipe ack
+  //       bounded by ONE shared monotonic deadline (`$dlSw` / `$dlMs`) derived from the caller's remaining deadline minus delivery reserve!
   assert.ok(
-    actionsR2Src.includes('"-f", "-c", \'builtin cd -- "$1" && exec "$0"\'') &&
+    actionsR2Src.includes("isDirOwnedByWorkspaceRoot(") &&
+      actionsR2Src.includes("verifyWrappedIntegratedTerminalStartup(") &&
+      actionsR2Src.includes("-ErrorAction Stop") &&
+      actionsR2Src.includes('"-f",') &&
       !actionsR2Src.includes('exec "${SHELL:-/bin/sh}" -l') &&
       actionsR2Src.includes("terminal.workspace.id === workspaceId") &&
       actionsR2Src.includes('normTarget.startsWith("\\\\\\\\")'),
-    "Integrated terminal MUST keep workspace cwd for out-of-tree launches (zsh -f preserving ZDOTDIR, zero -l), scope by workspaceId, and use UNC-capable PowerShell for Windows UNC targets",
+    "Integrated terminal MUST guard nested workspaces, fail closed on cd/Set-Location error, preserve zsh ZDOTDIR, and use UNC-capable PowerShell for Windows UNC targets",
   );
   assert.ok(
     !sshBodySrc.includes("WaitForExit(400)") &&
+      sshBodySrc.includes("$dlSw = [Diagnostics.Stopwatch]::StartNew();") &&
       sshBodySrc.includes("$dispatched = $true;") &&
       sshBodySrc.includes("elseif ($ackLine -eq ('FAIL:' + $tk)) { $childNotStarted = $true }") &&
       sshBodySrc.includes("if (-not $launched -and $dispatched -and -not $childNotStarted) { FpBlk 'HANDOFF_UNCONFIRMED' }"),
-    "ALL Windows Terminal SSH launches MUST verify child start over duplex NamedPipe and allow fallback ONLY before dispatch or on authenticated FAIL ack",
+    "ALL Windows Terminal SSH launches MUST verify child start over duplex NamedPipe with a shared monotonic deadline and allow fallback ONLY before dispatch or on authenticated FAIL ack",
   );
+  const sshBudgetDirect = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 2400);
+  assert.equal(sshBudgetDirect.mode, "direct");
+  assert.ok(sshBudgetDirect.script.includes("$dlMs=2400;"), "Direct Windows SSH command MUST embed shared deadline budget $dlMs");
+  const sshBudgetStdin = env.localDesktop.buildWindowsSshLaunchCommand(
+    ["ssh", "-t", "dev@box", `cd '/${"a".repeat(7000)}' && exec sh`],
+    "wt",
+    24_000,
+    2400,
+  );
+  assert.equal(sshBudgetStdin.mode, "stdin");
+  assert.ok(sshBudgetStdin.stdinInput.includes("\nDL=2400\nGO\n"), "Stdin Windows SSH command MUST pass shared deadline budget via DL= record");
 
   // 9j. R3 P1 #4: UTF-8 BOM-prefixed Windows Terminal settings.json (strict JSON AND JSONC) preserves legacy Windows PowerShell 5.1 default!
   const bomStrictJson = `\uFEFF${JSON.stringify({

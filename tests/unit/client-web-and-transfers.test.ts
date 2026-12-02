@@ -11014,7 +11014,13 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     workspaceId: "wks-1",
     cwd: "/Users/alice/repo",
     command: "/bin/zsh",
-    args: ["-f", "-c", 'builtin cd -- "$1" && exec "$0"', "/bin/zsh", "/Users/alice/dir\x15name"],
+    args: [
+      "-f",
+      "-c",
+      'builtin cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$0"',
+      "/bin/zsh",
+      "/Users/alice/dir\x15name",
+    ],
   });
   const posixBashOutOpts = actions.buildIntegratedTerminalCreateOptions(
     "wks-1",
@@ -11027,15 +11033,51 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
     workspaceId: "wks-1",
     cwd: "/Users/alice/repo",
     command: "/bin/sh",
-    args: ["-c", 'cd -- "$1" && exec "$2"', "fp-cd", "/Users/alice/other", "/bin/bash"],
+    args: [
+      "-c",
+      'cd -- "$1" || { printf "===FP_TERM_CD_ERR===Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$2"',
+      "fp-cd",
+      "/Users/alice/other",
+      "/bin/bash",
+    ],
   });
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "/bad\0dir", "/Users/alice/repo", "posix", "/bin/zsh"), null);
+
+  // R5 P1 #2: Nested active workspace ownership — target inside deeper active nested workspace uses parent's cwd + shell-aware startup!
+  assert.equal(actions.isDirOwnedByWorkspaceRoot("/repo", "/repo/pkg/src", ["/repo/subproject"], "posix"), true);
+  assert.equal(actions.isDirOwnedByWorkspaceRoot("/repo", "/repo/subproject/src", ["/repo/subproject"], "posix"), false);
+  const nestedZshOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-parent",
+    "/repo/subproject/src",
+    "/repo",
+    "posix",
+    "/bin/zsh",
+    ["/repo/subproject"],
+  );
+  assert.ok(
+    nestedZshOpts &&
+      nestedZshOpts.cwd === "/repo" &&
+      nestedZshOpts.command === "/bin/zsh" &&
+      nestedZshOpts.args?.[0] === "-f" &&
+      nestedZshOpts.args?.[4] === "/repo/subproject/src",
+    "Target inside deeper active nested workspace MUST retain parent workspace cwd + zsh -f wrapper",
+  );
 
   // Windows drive-letter path inside workspace keeps native shell startup
   assertDeepEqualPlain(
     actions.buildIntegratedTerminalCreateOptions("wks-1", "C:\\Work\\App\\sub", "C:\\Work\\App", "win32", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
     { workspaceId: "wks-1", cwd: "C:\\Work\\App\\sub" },
   );
+  // Windows nested active workspace falls back to parent cwd + PowerShell fail-closed startup
+  const winNestedOpts = actions.buildIntegratedTerminalCreateOptions(
+    "wks-parent",
+    "C:\\Work\\App\\Sub\\src",
+    "C:\\Work\\App",
+    "win32",
+    "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    ["C:\\Work\\App\\Sub"],
+  );
+  assert.ok(winNestedOpts && winNestedOpts.cwd === "C:\\Work\\App" && winNestedOpts.command === "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
   // Windows direct UNC path inside UNC workspace uses trusted UNC-capable PowerShell (never cmd.exe!)
   const winUncInOpts = actions.buildIntegratedTerminalCreateOptions(
     "wks-1",
@@ -11051,18 +11093,63 @@ test("Integrated terminal workspace containment & out-of-workspace cd command he
       winUncInOpts.args?.[0] === "-NoExit" &&
       winUncInOpts.args?.[1] === "-EncodedCommand",
   );
-  // Windows out-of-workspace path keeps workspace cwd + Base64 Set-Location in trusted PowerShell
+  // R5 P1 #1: Windows out-of-workspace path keeps workspace cwd + fail-closed Set-Location -ErrorAction Stop + exit 1!
   const winOutOpts = actions.buildIntegratedTerminalCreateOptions("wks-1", evilWinPath, "C:\\Work\\App", "win32");
   assert.ok(winOutOpts && winOutOpts.cwd === "C:\\Work\\App" && winOutOpts.command?.endsWith("powershell.exe"));
   assert.equal(winOutOpts.args?.[0], "-NoExit");
   assert.equal(winOutOpts.args?.[1], "-EncodedCommand");
   const decodedWinStartup = Buffer.from(winOutOpts.args?.[2] ?? "", "base64").toString("utf16le");
-  assert.ok(decodedWinStartup.includes("Set-Location -LiteralPath $d") && decodedWinStartup.includes("$ErrorActionPreference=$fpEap"));
+  assert.ok(
+    decodedWinStartup.includes("-ErrorAction Stop") &&
+      decodedWinStartup.includes("===FP_TERM_CD_ERR===") &&
+      decodedWinStartup.includes("exit 1") &&
+      decodedWinStartup.includes("$ErrorActionPreference=$fpEap"),
+    `Windows wrapped startup MUST fail closed on Set-Location error, got: ${decodedWinStartup}`,
+  );
   assert.equal(decodedWinStartup.includes("$(calc)"), false);
   const winStartupB64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(decodedWinStartup);
   assert.ok(winStartupB64 && Buffer.from(winStartupB64[1], "base64").toString("utf8") === evilWinPath);
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", "C:\\bad\x1bdir", "C:\\Work\\App", "win32"), null);
   assert.equal(actions.buildIntegratedTerminalCreateOptions("wks-1", 'C:\\bad"dir', "C:\\Work\\App", "win32"), null);
+
+  // R5 P1 #1: verifyWrappedIntegratedTerminalStartup surfaces cd/Set-Location failures BEFORE focusing & kills dead handle!
+  let killedBadTerm = 0;
+  await assert.rejects(
+    () =>
+      actions.verifyWrappedIntegratedTerminalStartup(
+        {
+          capture: async () => ({ lines: ["===FP_TERM_CD_ERR===Cannot find path 'Z:\\offline'"] }),
+          refresh: async () => ({ id: "t-bad" }),
+          kill: async () => {
+            killedBadTerm += 1;
+          },
+        },
+        "Z:\\offline",
+        { probeDelaysMs: [0], captureTimeoutMs: 50 },
+      ),
+    /Cannot find path 'Z:\\offline'/,
+  );
+  assert.equal(killedBadTerm, 1, "Failed wrapped terminal MUST be killed before throwing");
+  await assert.rejects(
+    () =>
+      actions.verifyWrappedIntegratedTerminalStartup(
+        {
+          capture: async () => ({ lines: [] }),
+          refresh: async () => null,
+        },
+        "/missing/dir",
+        { probeDelaysMs: [0], captureTimeoutMs: 50 },
+      ),
+    /exited immediately/,
+  );
+  await actions.verifyWrappedIntegratedTerminalStartup(
+    {
+      capture: async () => ({ lines: ["PS Z:\\repo> "] }),
+      refresh: async () => ({ id: "t-ok" }),
+    },
+    "Z:\\repo",
+    { probeDelaysMs: [0], captureTimeoutMs: 50 },
+  );
 
   // P1 queue cancellation: cancelAll() aborts queued creates AND suppresses late in-flight onCreatedLatest!
   let resolveFirst!: (h: { id: string }) => void;

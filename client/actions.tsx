@@ -341,18 +341,105 @@ function resolveSafeWindowsPowerShell(raw: string | null | undefined): string {
 }
 
 /**
+ * Returns `true` iff `targetDir` belongs to `workspaceDir` under Paseo v0.18.1's workspace-root
+ * terminal ownership rules — i.e., `targetDir` is inside `workspaceDir` AND is NOT claimed by any
+ * strictly deeper active nested workspace root on the same host (`resolveTerminalOwnerRoot`).
+ */
+export function isDirOwnedByWorkspaceRoot(
+  workspaceDir: string | null | undefined,
+  targetDir: string,
+  otherWorkspaceDirs: readonly string[] | null | undefined,
+  flavor: PlatformFlavor = "posix",
+): boolean {
+  if (!workspaceDir) return true;
+  if (!isDirWithinWorkspaceRoot(workspaceDir, targetDir, flavor)) return false;
+  if (!otherWorkspaceDirs || otherWorkspaceDirs.length === 0) return true;
+  const wsNorm = normalizePrefixPath(workspaceDir, flavor);
+  if (!wsNorm) return false;
+  for (const other of otherWorkspaceDirs) {
+    if (!other) continue;
+    const otherNorm = normalizePrefixPath(other, flavor);
+    if (!otherNorm || otherNorm.length <= wsNorm.length) continue;
+    if (isDirWithinWorkspaceRoot(otherNorm, targetDir, flavor)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const INTEGRATED_TERM_CD_ERR_MARKER = "===FP_TERM_CD_ERR===";
+
+/**
+ * Verifies a wrapped integrated terminal startup (out-of-workspace, nested-workspace, or Windows UNC)
+ * before focusing the tab: if `Set-Location -ErrorAction Stop` or `cd` fails and exits, extracts
+ * the error, kills any lingering handle, and throws BEFORE `onCreatedLatest` focuses the tab!
+ */
+export async function verifyWrappedIntegratedTerminalStartup(
+  handle: {
+    capture?: (opts?: { stripAnsi?: boolean }) => Promise<{ lines?: string[] } | null>;
+    refresh?: () => Promise<unknown | null>;
+    kill?: () => Promise<void>;
+  },
+  targetCwd: string,
+  options?: { probeDelaysMs?: readonly number[]; captureTimeoutMs?: number },
+): Promise<void> {
+  const probeDelays = options?.probeDelaysMs ?? [80, 120];
+  const capTimeout = options?.captureTimeoutMs ?? 180;
+  const extractErr = (lines?: string[]): string | null => {
+    if (!Array.isArray(lines) || lines.length === 0) return null;
+    for (const rawLine of lines) {
+      const idx = rawLine.indexOf(INTEGRATED_TERM_CD_ERR_MARKER);
+      if (idx >= 0) {
+        const detail = rawLine.slice(idx + INTEGRATED_TERM_CD_ERR_MARKER.length).trim();
+        return detail || `Cannot open integrated terminal at ${targetCwd}`;
+      }
+    }
+    return null;
+  };
+  const safeCapture = async (): Promise<{ lines?: string[] } | null> => {
+    if (typeof handle.capture !== "function") return null;
+    return Promise.race([
+      handle.capture({ stripAnsi: true }).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), capTimeout)),
+    ]);
+  };
+  for (const delay of probeDelays) {
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    const cap = await safeCapture();
+    const errMsg = extractErr(cap?.lines);
+    if (errMsg) {
+      if (typeof handle.kill === "function") {
+        void handle.kill().catch(() => undefined);
+      }
+      throw new Error(errMsg);
+    }
+    if (typeof handle.refresh === "function") {
+      const alive = await Promise.race([
+        handle.refresh().catch(() => "err" as const),
+        new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), capTimeout)),
+      ]);
+      if (alive === null) {
+        const finalCap = await safeCapture();
+        const finalErr = extractErr(finalCap?.lines) ?? `Integrated terminal exited immediately while opening ${targetCwd}`;
+        throw new Error(finalErr);
+      }
+    }
+  }
+}
+
+/**
  * Builds startup options for `paseo.terminals.create`:
- * - Inside workspace (POSIX or Windows drive-letter path): passes `{ workspaceId, cwd: normTarget }`
- *   directly so Paseo launches the host's configured shell natively with zero wrapper commands.
- * - Outside workspace on POSIX (Paseo v0.18.1 workspace tab subscriptions filter by workspace directory):
- *   keeps `cwd: normWs` so the tab never disappears from the workspace tab bar, and starts a shell-aware
- *   command: for `zsh`, invokes `command: hostShell` (`basename === "zsh"`, preserving Paseo's `ZDOTDIR`
- *   zsh integration!) with `-f -c 'builtin cd -- "$1" && exec "$0"'` (keeping `ZDOTDIR` intact for the
- *   inner interactive `zsh` and avoiding `-l` / `.zprofile` `cd` overrides); for other POSIX shells, runs
- *   non-login `exec` without `-l`.
- * - Windows direct UNC (`\\server\share\...`) OR out-of-workspace targets: launches a trusted UNC-capable
- *   PowerShell (`pwsh.exe` or `powershell.exe`, never `cmd.exe` which rejects UNC working directories) with
- *   Base64-encoded `Set-Location -LiteralPath` while keeping `cwd` within the workspace when out-of-tree.
+ * - Owned by `workspaceDir` (not out-of-tree and not under a deeper active nested workspace) and
+ *   non-UNC on Windows: passes `{ workspaceId, cwd: normTarget }` directly for native shell startup.
+ * - Out-of-tree or under a deeper active nested workspace on POSIX: keeps `cwd: normWs` so Paseo v0.18.1
+ *   tab reconciliation never drops the tab, using `command: hostShell` (`zsh -f -c` preserving Paseo's
+ *   `ZDOTDIR` zsh integration without `-l`) or non-login `exec` for other shells, exiting with
+ *   `===FP_TERM_CD_ERR===` if `cd` fails so the terminal never sits in the wrong directory.
+ * - Windows direct UNC (`\\server\share\...`), out-of-tree, or nested-workspace targets: launches a trusted
+ *   UNC-capable PowerShell (`pwsh.exe` or `powershell.exe`, never `cmd.exe`) with `Set-Location -ErrorAction Stop`
+ *   that exits immediately on failure instead of leaving a live prompt in the workspace directory.
  */
 export function buildIntegratedTerminalCreateOptions(
   workspaceId: string,
@@ -360,6 +447,7 @@ export function buildIntegratedTerminalCreateOptions(
   workspaceDir: string | null | undefined,
   flavor: PlatformFlavor = "posix",
   defaultShell?: string | null,
+  otherWorkspaceDirs?: readonly string[] | null,
 ): IntegratedTerminalCreateOptions | null {
   if (!targetCwd || targetCwd.includes("\0")) return null;
   if (flavor === "win32") {
@@ -368,14 +456,14 @@ export function buildIntegratedTerminalCreateOptions(
     if (!normTarget || normTarget.includes('"')) return null;
     const isUncTarget = normTarget.startsWith("\\\\");
     const normWs = workspaceDir ? normalizePrefixPath(workspaceDir, "win32") : null;
-    const withinWorkspace = !normWs || isDirWithinWorkspaceRoot(normWs, normTarget, "win32");
-    if (!isUncTarget && withinWorkspace) {
+    const ownedByWorkspace = !normWs || isDirOwnedByWorkspaceRoot(normWs, normTarget, otherWorkspaceDirs, "win32");
+    if (!isUncTarget && ownedByWorkspace) {
       return { workspaceId, cwd: normTarget };
     }
-    const recordedCwd = withinWorkspace ? normTarget : normWs!;
+    const recordedCwd = ownedByWorkspace ? normTarget : normWs!;
     const winPsExe = resolveSafeWindowsPowerShell(defaultShell);
     const targetB64 = encodeUtf8Base64(normTarget);
-    const psStartup = `$fpEap=$ErrorActionPreference;$ErrorActionPreference='Continue';$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'));Set-Location -LiteralPath $d;$ErrorActionPreference=$fpEap`;
+    const psStartup = `$fpEap=$ErrorActionPreference;try{Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetB64}'))) -ErrorAction Stop}catch{[Console]::Error.WriteLine('${INTEGRATED_TERM_CD_ERR_MARKER}'+$_.Exception.Message);exit 1};$ErrorActionPreference=$fpEap`;
     return {
       workspaceId,
       cwd: recordedCwd,
@@ -386,7 +474,7 @@ export function buildIntegratedTerminalCreateOptions(
   const normTarget = normalizePrefixPath(targetCwd, "posix");
   if (!normTarget) return null;
   const normWs = workspaceDir ? normalizePrefixPath(workspaceDir, "posix") : null;
-  if (!normWs || isDirWithinWorkspaceRoot(normWs, normTarget, "posix")) {
+  if (!normWs || isDirOwnedByWorkspaceRoot(normWs, normTarget, otherWorkspaceDirs, "posix")) {
     return { workspaceId, cwd: normTarget };
   }
   const shellPath = sanitizePosixShellPath(defaultShell);
@@ -395,7 +483,13 @@ export function buildIntegratedTerminalCreateOptions(
       workspaceId,
       cwd: normWs,
       command: shellPath,
-      args: ["-f", "-c", 'builtin cd -- "$1" && exec "$0"', shellPath, normTarget],
+      args: [
+        "-f",
+        "-c",
+        `builtin cd -- "$1" || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$0"`,
+        shellPath,
+        normTarget,
+      ],
     };
   }
   return {
@@ -403,8 +497,19 @@ export function buildIntegratedTerminalCreateOptions(
     cwd: normWs,
     command: "/bin/sh",
     args: shellPath
-      ? ["-c", 'cd -- "$1" && exec "$2"', "fp-cd", normTarget, shellPath]
-      : ["-c", 'cd -- "$1" && exec "${SHELL:-/bin/sh}"', "fp-cd", normTarget],
+      ? [
+          "-c",
+          `cd -- "$1" || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "$2"`,
+          "fp-cd",
+          normTarget,
+          shellPath,
+        ]
+      : [
+          "-c",
+          `cd -- "$1" || { printf "${INTEGRATED_TERM_CD_ERR_MARKER}Cannot change directory: %s\\n" "$1" >&2; exit 1; }; exec "\${SHELL:-/bin/sh}"`,
+          "fp-cd",
+          normTarget,
+        ],
   };
 }
 
@@ -597,11 +702,35 @@ export function useOpenPaseoTerminalAtDir(
           const wsDir = workspaceDirRef.current;
           const flavor = pathFlavorRef.current;
           const hostShell = defaultShellRef.current;
-          const createOpts = buildIntegratedTerminalCreateOptions(workspaceId, targetCwd, wsDir, flavor, hostShell);
+          let otherWorkspaceDirs: string[] = [];
+          const listWs = (paseo as { workspaces?: { list?: (opts?: unknown) => Promise<{ entries?: Array<{ id?: string; directory?: string | null }> }> } }).workspaces?.list;
+          if (wsDir && typeof listWs === "function") {
+            const listed = await Promise.race([
+              listWs({ includeBackground: true, page: { limit: 100 } }).catch(() => null),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 250)),
+            ]);
+            if (listed && Array.isArray(listed.entries)) {
+              otherWorkspaceDirs = listed.entries
+                .filter((entry) => entry && entry.id !== workspaceId && typeof entry.directory === "string" && entry.directory.trim().length > 0)
+                .map((entry) => entry.directory!.trim());
+            }
+          }
+          const createOpts = buildIntegratedTerminalCreateOptions(
+            workspaceId,
+            targetCwd,
+            wsDir,
+            flavor,
+            hostShell,
+            otherWorkspaceDirs,
+          );
           if (!createOpts) {
             throw new Error("Cannot open integrated terminal at a directory containing unsupported control characters");
           }
-          return paseo.terminals.create(createOpts);
+          const handle = await paseo.terminals.create(createOpts);
+          if (createOpts.command) {
+            await verifyWrappedIntegratedTerminalStartup(handle, targetCwd);
+          }
+          return handle;
         },
         (handle) => {
           if (

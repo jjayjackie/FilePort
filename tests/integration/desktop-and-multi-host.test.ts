@@ -535,14 +535,22 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
     remoteShellFlavor: "posix",
   });
   const sshCmd = executed[2];
-  assert.equal(sshCmd.command, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
-  assert.equal(sshCmd.args[0], "new-tab");
-  assert.equal(sshCmd.args[1], "--");
-  assert.equal(sshCmd.args[2], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-  assert.equal(sshCmd.args[3], "-NoProfile");
-  assert.equal(sshCmd.args[4], "-EncodedCommand");
-  const decodedSshWrap = Buffer.from(sshCmd.args[5] ?? "", "base64").toString("utf16le");
-  const sshExeB64Match = /\$p\.FileName=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  assert.equal(sshCmd.command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert.equal(sshCmd.args[0], "-NoProfile");
+  assert.equal(sshCmd.args[1], "-NonInteractive");
+  assert.equal(sshCmd.args[2], "-EncodedCommand");
+  const decodedSshWrap = Buffer.from(sshCmd.args[3] ?? "", "base64").toString("utf16le");
+  const wtB64Match = /\$wt=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  assert.equal(
+    wtB64Match ? Buffer.from(wtB64Match[1], "base64").toString("utf8") : "",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
+  );
+  const pxB64Match = /\$px=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
+  assert.equal(
+    pxB64Match ? Buffer.from(pxB64Match[1], "base64").toString("utf8") : "",
+    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  );
+  const sshExeB64Match = /\$ssh=\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)\)/.exec(decodedSshWrap);
   assert.equal(
     sshExeB64Match ? Buffer.from(sshExeB64Match[1], "base64").toString("utf8") : "",
     "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
@@ -557,6 +565,12 @@ test("Windows terminal adapters use absolute trusted executables (defeating cwd 
   assert.ok(
     parsedSshArgs[parsedSshArgs.length - 1]?.includes("/srv/a; new-tab calc"),
     `Expected exact unmangled semicolon path in Base64 SSH argv, got: ${JSON.stringify(parsedSshArgs)}`,
+  );
+  assert.ok(
+    decodedSshWrap.includes("NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut") &&
+      decodedSshWrap.includes("PipeSecurity") &&
+      decodedSshWrap.includes("if($ackLine -eq ('OK:'+$tk)){$exitCode=0}elseif($ackLine -eq ('FAIL:'+$tk)){$exitCode=79}elseif($ackLine -eq ('EXITED:'+$tk)){$exitCode=77}"),
+    "Server Windows SSH launcher MUST authenticate child Process::Start over a current-user-ACL'd duplex NamedPipe",
   );
 
   // Preferred terminalId === "powershell" skips wt.exe and launches direct trusted ssh.exe!

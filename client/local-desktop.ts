@@ -92,7 +92,10 @@ const PROBE_TIMEOUT_POSIX_MS = 3_000;
 const PROBE_TIMEOUT_WIN_MS = 6_000;
 const PROBE_KILL_TIMEOUT_MS = 150;
 const PREFIX_PROBE_TIMEOUT_MS = 2_500;
-const VERIFIED_LAUNCH_TIMEOUT_MS = 8_000;
+const VERIFIED_LAUNCH_TIMEOUT_MS = 10_000;
+const WIN_SSH_MIN_HANDOFF_BUDGET_MS = 1_500;
+const WIN_SSH_MAX_HANDOFF_BUDGET_MS = 5_500;
+const WIN_SSH_DELIVERY_RESERVE_MS = 3_000;
 const HOST_CACHE_TTL_MS = 30_000;
 const ENDPOINT_FALLBACK_TTL_MS = 60_000;
 const BRIDGE_WORKSPACE_TITLE = "FilePort Desktop Bridge";
@@ -3001,6 +3004,8 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "  $psExe = FpShell $la $psFallback;",
   "  $pn = 'fp-ssh-' + [Guid]::NewGuid().ToString('N'); $tk = [Guid]::NewGuid().ToString('N');",
   "  $pSrv = $null; $dispatched = $false; $childNotStarted = $false;",
+  "  $maxMs = if ($dlMs -gt 0) { [Math]::Max(1500, [Math]::Min(6500, [int]$dlMs)) } else { 5500 };",
+  "  $dlSw = [Diagnostics.Stopwatch]::StartNew();",
   "  try {",
   "    $pSec = New-Object IO.Pipes.PipeSecurity; $pSec.SetAccessRuleProtection($true, $false);",
   "    $pSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)));",
@@ -3012,21 +3017,22 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "    $psi.FileName = $wt; $psi.Arguments = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $pB64; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
   "    $pr = [Diagnostics.Process]::Start($psi);",
   "    if ($pr) {",
-  "      $sw = [Diagnostics.Stopwatch]::StartNew(); $conn = $false;",
-  "      while ($sw.ElapsedMilliseconds -lt 4000) {",
+  "      $conn = $false; $connCap = [Math]::Max(500, [int]($maxMs * 0.55));",
+  "      while ($dlSw.ElapsedMilliseconds -lt $connCap) {",
   "        if ($pAr.AsyncWaitHandle.WaitOne(40)) { try { $pSrv.EndWaitForConnection($pAr); $conn = $true } catch {}; break }",
   "        if ($pr.HasExited -and $pr.ExitCode -ne 0) { break }",
   "      }",
   "      if ($conn) {",
   "        $dispatched = $true;",
   "        $pay = [Text.Encoding]::UTF8.GetBytes(((@{ s = $ssh; a = $a; t = $tk } | ConvertTo-Json -Compress) + \"`n\"));",
+  "        $wrRem = [Math]::Min(1200, [Math]::Max(1, $maxMs - [int]$dlSw.ElapsedMilliseconds));",
   "        $wrAr = $pSrv.BeginWrite($pay, 0, $pay.Length, $null, $null);",
-  "        if ($wrAr.AsyncWaitHandle.WaitOne(1500)) {",
+  "        if ($wrAr.AsyncWaitHandle.WaitOne($wrRem)) {",
   "          $pSrv.EndWrite($wrAr); $pSrv.Flush();",
-  "          $abuf = [byte[]]::new(128); $agot = [Text.StringBuilder]::new(128); $asw = [Diagnostics.Stopwatch]::StartNew();",
-  "          while ($asw.ElapsedMilliseconds -lt 3500) {",
+  "          $abuf = [byte[]]::new(128); $agot = [Text.StringBuilder]::new(128);",
+  "          while ($dlSw.ElapsedMilliseconds -lt $maxMs) {",
   "            $rdAr = $pSrv.BeginRead($abuf, 0, $abuf.Length, $null, $null);",
-  "            $arem = [Math]::Max(1, 3500 - [int]$asw.ElapsedMilliseconds);",
+  "            $arem = [Math]::Max(1, $maxMs - [int]$dlSw.ElapsedMilliseconds);",
   "            if (-not $rdAr.AsyncWaitHandle.WaitOne($arem)) { break }",
   "            $anr = $pSrv.EndRead($rdAr); if ($anr -le 0) { break }",
   "            [void]$agot.Append([Text.Encoding]::UTF8.GetString($abuf, 0, $anr));",
@@ -3060,8 +3066,8 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
 const WIN_SSH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';",
   "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
-  "$ab='';$sf='';$preferPs=$false;$go=$false;Write-Output '===FP_LAUNCH_READY===';",
-  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
+  "$ab='';$sf='';$preferPs=$false;$dlMs=5500;$go=$false;Write-Output '===FP_LAUNCH_READY===';",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln.StartsWith('DL=')){$dlMs=[int]$ln.Substring(3)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
   "if(-not $go){Write-Output '===FP_LAUNCH_BLOCKED=NO_GO===';Start-Sleep -Milliseconds 300;exit 0}",
   "if(-not $ab){Write-Output '===FP_LAUNCH_BLOCKED=NO_ARGS===';Start-Sleep -Milliseconds 300;exit 0}",
   "function FpShell($la0,$px0){$px0}",
@@ -3069,14 +3075,23 @@ const WIN_SSH_STDIN_SCRIPT = [
   ...WIN_SSH_LAUNCH_BODY_LINES,
 ].join("\n");
 
-export function buildWindowsPowerShellLaunchSsh(argv: string[], terminalId?: string): string {
+export function buildWindowsPowerShellLaunchSsh(
+  argv: string[],
+  terminalId?: string,
+  deadlineBudgetMs = WIN_SSH_MAX_HANDOFF_BUDGET_MS,
+): string {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const preferPs = terminalId === "powershell" ? "$true" : "$false";
+  const clampedDl = Math.max(
+    WIN_SSH_MIN_HANDOFF_BUDGET_MS,
+    Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(deadlineBudgetMs)),
+  );
   return [
     "$ErrorActionPreference='Stop';",
     WIN_PS_SHELL_RESOLVER_FN,
     `$ab = '${argsJsonB64}';`,
     `$preferPs = ${preferPs};`,
+    `$dlMs = ${clampedDl};`,
     ...WIN_SSH_LAUNCH_BODY_LINES,
   ].join("\n");
 }
@@ -3105,13 +3120,18 @@ export function buildWindowsSshLaunchCommand(
   argv: string[],
   terminalId?: string,
   maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
+  deadlineBudgetMs = WIN_SSH_MAX_HANDOFF_BUDGET_MS,
 ): WindowsSshLaunchCommand {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const preferPs = terminalId === "powershell" ? "$true" : "$false";
+  const clampedDl = Math.max(
+    WIN_SSH_MIN_HANDOFF_BUDGET_MS,
+    Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(deadlineBudgetMs)),
+  );
   const deflatedBody = getDeflatedWinSshBodyPacked();
   const directOuter = [
     "$ErrorActionPreference='Stop';",
-    `$ab='${argsJsonB64}';$preferPs=${preferPs};`,
+    `$ab='${argsJsonB64}';$preferPs=${preferPs};$dlMs=${clampedDl};`,
     `$zb=[Collections.Generic.List[byte]]::new();$zv=0;$zn=0;foreach($zc in '${deflatedBody.packed}'.ToCharArray()){$zv=$zv -bor (([int]$zc - 19968) -shl $zn);$zn+=14;while($zn -ge 8){$zb.Add([byte]($zv -band 255));$zv=$zv -shr 8;$zn-=8}};`,
     `$zm=[IO.MemoryStream]::new($zb.ToArray(),0,${deflatedBody.len});`,
     "$zd=[IO.Compression.DeflateStream]::new($zm,[IO.Compression.CompressionMode]::Decompress);",
@@ -3147,6 +3167,7 @@ export function buildWindowsSshLaunchCommand(
   } else {
     lines.push("PS=1");
   }
+  lines.push(`DL=${clampedDl}`);
   lines.push("GO");
   return {
     mode: "stdin",
@@ -3512,6 +3533,7 @@ async function runVerifiedLaunchTerminal(
   args: string[],
   stdinInput?: string,
   authorize?: () => Promise<boolean>,
+  resolveAfterAuth?: (remainingMs: number) => { command: string; args: string[]; stdinInput?: string } | null,
 ): Promise<
   | { status: "ok"; launchedTerm?: string }
   | { status: "pending" }
@@ -3529,14 +3551,29 @@ async function runVerifiedLaunchTerminal(
   if (createRem <= 0) {
     return { status: "timeout", reason: "Timed out before starting verified desktop launcher" };
   }
+  let effectiveCommand = command;
+  let effectiveArgs = args;
+  let effectiveStdin = stdinInput;
+  if (resolveAfterAuth) {
+    const resolved = resolveAfterAuth(createRem);
+    if (!resolved) {
+      return {
+        status: "timeout",
+        reason: "Insufficient time remaining after authorization for verified desktop launch",
+      };
+    }
+    effectiveCommand = resolved.command;
+    effectiveArgs = resolved.args;
+    effectiveStdin = resolved.stdinInput;
+  }
   const handle = await createBoundedTerminal(
     api,
     {
       workspaceId: state.workspaceId,
       cwd: state.cwd,
       name,
-      command,
-      args,
+      command: effectiveCommand,
+      args: effectiveArgs,
       size: { rows: 64, cols: 512 },
     },
     createRem,
@@ -3545,14 +3582,61 @@ async function runVerifiedLaunchTerminal(
     return { status: "unsupported", reason: "Failed to start verified desktop launcher on desktop host" };
   }
   try {
-    let stdinSent = !stdinInput;
-    const sender = stdinInput ? resolveTerminalSender(handle) : null;
-    if (stdinInput && !sender) {
+    let stdinSent = !effectiveStdin;
+    const sender = effectiveStdin ? resolveTerminalSender(handle) : null;
+    if (effectiveStdin && !sender) {
       return {
         status: "unsupported",
         reason: "Desktop terminal does not support stdin input required for verified desktop launch",
       };
     }
+    const parseLaunchStatus = (compact: string) => {
+      const blocked = /===FP_LAUNCH_BLOCKED=([^=]+)===/i.exec(compact);
+      if (blocked) {
+        const code = blocked[1].toUpperCase();
+        if (
+          code === "NO_OBJECT_HANDOFF" ||
+          code === "PATH_TOO_LONG" ||
+          code === "NO_TERMINAL" ||
+          code === "NO_SSH" ||
+          code === "NO_FILE_MANAGER" ||
+          code === "FILE_MANAGER_FAIL" ||
+          code === "LAUNCH_FAIL" ||
+          code === "UNSUPPORTED_ACTION" ||
+          code === "SPAWN_FAIL" ||
+          code === "SHELL_ERR" ||
+          code === "COMPILE_FAIL" ||
+          code === "NO_CS" ||
+          code === "NO_FS" ||
+          code === "NO_GO" ||
+          code === "NO_ARGS" ||
+          code === "HANDOFF_UNCONFIRMED" ||
+          code === "LAUNCH_PENDING" ||
+          code === "PORTAL_TIMEOUT" ||
+          code.startsWith("SPAWN_EXIT:")
+        ) {
+          return {
+            status: "unsupported" as const,
+            reason:
+              code === "PATH_TOO_LONG"
+                ? "Target directory path exceeds the Windows working-directory length limit (PATH_TOO_LONG)"
+                : `Desktop host cannot perform this action (${blocked[1]})`,
+          };
+        }
+        return {
+          status: "blocked" as const,
+          reason: `Target changed or failed daemon-side launch revalidation (${blocked[1]})`,
+        };
+      }
+      if (compact.includes("===FP_LAUNCH_OK===")) {
+        const termMatch = /===FP_LAUNCH_TERM=([^=]+)===/i.exec(compact);
+        return { status: "ok" as const, launchedTerm: termMatch?.[1]?.toUpperCase() };
+      }
+      if (compact.includes("===FP_LAUNCH_PENDING===")) {
+        return { status: "pending" as const };
+      }
+      return null;
+    };
     let lastSig = "";
     let unchangedPolls = 0;
     while (true) {
@@ -3565,54 +3649,12 @@ async function runVerifiedLaunchTerminal(
       );
       if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
         const compact = cap.lines.join("").replace(/\s+/g, "");
-        const blocked = /===FP_LAUNCH_BLOCKED=([^=]+)===/i.exec(compact);
-        if (blocked) {
-          const code = blocked[1].toUpperCase();
-          if (
-            code === "NO_OBJECT_HANDOFF" ||
-            code === "PATH_TOO_LONG" ||
-            code === "NO_TERMINAL" ||
-            code === "NO_SSH" ||
-            code === "NO_FILE_MANAGER" ||
-            code === "FILE_MANAGER_FAIL" ||
-            code === "LAUNCH_FAIL" ||
-            code === "UNSUPPORTED_ACTION" ||
-            code === "SPAWN_FAIL" ||
-            code === "SHELL_ERR" ||
-            code === "COMPILE_FAIL" ||
-            code === "NO_CS" ||
-            code === "NO_FS" ||
-            code === "NO_GO" ||
-            code === "NO_ARGS" ||
-            code === "HANDOFF_UNCONFIRMED" ||
-            code === "LAUNCH_PENDING" ||
-            code === "PORTAL_TIMEOUT" ||
-            code.startsWith("SPAWN_EXIT:")
-          ) {
-            return {
-              status: "unsupported",
-              reason:
-                code === "PATH_TOO_LONG"
-                  ? "Target directory path exceeds the Windows working-directory length limit (PATH_TOO_LONG)"
-                  : `Desktop host cannot perform this action (${blocked[1]})`,
-            };
-          }
-          return {
-            status: "blocked",
-            reason: `Target changed or failed daemon-side launch revalidation (${blocked[1]})`,
-          };
-        }
-        if (compact.includes("===FP_LAUNCH_OK===")) {
-          const termMatch = /===FP_LAUNCH_TERM=([^=]+)===/i.exec(compact);
-          return { status: "ok", launchedTerm: termMatch?.[1]?.toUpperCase() };
-        }
-        if (compact.includes("===FP_LAUNCH_PENDING===")) {
-          return { status: "pending" };
-        }
-        if (!stdinSent && stdinInput && sender && compact.includes("===FP_LAUNCH_READY===")) {
+        const parsed = parseLaunchStatus(compact);
+        if (parsed) return parsed;
+        if (!stdinSent && effectiveStdin && sender && compact.includes("===FP_LAUNCH_READY===")) {
           const writeStatus = await writeChunkedStdinToTerminal(
             sender,
-            stdinInput,
+            effectiveStdin,
             state.os === "win32",
             deadline,
             authorize,
@@ -3643,6 +3685,11 @@ async function runVerifiedLaunchTerminal(
       if (afterWait <= 0) break;
       const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
       await delayMs(Math.min(stepDelay, afterWait));
+    }
+    const finalCap = await withTimeout(handle.capture({ stripAnsi: true }).catch(() => null), 120, null);
+    if (finalCap && Array.isArray(finalCap.lines) && finalCap.lines.length > 0) {
+      const parsedFinal = parseLaunchStatus(finalCap.lines.join("").replace(/\s+/g, ""));
+      if (parsedFinal) return parsedFinal;
     }
     return { status: "timeout", reason: "Timed out waiting for daemon-side verified launch confirmation" };
   } finally {
@@ -3782,15 +3829,31 @@ async function spawnOnLocalDaemon(
     }
 
     if (state.os === "win32") {
-      const sshCmd = buildWindowsSshLaunchCommand(built.argv, spec.terminalId);
       const runRes = await runVerifiedLaunchTerminal(
         api,
         state,
         "FilePort SSH",
-        sshCmd.command,
-        sshCmd.args,
-        sshCmd.stdinInput || undefined,
+        WIN_PS_EXE,
+        [],
+        undefined,
         spec.authorize,
+        (remainingMs) => {
+          const handoffBudget = remainingMs - WIN_SSH_DELIVERY_RESERVE_MS;
+          if (handoffBudget < WIN_SSH_MIN_HANDOFF_BUDGET_MS) {
+            return null;
+          }
+          const sshCmd = buildWindowsSshLaunchCommand(
+            built.argv,
+            spec.terminalId,
+            MAX_WIN_VERIFY_CMDLINE_CHARS,
+            Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, handoffBudget),
+          );
+          return {
+            command: sshCmd.command,
+            args: sshCmd.args,
+            stdinInput: sshCmd.stdinInput || undefined,
+          };
+        },
       );
       if (runRes.status !== "ok") {
         if (runRes.status === "pending") {

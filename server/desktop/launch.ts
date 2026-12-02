@@ -351,7 +351,7 @@ async function defaultExec(cmd: ExecCommand): Promise<void> {
   }
   await execFileAsync(cmd.command, cmd.args, {
     cwd: cmd.cwd,
-    timeout: 8000,
+    timeout: 10_000,
     maxBuffer: 128 * 1024,
     windowsHide: true,
   });
@@ -914,6 +914,71 @@ export function buildWindowsVerifiedTerminalEncodedCommand(
     "try{$nb=[Text.Encoding]::UTF8.GetBytes(\"NO`n\");$srv.Write($nb,0,$nb.Length);$srv.Flush()}catch{};exit 77",
     "}finally{try{$srv.Dispose()}catch{}}",
     "}finally{[void]$nt::CloseHandle($vh)}",
+  ].join(";");
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * Builds the Base64 `-EncodedCommand` PowerShell launcher used by `launchNativeSshTerminal` on Windows.
+ * Starts Windows Terminal with a current-user-ACL'd duplex NamedPipe handshake and waits within a
+ * single shared monotonic deadline for the child shell to authenticate `Process::Start($p)` status:
+ * - `exit 0`: child confirmed `OK:<tk>` after `ssh.exe` started cleanly
+ * - `exit 79`: confirmed pre-start failure or authenticated `FAIL:<tk>` (safe to fall back to direct `ssh.exe`)
+ * - `exit 78`: `HANDOFF_UNCONFIRMED` after payload dispatch (NEVER fall back to avoid duplicate `ssh.exe`)
+ * - `exit 77`: child started `ssh.exe` and it exited non-zero immediately (NEVER fall back)
+ */
+export function buildWindowsVerifiedSshTerminalEncodedCommand(opts: {
+  wtPath: string;
+  shellPath: string;
+  sshPath: string;
+  sshArgs: readonly string[];
+  timeoutMs?: number;
+}): string {
+  const b64Wt = Buffer.from(opts.wtPath, "utf8").toString("base64");
+  const b64Shell = Buffer.from(opts.shellPath, "utf8").toString("base64");
+  const b64Ssh = Buffer.from(opts.sshPath, "utf8").toString("base64");
+  const b64Args = Buffer.from(JSON.stringify(opts.sshArgs), "utf8").toString("base64");
+  const budgetMs = Math.max(2000, Math.min(7000, Math.floor(opts.timeoutMs ?? 5500)));
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$sr=if($env:SystemRoot){$env:SystemRoot}else{'C:\\Windows'}",
+    `$wt=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Wt}'))`,
+    `$px=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Shell}'))`,
+    `$ssh=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Ssh}'))`,
+    `$raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Args}'))|ConvertFrom-Json`,
+    "$a=@($raw|ForEach-Object{[string]$_})",
+    "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
+    "$pn='fp-ssh-'+[Guid]::NewGuid().ToString('N');$tk=[Guid]::NewGuid().ToString('N')",
+    "$pSrv=$null;$dispatched=$false;$exitCode=79",
+    `$dlMs=${budgetMs};$dlSw=[Diagnostics.Stopwatch]::StartNew()`,
+    "try{",
+    "$pSec=New-Object IO.Pipes.PipeSecurity;$pSec.SetAccessRuleProtection($true,$false)",
+    "$pSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow)))",
+    "$pSrv=New-Object IO.Pipes.NamedPipeServerStream($pn,[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,1024,65536,$pSec)",
+    "$pAr=$pSrv.BeginWaitForConnection($null,$null)",
+    "$pInner='function FpA([string]$s){if($s.Length -eq 0){return ''\"\"''};if($s -notmatch ''[\\s\"]''){return $s};''\"''+(($s -replace ''(\\\\*)\"'',''$1$1\\\"'') -replace ''(\\\\*)$'',''$1$1'')+''\"''};$cl=New-Object IO.Pipes.NamedPipeClientStream(''.'','''+$pn+''',[IO.Pipes.PipeDirection]::InOut);$pr=$null;try{$cl.Connect(4000);$rdr=New-Object IO.StreamReader($cl,[Text.Encoding]::UTF8,$false,4096,$true);$line=$rdr.ReadLine();$j=$line|ConvertFrom-Json;if($j.t -ne '''+$tk+'''){exit 77};$a=@($j.a|ForEach-Object{[string]$_});$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=[string]$j.s;$p.Arguments=($a|ForEach-Object{FpA $_})-join'' '';$p.UseShellExecute=$false;try{$pr=[Diagnostics.Process]::Start($p)}catch{$pr=$null};$st=if($null -eq $pr){''FAIL:''}elseif(-not $pr.WaitForExit(150) -or $pr.ExitCode -eq 0){''OK:''}else{''EXITED:''};$ack=[Text.Encoding]::UTF8.GetBytes($st+'''+$tk+'''+\"`n\");try{$cl.Write($ack,0,$ack.Length);$cl.Flush()}catch{}}finally{$cl.Dispose()};if($pr){$pr.WaitForExit();exit $pr.ExitCode}else{exit 78}'",
+    "$pB64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pInner))",
+    "$psi=[Diagnostics.ProcessStartInfo]::new($wt,'new-tab -- '+(FpWinArg $px)+' -NoProfile -EncodedCommand '+$pB64);$psi.UseShellExecute=$false;$psi.WorkingDirectory=$sr",
+    "$pr=[Diagnostics.Process]::Start($psi)",
+    "if($pr){",
+    "$conn=$false;$connCap=[Math]::Max(500,[int]($dlMs*0.55))",
+    "while($dlSw.ElapsedMilliseconds -lt $connCap){if($pAr.AsyncWaitHandle.WaitOne(40)){try{$pSrv.EndWaitForConnection($pAr);$conn=$true}catch{};break};if($pr.HasExited -and $pr.ExitCode -ne 0){break}}",
+    "if($conn){",
+    "$dispatched=$true;$exitCode=78",
+    "$pay=[Text.Encoding]::UTF8.GetBytes(((@{s=$ssh;a=$a;t=$tk}|ConvertTo-Json -Compress)+\"`n\"))",
+    "$wrRem=[Math]::Min(1200,[Math]::Max(1,$dlMs-[int]$dlSw.ElapsedMilliseconds))",
+    "$wrAr=$pSrv.BeginWrite($pay,0,$pay.Length,$null,$null)",
+    "if($wrAr.AsyncWaitHandle.WaitOne($wrRem)){",
+    "$pSrv.EndWrite($wrAr);$pSrv.Flush()",
+    "$abuf=[byte[]]::new(128);$agot=[Text.StringBuilder]::new(128)",
+    "while($dlSw.ElapsedMilliseconds -lt $dlMs){$rdAr=$pSrv.BeginRead($abuf,0,$abuf.Length,$null,$null);$arem=[Math]::Max(1,$dlMs-[int]$dlSw.ElapsedMilliseconds);if(-not $rdAr.AsyncWaitHandle.WaitOne($arem)){break};$anr=$pSrv.EndRead($rdAr);if($anr -le 0){break};[void]$agot.Append([Text.Encoding]::UTF8.GetString($abuf,0,$anr));if($agot.ToString().IndexOf(\"`n\") -ge 0){break}}",
+    "$ackLine=$agot.ToString().Trim()",
+    "if($ackLine -eq ('OK:'+$tk)){$exitCode=0}elseif($ackLine -eq ('FAIL:'+$tk)){$exitCode=79}elseif($ackLine -eq ('EXITED:'+$tk)){$exitCode=77}",
+    "}",
+    "}",
+    "}",
+    "}catch{if($dispatched -and $exitCode -ne 79 -and $exitCode -ne 77){$exitCode=78}}finally{if($pSrv){try{$pSrv.Dispose()}catch{}}}",
+    "exit $exitCode",
   ].join(";");
   return Buffer.from(script, "utf16le").toString("base64");
 }
@@ -1742,17 +1807,27 @@ export async function launchNativeSshTerminal(
       const psPath =
         (await resolveWindowsExecForEnv(env, "powershell.exe")) ?? defaultTrustedWindowsPath("powershell.exe");
       const shellPath = await resolvePreferredWindowsShellForEnv(env, preferredTerminalId, psPath);
-      const innerB64 = buildWindowsEncodedSshLaunchScript(sshPath, argv.slice(1));
+      const wtSshEncoded = buildWindowsVerifiedSshTerminalEncodedCommand({
+        wtPath,
+        shellPath,
+        sshPath,
+        sshArgs: argv.slice(1),
+      });
       try {
         await env.exec({
-          command: wtPath,
-          args: ["new-tab", "--", shellPath, "-NoProfile", "-EncodedCommand", innerB64],
+          command: psPath,
+          args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", wtSshEncoded],
           cwd: getTrustedWindowsSystemRoot(),
           detached: false,
         });
         return { targetLabel: "Windows Terminal (SSH)", preview: displayPreview };
-      } catch {
-        // Fall back to direct trusted OpenSSH client when Windows Terminal fails to launch (#7).
+      } catch (err) {
+        const exitCode = (err as { code?: number | string } | null)?.code;
+        // Only fall back to direct trusted ssh.exe on a confirmed pre-start or FAIL-acked WT launch failure (exit 79),
+        // NEVER on a child-started ssh exit (exit 77) or unconfirmed handoff timeout (exit 78)!
+        if (exitCode !== 79 && exitCode !== "79") {
+          throw err;
+        }
       }
     }
     await env.exec({
