@@ -3301,8 +3301,14 @@ function deriveParentSftpUri(rawUri: string): string | null {
     const parsed = new URL(rawUri);
     const trimmed = parsed.pathname.replace(/\/+$/, "");
     const lastSlash = trimmed.lastIndexOf("/");
-    parsed.pathname = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
-    return sanitizeSftpUri(parsed.toString());
+    const parentPath = lastSlash > 0 ? trimmed.slice(0, lastSlash) : "/";
+    const auth = parsed.username ? `${parsed.username}@` : "";
+    const hostPart =
+      parsed.hostname.includes(":") && !parsed.hostname.startsWith("[")
+        ? `[${parsed.hostname}]`
+        : parsed.hostname;
+    const portPart = parsed.port ? `:${parsed.port}` : "";
+    return sanitizeSftpUri(`${parsed.protocol}//${auth}${hostPart}${portPart}${parentPath}`);
   } catch {
     return null;
   }
@@ -7083,7 +7089,10 @@ async function probeExistingPrefixesBatchOnDaemon(
   }
 
   let writeStarted = !stdinInput;
-  let writeOutcome: "pending" | "ok" | "timeout" | "unauthorized" | "failed" = stdinInput ? "pending" : "ok";
+  const writeState: { outcome: "pending" | "ok" | "timeout" | "unauthorized" | "failed" } = {
+    outcome: stdinInput ? "pending" : "ok",
+  };
+  const getWriteOutcome = (): "pending" | "ok" | "timeout" | "unauthorized" | "failed" => writeState.outcome;
   const sender = stdinInput ? resolveTerminalSender(handle) : null;
   let lastSig = "";
   let unchangedPolls = 0;
@@ -7118,7 +7127,7 @@ async function probeExistingPrefixesBatchOnDaemon(
   };
   try {
     while (true) {
-      if (writeOutcome === "unauthorized") {
+      if (getWriteOutcome() === "unauthorized") {
         return new Set<number>();
       }
       const remaining = deadline - Date.now();
@@ -7128,7 +7137,7 @@ async function probeExistingPrefixesBatchOnDaemon(
         remaining,
         null,
       );
-      if (writeOutcome === "unauthorized") {
+      if (getWriteOutcome() === "unauthorized") {
         return new Set<number>();
       }
       if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
@@ -7144,15 +7153,15 @@ async function probeExistingPrefixesBatchOnDaemon(
           // continues harvesting live `===FP_HIT=<i>===` frames in parallel even if a later write stalls (#12)!
           void writeChunkedStdinToTerminal(sender, stdinInput, true, deadline, authorize)
             .then((st) => {
-              writeOutcome = st;
+              writeState.outcome = st;
             })
             .catch(() => {
-              writeOutcome = "failed";
+              writeState.outcome = "failed";
             });
         }
         // Incrementally harvest bounded per-hit frames on EVERY poll so earlier hits survive later timeouts!
         if (parseCompactHits(compact)) {
-          return writeOutcome === "unauthorized" ? new Set<number>() : hits;
+          return getWriteOutcome() === "unauthorized" ? new Set<number>() : hits;
         }
         const sig = `${compact.length}:${compact.slice(-128)}`;
         if (sig !== lastSig) {
@@ -7164,10 +7173,11 @@ async function probeExistingPrefixesBatchOnDaemon(
       } else {
         unchangedPolls += 1;
       }
-      if (writeOutcome === "unauthorized") {
+      const curOutcome = getWriteOutcome();
+      if (curOutcome === "unauthorized") {
         return new Set<number>();
       }
-      if (writeOutcome === "failed" || writeOutcome === "timeout") {
+      if (curOutcome === "failed" || curOutcome === "timeout") {
         break;
       }
       const afterWait = deadline - Date.now();
@@ -7175,7 +7185,7 @@ async function probeExistingPrefixesBatchOnDaemon(
       const stepDelay = POLL_BACKOFF_MS[Math.min(unchangedPolls, POLL_BACKOFF_MS.length - 1)];
       await delayMs(Math.min(stepDelay, afterWait));
     }
-    if (writeOutcome === "unauthorized") {
+    if (getWriteOutcome() === "unauthorized") {
       return new Set<number>();
     }
     // One bounded final capture to pick up any hit emitted right before timeout/writer exit.
@@ -7183,7 +7193,7 @@ async function probeExistingPrefixesBatchOnDaemon(
     if (finalCap && Array.isArray(finalCap.lines) && finalCap.lines.length > 0) {
       parseCompactHits(finalCap.lines.join("").replace(/\s+/g, ""));
     }
-    return writeOutcome === "unauthorized" ? new Set<number>() : hits;
+    return getWriteOutcome() === "unauthorized" ? new Set<number>() : hits;
   } finally {
     await withTimeout(handle.kill().catch(() => undefined), PROBE_KILL_TIMEOUT_MS, undefined);
   }
