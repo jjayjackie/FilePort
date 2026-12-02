@@ -4028,6 +4028,22 @@ test("Round 9/10 #1, #2, #6, #7, #10: daemon-side launch revalidation, SMB Win32
                 return { id: "verify-win-r9", capture: async () => ({ lines: vLines, totalLines: 1 }), kill: async () => {} };
               }
               winR9LaunchCount += 1;
+              if (opts.name === "FilePort SSH") {
+                let sshBuf = "";
+                let sshDone = false;
+                return {
+                  id: `launch-win-r9-ssh-${winR9LaunchCount}`,
+                  write: async (chunk: string) => {
+                    sshBuf += chunk;
+                    if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sshBuf)) sshDone = true;
+                  },
+                  capture: async () => ({
+                    lines: sshDone ? ["===FP_LAUNCH_OK==="] : ["===FP_LAUNCH_READY==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               const launchReq = extractVerifiedLaunchReq(opts);
               if (launchReq?.mode === "win-stdin") {
                 winStdinLaunchUsed = true;

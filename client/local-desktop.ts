@@ -95,9 +95,7 @@ const PREFIX_PROBE_TIMEOUT_MS = 2_500;
 const VERIFIED_LAUNCH_TIMEOUT_MS = 10_000;
 const WIN_SSH_MIN_HANDOFF_BUDGET_MS = 1_500;
 const WIN_SSH_MAX_HANDOFF_BUDGET_MS = 5_500;
-const WIN_SSH_DELIVERY_RESERVE_MS = 3_000;
 const WIN_SSH_STDIN_POST_GO_RESERVE_MS = 1_500;
-const WIN_SSH_EPOCH_DELIVERY_RESERVE_MS = 1_200;
 const WIN_SSH_DYNAMIC_DL_MARKER = "DL=__DYNAMIC_DL__";
 const HOST_CACHE_TTL_MS = 30_000;
 const ENDPOINT_FALLBACK_TTL_MS = 60_000;
@@ -129,8 +127,6 @@ interface ZeroInstallLocalState {
   windowsShareTargets: Map<string, string>;
   topologyScanStatus: LocalTopologyScanStatus;
   sshAliases: SshConfigAliasEntry[];
-  /** Desktop UTC clock minus browser `Date.now()` in ms (calibrated from `===FP_NOW=...===`), or null if unknown. */
-  clockOffsetMs: number | null;
   scannedAtMs: number;
   probeSeq: number;
   /** Immutable bridge view permanently bound to local-transport authorization (Auto resolution). */
@@ -882,7 +878,6 @@ interface LocalHostProbeResult {
   windowsShareTargets: Map<string, string>;
   topologyScanStatus: LocalTopologyScanStatus;
   sshAliases: SshConfigAliasEntry[];
-  clockOffsetMs: number | null;
 }
 
 function parseWindowsMountVolOutput(raw: string): LocalOsTopologyEntry[] {
@@ -962,7 +957,7 @@ async function runLocalHostProbe(
     "if (-not $mvOk) { try { $ld = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -ne [IO.DriveType]::Network } | ForEach-Object { $_.Name }); $mvOk = 1; $mvOut = ($ld -join \"`n\") } catch { $mvOk = 0 } }; " +
     'Write-Output ("===FP_VOL_OK=" + $mvOk + "==="); Write-Output "===FP_VOL==="; if ($mvOut) { Write-Output $mvOut }; ' +
     'Write-Output "===FP_SSH==="; $p = Join-Path $HOME ".ssh\\config"; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw }; ' +
-    'Write-Output ("===FP_NOW=" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + "==="); Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
+    'Write-Output "===FP_END==="; Start-Sleep -Milliseconds 300';
 
   const deadline = Date.now() + (isWinHost ? PROBE_TIMEOUT_WIN_MS : PROBE_TIMEOUT_POSIX_MS);
   const handle = await createBoundedTerminal(
@@ -982,7 +977,6 @@ async function runLocalHostProbe(
   }
 
   let capturedText = "";
-  let capturedAtMs = Date.now();
   let lastSig = "";
   let unchangedPolls = 0;
   try {
@@ -997,7 +991,6 @@ async function runLocalHostProbe(
       if (cap && Array.isArray(cap.lines) && cap.lines.length > 0) {
         capturedText = cap.lines.join("\n");
         if (capturedText.includes("===FP_END===")) {
-          capturedAtMs = Date.now();
           break;
         }
         const sig = `${capturedText.length}:${capturedText.slice(-128)}`;
@@ -1046,11 +1039,8 @@ async function runLocalHostProbe(
       "===FP_SSH===",
       "===FP_END===",
     ]);
-    const volRaw = extractSection(normalized, "===FP_VOL===", ["===FP_SSH===", "===FP_NOW=", "===FP_END==="]);
-    const sshRaw = extractSection(normalized, "===FP_SSH===", ["===FP_NOW=", "===FP_END==="]);
-    const nowMatch = /===FP_NOW=(\d+)===/.exec(normalized);
-    const parsedHostNow = nowMatch ? Number(nowMatch[1]) : Number.NaN;
-    const clockOffsetMs = Number.isFinite(parsedHostNow) ? parsedHostNow - capturedAtMs : null;
+    const volRaw = extractSection(normalized, "===FP_VOL===", ["===FP_SSH===", "===FP_END==="]);
+    const sshRaw = extractSection(normalized, "===FP_SSH===", ["===FP_END==="]);
     const volOkMatch = /===FP_VOL_OK=([01])===/.exec(normalized);
     const topologyScanStatus: LocalTopologyScanStatus = volOkMatch?.[1] === "1" ? "ok" : "failed";
 
@@ -1073,7 +1063,6 @@ async function runLocalHostProbe(
       windowsShareTargets: extractWindowsShareTargets(smbJson, netUse),
       topologyScanStatus,
       sshAliases: parseSshConfigAliases(sshRaw),
-      clockOffsetMs,
     };
   }
 
@@ -1140,7 +1129,6 @@ async function runLocalHostProbe(
     windowsShareTargets: new Map<string, string>(),
     topologyScanStatus,
     sshAliases: parseSshConfigAliases(sshRaw),
-    clockOffsetMs: null,
   };
 }
 
@@ -3000,6 +2988,8 @@ export function buildWindowsVerifiedLaunchCommand(
 }
 
 const WIN_SSH_LAUNCH_BODY_LINES = [
+  "$dlSw = [Diagnostics.Stopwatch]::StartNew();",
+  "$maxMs = if ($dlMs -gt 0) { [Math]::Min(6500, [int]$dlMs) } else { 5500 };",
   "function FpBlk($c){Write-Output('===FP_LAUNCH_BLOCKED='+$c+'===');Start-Sleep -Milliseconds 300;exit 0}",
   "function FpWinArg([string]$s){if($s.Length -eq 0){return '\"\"'};if($s -notmatch '[\\s\"]'){return $s};'\"'+(($s -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\*)$','$1$1')+'\"'}",
   "$raw = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($ab)) | ConvertFrom-Json;",
@@ -3015,11 +3005,9 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "if (-not $preferPs -and $wt -and [IO.File]::Exists($wt)) {",
   "  $psFallback = Join-Path $sr 'System32\\WindowsPowerShell\\v1.0\\powershell.exe';",
   "  $psExe = FpShell $la $psFallback;",
+  "  if (($maxMs - [int]$dlSw.ElapsedMilliseconds) -lt 1500) { FpBlk 'LAUNCH_TIMEOUT' }",
   "  $pn = 'fp-ssh-' + [Guid]::NewGuid().ToString('N'); $tk = [Guid]::NewGuid().ToString('N');",
   "  $pSrv = $null; $dispatched = $false; $childNotStarted = $false;",
-  "  $maxMs = if ($dlMs -gt 0) { [Math]::Max(1500, [Math]::Min(6500, [int]$dlMs)) } else { 5500 };",
-  "  if ($dlAt -gt 0) { $remAt = [int64]($dlAt - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); if ($remAt -lt 1500) { FpBlk 'LAUNCH_TIMEOUT' }; $maxMs = [int][Math]::Min([int64]$maxMs, $remAt) };",
-  "  $dlSw = [Diagnostics.Stopwatch]::StartNew();",
   "  try {",
   "    $pSec = New-Object IO.Pipes.PipeSecurity; $pSec.SetAccessRuleProtection($true, $false);",
   "    $pSec.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, [IO.Pipes.PipeAccessRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow)));",
@@ -3031,8 +3019,8 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "    $psi.FileName = $wt; $psi.Arguments = 'new-tab -- ' + (FpWinArg $psExe) + ' -NoProfile -EncodedCommand ' + $pB64; $psi.UseShellExecute = $false; $psi.WorkingDirectory = $sr;",
   "    $pr = [Diagnostics.Process]::Start($psi);",
   "    if ($pr) {",
-  "      $conn = $false; $connCap = [Math]::Max(500, [int]($maxMs * 0.55));",
-  "      while ($dlSw.ElapsedMilliseconds -lt $connCap) {",
+  "      $conn = $false; $connCap = [int]$dlSw.ElapsedMilliseconds + [Math]::Max(500, [int](($maxMs - [int]$dlSw.ElapsedMilliseconds) * 0.55));",
+  "      while ($dlSw.ElapsedMilliseconds -lt $connCap -and $dlSw.ElapsedMilliseconds -lt $maxMs) {",
   "        if ($pAr.AsyncWaitHandle.WaitOne(40)) { try { $pSrv.EndWaitForConnection($pAr); $conn = $true } catch {}; break }",
   "        if ($pr.HasExited -and $pr.ExitCode -ne 0) { break }",
   "      }",
@@ -3063,7 +3051,7 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
   "  if (-not $launched -and $dispatched -and -not $childNotStarted) { FpBlk 'HANDOFF_UNCONFIRMED' }",
   "}",
   "if (-not $launched) {",
-  "  if ($dlAt -gt 0 -and ($dlAt - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -lt 600) { FpBlk 'LAUNCH_TIMEOUT' }",
+  "  if (($maxMs - [int]$dlSw.ElapsedMilliseconds) -lt 600) { FpBlk 'LAUNCH_TIMEOUT' }",
   "  $sshArgStr = ($a | ForEach-Object { FpWinArg $_ }) -join ' ';",
   "  try {",
   "    $psi = New-Object Diagnostics.ProcessStartInfo;",
@@ -3081,8 +3069,8 @@ const WIN_SSH_LAUNCH_BODY_LINES = [
 const WIN_SSH_STDIN_SCRIPT = [
   "$ErrorActionPreference='Stop';",
   "try{[Console]::SetIn([IO.StreamReader]::new([Console]::OpenStandardInput(16384),[Console]::InputEncoding,$false,16384))}catch{};",
-  "$ab='';$sf='';$preferPs=$false;$dlMs=5500;$dlAt=[int64]0;$go=$false;Write-Output ('===FP_NOW='+[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+'===');Write-Output '===FP_LAUNCH_READY===';",
-  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln.StartsWith('DL=')){$dlMs=[int]$ln.Substring(3)}elseif($ln.StartsWith('AT=')){$dlAt=[int64]$ln.Substring(3)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
+  "$ab='';$sf='';$preferPs=$false;$dlMs=5500;$go=$false;Write-Output '===FP_LAUNCH_READY===';",
+  "while($null -ne ($ln=[Console]::In.ReadLine())){$ln=$ln.Trim();if($ln -eq 'GO'){$go=$true;break}elseif($ln.StartsWith('A+')){$ab+=$ln.Substring(2)}elseif($ln.StartsWith('S+')){$sf+=$ln.Substring(2)}elseif($ln.StartsWith('DL=')){$dlMs=[int]$ln.Substring(3)}elseif($ln -eq 'PS=1'){$preferPs=$true}}",
   "if(-not $go){Write-Output '===FP_LAUNCH_BLOCKED=NO_GO===';Start-Sleep -Milliseconds 300;exit 0}",
   "if(-not $ab){Write-Output '===FP_LAUNCH_BLOCKED=NO_ARGS===';Start-Sleep -Milliseconds 300;exit 0}",
   "function FpShell($la0,$px0){$px0}",
@@ -3107,7 +3095,6 @@ export function buildWindowsPowerShellLaunchSsh(
     `$ab = '${argsJsonB64}';`,
     `$preferPs = ${preferPs};`,
     `$dlMs = ${clampedDl};`,
-    "$dlAt = [int64]0;",
     ...WIN_SSH_LAUNCH_BODY_LINES,
   ].join("\n");
 }
@@ -3138,7 +3125,6 @@ export function buildWindowsSshLaunchCommand(
   maxCmdChars = MAX_WIN_VERIFY_CMDLINE_CHARS,
   deadlineBudgetMs = WIN_SSH_MAX_HANDOFF_BUDGET_MS,
   dynamicStdinDeadline = false,
-  deadlineEpochMs = 0,
 ): WindowsSshLaunchCommand {
   const argsJsonB64 = encodeUtf8Base64(JSON.stringify(argv.slice(1)));
   const preferPs = terminalId === "powershell" ? "$true" : "$false";
@@ -3146,28 +3132,29 @@ export function buildWindowsSshLaunchCommand(
     WIN_SSH_MIN_HANDOFF_BUDGET_MS,
     Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(deadlineBudgetMs)),
   );
-  const safeDlAt = Number.isFinite(deadlineEpochMs) && deadlineEpochMs > 0 ? Math.floor(deadlineEpochMs) : 0;
-  const deflatedBody = getDeflatedWinSshBodyPacked();
-  const directOuter = [
-    "$ErrorActionPreference='Stop';",
-    `$ab='${argsJsonB64}';$preferPs=${preferPs};$dlMs=${clampedDl};$dlAt=[int64]${safeDlAt};`,
-    `$zb=[Collections.Generic.List[byte]]::new();$zv=0;$zn=0;foreach($zc in '${deflatedBody.packed}'.ToCharArray()){$zv=$zv -bor (([int]$zc - 19968) -shl $zn);$zn+=14;while($zn -ge 8){$zb.Add([byte]($zv -band 255));$zv=$zv -shr 8;$zn-=8}};`,
-    `$zm=[IO.MemoryStream]::new($zb.ToArray(),0,${deflatedBody.len});`,
-    "$zd=[IO.Compression.DeflateStream]::new($zm,[IO.Compression.CompressionMode]::Decompress);",
-    "$zr=[IO.StreamReader]::new($zd,[Text.Encoding]::UTF8);$zs=$zr.ReadToEnd();$zr.Dispose();$zd.Dispose();$zm.Dispose();",
-    ". ([scriptblock]::Create($zs))",
-  ].join("\n");
-  const directEncoded = encodePowerShellEncodedCommand(directOuter);
-  const directCmdLength = WIN_PS_CMD_OVERHEAD + directEncoded.length;
-  if (maxCmdChars <= 0 || directCmdLength <= maxCmdChars) {
-    return {
-      mode: "direct",
-      command: WIN_PS_EXE,
-      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", directEncoded],
-      script: `${directOuter}\n${WIN_SSH_DIRECT_BODY}`,
-      cmdLength: directCmdLength,
-      stdinInput: "",
-    };
+  if (!dynamicStdinDeadline) {
+    const deflatedBody = getDeflatedWinSshBodyPacked();
+    const directOuter = [
+      "$ErrorActionPreference='Stop';",
+      `$ab='${argsJsonB64}';$preferPs=${preferPs};$dlMs=${clampedDl};`,
+      `$zb=[Collections.Generic.List[byte]]::new();$zv=0;$zn=0;foreach($zc in '${deflatedBody.packed}'.ToCharArray()){$zv=$zv -bor (([int]$zc - 19968) -shl $zn);$zn+=14;while($zn -ge 8){$zb.Add([byte]($zv -band 255));$zv=$zv -shr 8;$zn-=8}};`,
+      `$zm=[IO.MemoryStream]::new($zb.ToArray(),0,${deflatedBody.len});`,
+      "$zd=[IO.Compression.DeflateStream]::new($zm,[IO.Compression.CompressionMode]::Decompress);",
+      "$zr=[IO.StreamReader]::new($zd,[Text.Encoding]::UTF8);$zs=$zr.ReadToEnd();$zr.Dispose();$zd.Dispose();$zm.Dispose();",
+      ". ([scriptblock]::Create($zs))",
+    ].join("\n");
+    const directEncoded = encodePowerShellEncodedCommand(directOuter);
+    const directCmdLength = WIN_PS_CMD_OVERHEAD + directEncoded.length;
+    if (maxCmdChars <= 0 || directCmdLength <= maxCmdChars) {
+      return {
+        mode: "direct",
+        command: WIN_PS_EXE,
+        args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", directEncoded],
+        script: `${directOuter}\n${WIN_SSH_DIRECT_BODY}`,
+        cmdLength: directCmdLength,
+        stdinInput: "",
+      };
+    }
   }
   const stdinEncoded = encodePowerShellEncodedCommand(WIN_SSH_STDIN_SCRIPT);
   const stdinCmdLength = WIN_PS_CMD_OVERHEAD + stdinEncoded.length;
@@ -3187,9 +3174,6 @@ export function buildWindowsSshLaunchCommand(
     lines.push("PS=1");
   }
   lines.push(dynamicStdinDeadline ? WIN_SSH_DYNAMIC_DL_MARKER : `DL=${clampedDl}`);
-  if (!dynamicStdinDeadline && safeDlAt > 0) {
-    lines.push(`AT=${safeDlAt}`);
-  }
   lines.push("GO");
   return {
     mode: "stdin",
@@ -3484,7 +3468,6 @@ async function writeChunkedStdinToTerminal(
   useCrLf: boolean,
   deadline: number,
   authorize?: () => Promise<boolean>,
-  clockOffsetMs: number | null = null,
 ): Promise<"ok" | "timeout" | "unauthorized" | "failed"> {
   // Keep every stdin line <= 180 chars (<254 Win32 console cap) and batch up to 1024B on Windows / 2048B on POSIX.
   const eol = useCrLf ? "\r\n" : "\n";
@@ -3557,10 +3540,6 @@ async function writeChunkedStdinToTerminal(
         return "timeout";
       }
       const dlVal = Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, Math.floor(handoffBudget));
-      if (clockOffsetMs !== null && Number.isFinite(clockOffsetMs)) {
-        const dlAt = Math.max(0, Math.floor(deadline + clockOffsetMs - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS));
-        return sendBounded(`DL=${dlVal}${eol}AT=${dlAt}${eol}GO${eol}`, false);
-      }
       return sendBounded(`DL=${dlVal}${eol}GO${eol}`, false);
     }
     return sendBounded(`GO${eol}`, true);
@@ -3578,7 +3557,6 @@ async function runVerifiedLaunchTerminal(
   authorize?: () => Promise<boolean>,
   resolveAfterAuth?: (
     remainingMs: number,
-    deadlineEpochMs: number,
   ) => { command: string; args: string[]; stdinInput?: string } | null,
 ): Promise<
   | { status: "ok"; launchedTerm?: string }
@@ -3601,7 +3579,7 @@ async function runVerifiedLaunchTerminal(
   let effectiveArgs = args;
   let effectiveStdin = stdinInput;
   if (resolveAfterAuth) {
-    const resolved = resolveAfterAuth(createRem, deadline);
+    const resolved = resolveAfterAuth(createRem);
     if (!resolved) {
       return {
         status: "timeout",
@@ -3704,18 +3682,12 @@ async function runVerifiedLaunchTerminal(
         const parsed = parseLaunchStatus(compact);
         if (parsed) return parsed;
         if (!stdinSent && effectiveStdin && sender && compact.includes("===FP_LAUNCH_READY===")) {
-          const readyNowMatch = /===FP_NOW=(\d+)===/.exec(compact);
-          const readyHostNow = readyNowMatch ? Number(readyNowMatch[1]) : Number.NaN;
-          const effectiveClockOffsetMs = Number.isFinite(readyHostNow)
-            ? readyHostNow - Date.now()
-            : state.clockOffsetMs;
           const writeStatus = await writeChunkedStdinToTerminal(
             sender,
             effectiveStdin,
             state.os === "win32",
             deadline,
             authorize,
-            effectiveClockOffsetMs,
           );
           if (writeStatus === "unauthorized") {
             return { status: "unauthorized", reason: "Desktop host authorization revoked before launch dispatch" };
@@ -3895,22 +3867,21 @@ async function spawnOnLocalDaemon(
         [],
         undefined,
         spec.authorize,
-        (remainingMs, deadlineEpochMs) => {
-          const handoffBudget = remainingMs - WIN_SSH_DELIVERY_RESERVE_MS;
+        (remainingMs) => {
+          const handoffBudget = remainingMs - WIN_SSH_STDIN_POST_GO_RESERVE_MS;
           if (handoffBudget < WIN_SSH_MIN_HANDOFF_BUDGET_MS) {
             return null;
           }
-          const desktopDeadlineEpochMs =
-            state.clockOffsetMs !== null && Number.isFinite(state.clockOffsetMs)
-              ? Math.max(0, Math.floor(deadlineEpochMs + state.clockOffsetMs - WIN_SSH_EPOCH_DELIVERY_RESERVE_MS))
-              : 0;
+          // Always use the READY -> DL=<relMs> -> GO stdin handshake on live Windows SSH launches so
+          // PowerShell boot latency is measured on the caller's own clock BEFORE GO, and post-GO
+          // FpShell + wt.exe + ssh.exe handoff runs purely on a monotonic Stopwatch (100% immune
+          // to remote clock skew, NTP jumps, and relay READY delivery jitter!).
           const sshCmd = buildWindowsSshLaunchCommand(
             built.argv,
             spec.terminalId,
             MAX_WIN_VERIFY_CMDLINE_CHARS,
             Math.min(WIN_SSH_MAX_HANDOFF_BUDGET_MS, handoffBudget),
             true,
-            desktopDeadlineEpochMs,
           );
           return {
             command: sshCmd.command,
@@ -6315,7 +6286,6 @@ async function ensureZeroInstallBridgeForCandidate(input: {
       existing.windowsShareTargets = probe.windowsShareTargets;
       existing.topologyScanStatus = probe.topologyScanStatus;
       existing.sshAliases = probe.sshAliases;
-      existing.clockOffsetMs = probe.clockOffsetMs;
       existing.scannedAtMs = Date.now();
       existing.probeSeq = ++probeCommitSeq;
       syncZeroInstallBridgeSnapshots(existing);
@@ -6405,7 +6375,6 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         live.windowsShareTargets = freshProbe.windowsShareTargets;
         live.topologyScanStatus = freshProbe.topologyScanStatus;
         live.sshAliases = freshProbe.sshAliases;
-        live.clockOffsetMs = freshProbe.clockOffsetMs;
         live.scannedAtMs = Date.now();
         live.probeSeq = ++probeCommitSeq;
         syncZeroInstallBridgeSnapshots(live);
@@ -6456,7 +6425,6 @@ async function ensureZeroInstallBridgeForCandidate(input: {
         windowsShareTargets: probe.windowsShareTargets,
         topologyScanStatus: probe.topologyScanStatus,
         sshAliases: probe.sshAliases,
-        clockOffsetMs: probe.clockOffsetMs,
         scannedAtMs: Date.now(),
         probeSeq: ++probeCommitSeq,
       },

@@ -60,6 +60,7 @@ const MAX_ACTIVE_TERM_STARTUPS = 64;
 const MAX_CLEANED_TERM_TOMBSTONES = 256;
 const TERM_STARTUP_TTL_MS = 30_000;
 const TERM_STARTUP_CANCEL_SWEEP_MS = 10_000;
+const TERM_STARTUP_STALE_SWEEP_AGE_MS = TERM_STARTUP_TTL_MS * 2;
 
 export class FilePortService {
   readonly dataDir: string;
@@ -79,7 +80,6 @@ export class FilePortService {
   private readonly rpcMutationDeadlineMs: number;
   private readonly inFlightRpcOps = new Map<string, { promise: Promise<unknown>; ownerWorkspaceRoot?: string }>();
   private initPromise: Promise<void> | null = null;
-  private dataDirVerified = false;
   private hostInstanceIdPromise: Promise<string> | null = null;
   private ephemeralHostInstanceId: string | null = null;
 
@@ -135,7 +135,6 @@ export class FilePortService {
         // Establish and verify owner-only permissions (including Windows owner SID + DACL)
         // BEFORE reading recovery evidence, pairing state, grants, or mappings!
         await ensurePrivateDir(this.dataDir);
-        this.dataDirVerified = true;
         await migrateLegacyPluginDataIfNeeded(this.dataDir);
         await this.sweepStaleTermStatusFiles();
         await this.getHostInstanceId();
@@ -410,12 +409,13 @@ export class FilePortService {
     const statusDir = join(this.dataDir, "term-status");
     const dirSt = await lstat(statusDir).catch(() => null);
     if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
+    const now = Date.now();
     const names = await readdir(statusDir).catch(() => []);
     for (const name of names) {
       if (!name.endsWith(".txt")) continue;
       const full = join(statusDir, name);
       const st = await lstat(full).catch(() => null);
-      if (st && st.isFile() && !st.isSymbolicLink()) {
+      if (st && st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs >= TERM_STARTUP_STALE_SWEEP_AGE_MS) {
         await unlink(full).catch(() => {});
       }
     }
@@ -432,7 +432,7 @@ export class FilePortService {
       this.termStatusDirIdentity = null;
     }
     if (!this.termStatusDirInitPromise) {
-      this.termStatusDirInitPromise = ensurePrivateDir(statusDir, this.dataDirVerified)
+      this.termStatusDirInitPromise = ensurePrivateDir(statusDir, false)
         .then((id) => {
           this.termStatusDirIdentity = { path: statusDir, dev: id.dev, ino: id.ino };
           return id;
@@ -543,10 +543,10 @@ export class FilePortService {
           this.termStartupSweepAtMs = 0;
         }
       } else {
-        // Retain a bounded tombstone through a short grace window so a shell that writes
-        // its status file just before kill arrives still gets swept cleanly on expiry.
+        // Retain a bounded tombstone through a full grace window from cancellation so a shell
+        // that writes its status file just before kill arrives still gets swept cleanly on expiry.
         entry.cleaned = true;
-        entry.expiresAtMs = Math.min(entry.expiresAtMs, Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS);
+        entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;
         let cleanedCount = 0;
         let oldestCleanedKey: string | null = null;
         for (const [k, v] of this.pendingTermStartups) {

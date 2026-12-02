@@ -11,6 +11,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -380,7 +381,20 @@ test("Bug #1 (Windows): zero-install restores all 5 desktop actions, uses zero-A
               }
               if (opts.name === "FilePort SSH") {
                 sshSpawns += 1;
-                return { id: `ssh-win-${sshSpawns}`, capture: async () => ({ lines: ["===FP_LAUNCH_OK==="], totalLines: 1 }), kill: async () => {} };
+                let sshStdin = "";
+                let sshDone = false;
+                return {
+                  id: `ssh-win-${sshSpawns}`,
+                  write: async (chunk: string) => {
+                    sshStdin += chunk;
+                    if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sshStdin)) sshDone = true;
+                  },
+                  capture: async () => ({
+                    lines: sshDone ? ["===FP_LAUNCH_OK==="] : ["===FP_LAUNCH_READY==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
               }
               const extra = opts.name === "FilePort Terminal" && nextFinalMarker === "===FP_LAUNCH_OK===" ? [nextTermMarker] : [];
               return makeWinLaunchStub(
@@ -2732,7 +2746,20 @@ test("Round 1 Fixes (#3, #6, #8, #9, #11, #13, #14, #16, #17): panel menu + i18n
                   kill: async () => {},
                 };
               }
-              return { id: "ssh-ws", capture: async () => ({ lines: winSshMarkers, totalLines: winSshMarkers.length }), kill: async () => {} };
+              let sshStdin = "";
+              let sshDone = false;
+              return {
+                id: "ssh-ws",
+                write: async (chunk: string) => {
+                  sshStdin += chunk;
+                  if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(sshStdin)) sshDone = true;
+                },
+                capture: async () => ({
+                  lines: sshDone ? winSshMarkers : ["===FP_LAUNCH_READY==="],
+                  totalLines: sshDone ? winSshMarkers.length : 1,
+                }),
+                kill: async () => {},
+              };
             },
           },
         },
@@ -5567,16 +5594,26 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     await svc.dispose();
     assert.equal(existsSync(prepCancel.statusPath), false, "Late-written cancelled status file MUST be swept on dispose");
 
-    // Restart sweep: stale *.txt files left in term-status/ from a prior daemon run MUST be cleaned during init()!
+    // Restart sweep (R9 P2 #4): stale *.txt files (> 60s old) MUST be swept on init(), while fresh files belonging
+    // to another concurrent live worker MUST be preserved untouched!
     const stalePath = join(dataDir, "term-status", "stale-from-crash.txt");
+    const freshLiveWorkerPath = join(dataDir, "term-status", "live-other-worker.txt");
     writeFileSync(stalePath, "OK\n", "utf8");
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(stalePath, oldTime, oldTime);
+    writeFileSync(freshLiveWorkerPath, "OK\n", "utf8");
     const svcRestart = new FilePortService({
       dataDir,
       resolveWorkspaceDirectory: async () => wsDir,
     });
     try {
       await svcRestart.init();
-      assert.equal(existsSync(stalePath), false, "Stale term-status files MUST be swept on service init()");
+      assert.equal(existsSync(stalePath), false, "Stale (>60s) term-status files MUST be swept on service init()");
+      assert.equal(
+        existsSync(freshLiveWorkerPath),
+        true,
+        "Fresh term-status files belonging to another live worker MUST NOT be deleted during init()",
+      );
     } finally {
       await svcRestart.dispose();
     }
@@ -5585,57 +5622,49 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     rmSync(tmpSvc, { recursive: true, force: true });
   }
 
-  // 2. R7 P1 #4 & R8 P1 #1: Direct AND stdin Windows SSH launch commands convert deadline to desktop clock via ===FP_NOW=...===!
+  // R9 P2 #3 & #5 source invariants: full owner-SID check on cached term-status dir init + full cancel grace window
+  const svcSrc = readFileSync(join(repoRoot, "server", "service.ts"), "utf8");
+  assert.ok(
+    svcSrc.includes("ensurePrivateDir(statusDir, false)") &&
+      svcSrc.includes("entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;"),
+    "Server term-status dir MUST verify child owner SID on initial setup and grant a full cancel grace window",
+  );
+
+  // 2. R7/R8/R9 Windows SSH monotonic deadline & READY->DL->GO handshake (100% immune to clock skew, NTP jumps,
+  //    relay READY capture lag, and `# ===FP_NOW=1===` comments in .ssh/config!)
   const env = await loadZeroInstallBundle({});
-  const targetEpoch = Date.now() + 8_000;
-  const directWithEpoch = env.localDesktop.buildWindowsSshLaunchCommand(
-    ["ssh", "dev@box"],
-    "wt",
-    24_000,
-    4_000,
-    false,
-    targetEpoch,
-  );
-  assert.equal(directWithEpoch.mode, "direct");
+  const directShort = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, false);
+  assert.equal(directShort.mode, "direct");
   assert.ok(
-    directWithEpoch.script.includes(`$dlAt=[int64]${Math.floor(targetEpoch)};`),
-    "Direct Windows SSH launch command MUST embed absolute UTC epoch deadline $dlAt",
+    directShort.script.includes("$dlSw = [Diagnostics.Stopwatch]::StartNew();") &&
+      directShort.script.includes("FpBlk 'LAUNCH_TIMEOUT'") &&
+      !directShort.script.includes("ToUnixTimeMilliseconds"),
+    "Windows SSH launcher MUST use a pure monotonic Stopwatch (zero wall-clock epoch comparisons)",
   );
-  assert.ok(
-    directWithEpoch.script.includes("[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()") &&
-      directWithEpoch.script.includes("FpBlk 'LAUNCH_TIMEOUT'"),
-    "Windows SSH launch body MUST abort with LAUNCH_TIMEOUT before spawning wt.exe or ssh.exe when $dlAt has insufficient time remaining",
-  );
-  const stdinWithEpoch = env.localDesktop.buildWindowsSshLaunchCommand(
-    ["ssh", "-t", "dev@box", `cd '/${"a".repeat(7000)}' && exec sh`],
-    "wt",
-    24_000,
-    4_000,
-    false,
-    targetEpoch,
-  );
-  assert.equal(stdinWithEpoch.mode, "stdin");
-  assert.ok(stdinWithEpoch.stdinInput.includes(`\nAT=${Math.floor(targetEpoch)}\nGO\n`));
+  // Live mode (`dynamicStdinDeadline = true`) ALWAYS forces stdin READY -> DL=<relMs> -> GO even for short args!
+  const liveShortStdin = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
+  assert.equal(liveShortStdin.mode, "stdin");
+  assert.ok(liveShortStdin.stdinInput.includes("\nDL=__DYNAMIC_DL__\nGO\n"));
+  assert.equal(liveShortStdin.script.includes("===FP_NOW="), false);
 
   const localDesktopSrc = readFileSync(join(repoRoot, "client", "local-desktop.ts"), "utf8");
   assert.ok(
     localDesktopSrc.includes('if (code === "LAUNCH_TIMEOUT")') &&
-      localDesktopSrc.includes("WIN_SSH_EPOCH_DELIVERY_RESERVE_MS") &&
-      localDesktopSrc.includes("state.clockOffsetMs"),
-    "Client launch parser MUST map LAUNCH_TIMEOUT to timeout status and convert deadline using calibrated clockOffsetMs",
+      !localDesktopSrc.includes("clockOffsetMs") &&
+      !localDesktopSrc.includes("===FP_NOW="),
+    "Client Windows SSH path MUST rely strictly on monotonic READY->DL->GO handshake without wall-clock offset state",
   );
 
-  // R8 P1 #1 end-to-end test: Remote Windows desktop whose clock is +10,000ms AHEAD of browser MUST convert
-  // $dlAt into the desktop's own clock (so $dlAt - desktopNow is ~+8,800ms, NOT -1,200ms)!
-  const skewAheadMs = 10_000;
-  let capturedSshArgs: string[] = [];
-  const skewedWinEnv = await loadZeroInstallBundle({
+  // End-to-end test: remote Windows desktop with `# ===FP_NOW=1===` in .ssh/config + delayed READY capture
+  // succeeds cleanly via monotonic DL=<relMs>\r\nGO\r\n and preserves aliases below the comment!
+  let capturedSshStdin = "";
+  const monoWinEnv = await loadZeroInstallBundle({
     navigatorMock: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
     initialLocalStorage: {
       "@paseo:daemon-registry": JSON.stringify([
         {
-          serverId: "srv_win_skew",
-          label: "RemoteWinSkew",
+          serverId: "srv_win_mono",
+          label: "RemoteWinMono",
           connections: [{ id: "rel-win", type: "relay", url: "https://relay.example.test" }],
         },
         {
@@ -5647,24 +5676,23 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     },
     paseoClients: new Map<string, unknown>([
       [
-        "srv_win_skew",
+        "srv_win_mono",
         {
           hosts: {
             list: async () => ({
-              self: { serverId: "srv_win_skew", label: "RemoteWinSkew" },
+              self: { serverId: "srv_win_mono", label: "RemoteWinMono" },
               hosts: [{ serverId: "srv_dev_rem", label: "DevBox" }],
             }),
           },
           workspaces: {
             list: async () => ({
-              entries: [{ id: "wks_win_skew", name: "FilePort Desktop Bridge", workspaceDirectory: "C:\\Users\\alice" }],
+              entries: [{ id: "wks_win_mono", name: "FilePort Desktop Bridge", workspaceDirectory: "C:\\Users\\alice" }],
             }),
-            create: async () => ({ id: "wks_win_skew", directory: "C:\\Users\\alice" }),
+            create: async () => ({ id: "wks_win_mono", directory: "C:\\Users\\alice" }),
           },
           terminals: {
             create: async (opts: { name?: string; command?: string; args?: string[] }) => {
               if (opts.name === "FilePort Probe") {
-                const skewedDesktopNow = Date.now() + skewAheadMs;
                 const probeLines = [
                   "WIN32",
                   "HOME=C:\\Users\\alice",
@@ -5675,19 +5703,34 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
                   "===FP_VOL===",
                   "C:\\",
                   "===FP_SSH===",
-                  `===FP_NOW=${skewedDesktopNow}===`,
+                  "# ===FP_NOW=1===",
+                  "Host dev-alias",
+                  "  HostName devbox.internal",
+                  "  User alice",
                   "===FP_END===",
                 ];
                 return {
-                  id: "probe-win-skew",
+                  id: "probe-win-mono",
                   capture: async () => ({ lines: probeLines, totalLines: probeLines.length }),
                   kill: async () => {},
                 };
               }
-              capturedSshArgs = opts.args ?? [];
+              let sshDone = false;
+              let polls = 0;
               return {
-                id: "launch-win-skew",
-                capture: async () => ({ lines: ["===FP_LAUNCH_TERM=WT===", "===FP_LAUNCH_OK==="], totalLines: 2 }),
+                id: "launch-win-mono",
+                write: async (chunk: string) => {
+                  capturedSshStdin += chunk;
+                  if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(capturedSshStdin)) sshDone = true;
+                },
+                capture: async () => {
+                  polls += 1;
+                  if (sshDone) {
+                    return { lines: ["===FP_LAUNCH_TERM=WT===", "===FP_LAUNCH_OK==="], totalLines: 2 };
+                  }
+                  // Simulate delayed READY delivery over relay on first poll
+                  return { lines: polls >= 2 ? ["===FP_LAUNCH_READY==="] : [], totalLines: polls >= 2 ? 1 : 0 };
+                },
                 kill: async () => {},
               };
             },
@@ -5696,18 +5739,17 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
       ],
     ]),
   });
-  const skewTarget = await skewedWinEnv.localDesktop.resolveDesktopExecutionTarget({
+  const monoTarget = await monoWinEnv.localDesktop.resolveDesktopExecutionTarget({
     currentHostId: "srv_dev_rem",
-    preferredDesktopHostId: "srv_win_skew",
+    preferredDesktopHostId: "srv_win_mono",
     hosts: [
-      { serverId: "srv_win_skew", label: "RemoteWinSkew", status: "online" },
+      { serverId: "srv_win_mono", label: "RemoteWinMono", status: "online" },
       { serverId: "srv_dev_rem", label: "DevBox", status: "online" },
     ],
   });
-  assert.equal(skewTarget.kind, "remote_bridge");
-  if (skewTarget.kind !== "remote_bridge") throw new Error("unreachable");
-  const beforeSshMs = Date.now();
-  const skewRes = await skewTarget.bridge.executeDesktop({
+  assert.equal(monoTarget.kind, "remote_bridge");
+  if (monoTarget.kind !== "remote_bridge") throw new Error("unreachable");
+  const monoRes = await monoTarget.bridge.executeDesktop({
     mode: "remote_mount",
     remoteHostId: "srv_dev_rem",
     remoteHostName: "DevBox",
@@ -5719,39 +5761,26 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     targetKind: "file",
     action: "open-ssh-terminal",
   });
-  assert.equal(skewRes.status, "launched");
-  const encIdx = capturedSshArgs.indexOf("-EncodedCommand");
-  assert.ok(encIdx >= 0 && capturedSshArgs[encIdx + 1]);
-  const decodedDirectOuter = Buffer.from(capturedSshArgs[encIdx + 1], "base64").toString("utf16le");
-  const dlAtMatch = /\$dlAt=\[int64\](\d+);/.exec(decodedDirectOuter);
-  assert.ok(dlAtMatch, `Expected calibrated $dlAt in direct Windows SSH launcher, got: ${decodedDirectOuter}`);
-  const sentDesktopDlAt = Number(dlAtMatch[1]);
-  const expectedDesktopNow = beforeSshMs + skewAheadMs;
-  const remOnDesktop = sentDesktopDlAt - expectedDesktopNow;
-  assert.ok(
-    remOnDesktop >= 7_000 && remOnDesktop <= 9_500,
-    `Calibrated $dlAt on +10s skewed remote Windows desktop MUST leave ~8,800ms on the desktop clock (not negative!), got ${remOnDesktop}ms`,
-  );
+  assert.equal(monoRes.status, "launched");
+  const dlMatch = /(?:^|\r?\n)DL=(\d+)\r?\nGO\r?\n/.exec(capturedSshStdin);
+  assert.ok(dlMatch, `Live Windows SSH MUST send monotonic DL=<ms>\\r\\nGO\\r\\n after READY, got: ${capturedSshStdin}`);
+  const sentDl = Number(dlMatch[1]);
+  assert.ok(sentDl >= 1_500 && sentDl <= 5_500, `Expected monotonic DL in [1500, 5500], got ${sentDl}`);
+  assert.equal(capturedSshStdin.includes("AT="), false, "Live Windows SSH MUST NOT emit wall-clock AT= records");
 
-  // Live Windows CI check: expired $dlAt aborts cleanly with LAUNCH_TIMEOUT BEFORE spawning wt.exe or ssh.exe!
+  // Live Windows CI check: insufficient monotonic budget (DL=500) aborts cleanly with LAUNCH_TIMEOUT BEFORE spawning SSH!
   if (process.platform === "win32") {
-    const expiredCmd = env.localDesktop.buildWindowsSshLaunchCommand(
-      ["ssh", "dev@box"],
-      "wt",
-      24_000,
-      4_000,
-      false,
-      Date.now() - 2_000,
-    );
-    assert.equal(expiredCmd.mode, "direct");
-    const outExpired = execFileSync(
+    const lowBudgetCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
+    assert.equal(lowBudgetCmd.mode, "stdin");
+    const lowBudgetStdin = lowBudgetCmd.stdinInput.replace("DL=__DYNAMIC_DL__", "DL=500");
+    const outTimeout = execFileSync(
       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-      expiredCmd.args,
-      { encoding: "utf8", timeout: 10_000 },
+      lowBudgetCmd.args,
+      { encoding: "utf8", input: lowBudgetStdin, timeout: 10_000 },
     );
     assert.ok(
-      outExpired.includes("===FP_LAUNCH_BLOCKED=LAUNCH_TIMEOUT==="),
-      `Expired $dlAt direct Windows SSH launch MUST abort cleanly with LAUNCH_TIMEOUT before spawning SSH, got: ${outExpired}`,
+      outTimeout.includes("===FP_LAUNCH_BLOCKED=LAUNCH_TIMEOUT==="),
+      `Insufficient monotonic DL budget MUST abort cleanly with LAUNCH_TIMEOUT before spawning SSH, got: ${outTimeout}`,
     );
   }
 });
