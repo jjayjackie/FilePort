@@ -4992,7 +4992,12 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
   );
   assert.equal(longSshCmd.mode, "stdin", "Oversized 6,500-char remote path MUST automatically switch to fixed-size Windows SSH stdin bootstrap");
   assert.ok(longSshCmd.cmdLength <= 24_000, `Windows SSH stdin cmdLength must be <= 24000, got ${longSshCmd.cmdLength}`);
-  assert.ok(longSshCmd.stdinInput.includes("A+") && longSshCmd.stdinInput.includes("S+") && longSshCmd.stdinInput.endsWith("\nGO\n"));
+  assert.ok(
+    longSshCmd.stdinInput.includes("A+") &&
+      !longSshCmd.stdinInput.includes("S+") &&
+      longSshCmd.stdinInput.endsWith("\nGO\n"),
+    "Windows SSH stdin payload MUST stream A+ chunks + GO while keeping FpShell embedded in deflated outer command",
+  );
   for (const line of longSshCmd.stdinInput.trimEnd().split("\n")) {
     assert.ok(line.length <= 184, `Windows SSH stdin chunk must stay ConPTY-safe <= 184 chars, got ${line.length}`);
   }
@@ -5622,42 +5627,51 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     rmSync(tmpSvc, { recursive: true, force: true });
   }
 
-  // R9 P2 #3 & #5 source invariants: full owner-SID check on cached term-status dir init + full cancel grace window
+  // R9/R10 P2 source invariants: full owner-SID check on cached term-status dir init, synchronous cancel mutation before unlink, and follow-up sweep timer
   const svcSrc = readFileSync(join(repoRoot, "server", "service.ts"), "utf8");
   assert.ok(
     svcSrc.includes("ensurePrivateDir(statusDir, false)") &&
-      svcSrc.includes("entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;"),
-    "Server term-status dir MUST verify child owner SID on initial setup and grant a full cancel grace window",
+      svcSrc.includes("entry.expiresAtMs = Date.now() + TERM_STARTUP_CANCEL_SWEEP_MS;") &&
+      svcSrc.includes("staleTermStatusSweepTimer") &&
+      svcSrc.indexOf("entry.cleaned = true;") < svcSrc.indexOf("await unlink(statusPath).catch"),
+    "Server term-status MUST verify child owner SID, schedule follow-up stale sweeps, and update tombstone synchronously before awaiting unlink",
   );
 
-  // 2. R7/R8/R9 Windows SSH monotonic deadline & READY->DL->GO handshake (100% immune to clock skew, NTP jumps,
-  //    relay READY capture lag, and `# ===FP_NOW=1===` comments in .ssh/config!)
+  // 2. R7/R8/R9/R10 Windows SSH monotonic deadline & READY->DL+RM->GO handshake:
+  //    - Pure monotonic Stopwatch (`$dlSw` + `$readySw` started BEFORE READY) + browser `monotonicNowMs()` (`performance.now()`)
+  //    - Deflated outer stdin script (~10.5K) eliminates 6.6 KB `S+` PTY streaming (1 single ~200B PTY write on short launches!)
   const env = await loadZeroInstallBundle({});
   const directShort = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, false);
   assert.equal(directShort.mode, "direct");
   assert.ok(
     directShort.script.includes("$dlSw = [Diagnostics.Stopwatch]::StartNew();") &&
+      directShort.script.includes("function FpRem") &&
       directShort.script.includes("FpBlk 'LAUNCH_TIMEOUT'") &&
       !directShort.script.includes("ToUnixTimeMilliseconds"),
     "Windows SSH launcher MUST use a pure monotonic Stopwatch (zero wall-clock epoch comparisons)",
   );
-  // Live mode (`dynamicStdinDeadline = true`) ALWAYS forces stdin READY -> DL=<relMs> -> GO even for short args!
+  // Live mode (`dynamicStdinDeadline = true`) ALWAYS forces compact deflated stdin READY -> DL+RM -> GO with ZERO `S+` lines!
   const liveShortStdin = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
   assert.equal(liveShortStdin.mode, "stdin");
+  assert.ok(liveShortStdin.cmdLength <= 14_000, `Deflated stdin outer command MUST stay compact (<=14K), got ${liveShortStdin.cmdLength}`);
+  assert.equal(liveShortStdin.stdinInput.includes("S+"), false, "Deflated stdin launcher MUST NOT stream 6.6KB S+ over PTY");
   assert.ok(liveShortStdin.stdinInput.includes("\nDL=__DYNAMIC_DL__\nGO\n"));
+  assert.ok(liveShortStdin.script.includes("$readySw=[Diagnostics.Stopwatch]::StartNew();Write-Output '===FP_LAUNCH_READY===';"));
   assert.equal(liveShortStdin.script.includes("===FP_NOW="), false);
 
   const localDesktopSrc = readFileSync(join(repoRoot, "client", "local-desktop.ts"), "utf8");
   assert.ok(
     localDesktopSrc.includes('if (code === "LAUNCH_TIMEOUT")') &&
+      localDesktopSrc.includes("function monotonicNowMs()") &&
       !localDesktopSrc.includes("clockOffsetMs") &&
       !localDesktopSrc.includes("===FP_NOW="),
-    "Client Windows SSH path MUST rely strictly on monotonic READY->DL->GO handshake without wall-clock offset state",
+    "Client Windows SSH path MUST use monotonicNowMs() and READY->DL+RM->GO without wall-clock offset state",
   );
 
   // End-to-end test: remote Windows desktop with `# ===FP_NOW=1===` in .ssh/config + delayed READY capture
-  // succeeds cleanly via monotonic DL=<relMs>\r\nGO\r\n and preserves aliases below the comment!
+  // sends ONE single compact PTY write (`A+` + `DL=` + `RM=` + `GO`, ZERO `S+`)!
   let capturedSshStdin = "";
+  let sshWriteCount = 0;
   const monoWinEnv = await loadZeroInstallBundle({
     navigatorMock: { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
     initialLocalStorage: {
@@ -5720,6 +5734,7 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
               return {
                 id: "launch-win-mono",
                 write: async (chunk: string) => {
+                  sshWriteCount += 1;
                   capturedSshStdin += chunk;
                   if (/(?:^|\r?\n)GO(?:\r?\n|$)/.test(capturedSshStdin)) sshDone = true;
                 },
@@ -5762,25 +5777,30 @@ test("Round 7 P1 fixes (server & Windows SSH epoch deadline): private startup st
     action: "open-ssh-terminal",
   });
   assert.equal(monoRes.status, "launched");
-  const dlMatch = /(?:^|\r?\n)DL=(\d+)\r?\nGO\r?\n/.exec(capturedSshStdin);
-  assert.ok(dlMatch, `Live Windows SSH MUST send monotonic DL=<ms>\\r\\nGO\\r\\n after READY, got: ${capturedSshStdin}`);
-  const sentDl = Number(dlMatch[1]);
+  assert.equal(sshWriteCount, 1, "Short Windows SSH launch MUST stream in 1 single compact PTY write");
+  assert.ok(capturedSshStdin.length < 512, `Short Windows SSH stdin MUST be <512B (no S+ payload), got ${capturedSshStdin.length}B`);
+  const dlRmMatch = /(?:^|\r?\n)DL=(\d+)\r?\nRM=(\d+)\r?\nGO\r?\n/.exec(capturedSshStdin);
+  assert.ok(dlRmMatch, `Live Windows SSH MUST send monotonic DL+RM+GO after READY, got: ${capturedSshStdin}`);
+  const sentDl = Number(dlRmMatch[1]);
+  const sentRm = Number(dlRmMatch[2]);
   assert.ok(sentDl >= 1_500 && sentDl <= 5_500, `Expected monotonic DL in [1500, 5500], got ${sentDl}`);
+  assert.ok(sentRm >= 1_500 && sentRm <= 10_000, `Expected monotonic RM in [1500, 10000], got ${sentRm}`);
   assert.equal(capturedSshStdin.includes("AT="), false, "Live Windows SSH MUST NOT emit wall-clock AT= records");
 
-  // Live Windows CI check: insufficient monotonic budget (DL=500) aborts cleanly with LAUNCH_TIMEOUT BEFORE spawning SSH!
+  // Live Windows CI check: late-delivered GO whose RM budget (from READY) is exhausted aborts cleanly with LAUNCH_TIMEOUT
+  // even when DL=2500 is fresh (proving R10 P1 #1 cannot spawn SSH after browser timeout)!
   if (process.platform === "win32") {
-    const lowBudgetCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
-    assert.equal(lowBudgetCmd.mode, "stdin");
-    const lowBudgetStdin = lowBudgetCmd.stdinInput.replace("DL=__DYNAMIC_DL__", "DL=500");
+    const lateGoCmd = env.localDesktop.buildWindowsSshLaunchCommand(["ssh", "dev@box"], "wt", 24_000, 4_000, true);
+    assert.equal(lateGoCmd.mode, "stdin");
+    const lateGoStdin = lateGoCmd.stdinInput.replace("DL=__DYNAMIC_DL__", "DL=2500\nRM=400");
     const outTimeout = execFileSync(
       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-      lowBudgetCmd.args,
-      { encoding: "utf8", input: lowBudgetStdin, timeout: 10_000 },
+      lateGoCmd.args,
+      { encoding: "utf8", input: lateGoStdin, timeout: 10_000 },
     );
     assert.ok(
       outTimeout.includes("===FP_LAUNCH_BLOCKED=LAUNCH_TIMEOUT==="),
-      `Insufficient monotonic DL budget MUST abort cleanly with LAUNCH_TIMEOUT before spawning SSH, got: ${outTimeout}`,
+      `Late GO whose RM budget from READY is exhausted MUST abort with LAUNCH_TIMEOUT even when DL=2500, got: ${outTimeout}`,
     );
   }
 });

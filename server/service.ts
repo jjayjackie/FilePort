@@ -404,20 +404,50 @@ export class FilePortService {
   private termStatusDirInitPromise: Promise<{ dev: bigint; ino: bigint }> | null = null;
   private termStartupSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private termStartupSweepAtMs = 0;
+  private staleTermStatusSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
 
   private async sweepStaleTermStatusFiles(): Promise<void> {
+    if (this.disposed) return;
+    if (this.staleTermStatusSweepTimer) {
+      clearTimeout(this.staleTermStatusSweepTimer);
+      this.staleTermStatusSweepTimer = null;
+    }
     const statusDir = join(this.dataDir, "term-status");
     const dirSt = await lstat(statusDir).catch(() => null);
     if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) return;
     const now = Date.now();
+    const trackedPaths = new Set<string>();
+    for (const entry of this.pendingTermStartups.values()) {
+      trackedPaths.add(entry.statusPath);
+    }
+    let earliestFollowUp = Number.POSITIVE_INFINITY;
     const names = await readdir(statusDir).catch(() => []);
     for (const name of names) {
       if (!name.endsWith(".txt")) continue;
       const full = join(statusDir, name);
+      if (trackedPaths.has(full)) continue;
       const st = await lstat(full).catch(() => null);
-      if (st && st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs >= TERM_STARTUP_STALE_SWEEP_AGE_MS) {
+      if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+      if (now - st.mtimeMs >= TERM_STARTUP_STALE_SWEEP_AGE_MS) {
         await unlink(full).catch(() => {});
+      } else {
+        const dueAt = st.mtimeMs + TERM_STARTUP_STALE_SWEEP_AGE_MS;
+        if (dueAt < earliestFollowUp) earliestFollowUp = dueAt;
       }
+    }
+    if (Number.isFinite(earliestFollowUp) && !this.disposed && !this.staleTermStatusSweepTimer) {
+      const delay = Math.max(50, earliestFollowUp - Date.now() + 50);
+      const timer = setTimeout(() => {
+        if (this.staleTermStatusSweepTimer === timer) {
+          this.staleTermStatusSweepTimer = null;
+        }
+        void this.sweepStaleTermStatusFiles().catch(() => {});
+      }, delay);
+      if (typeof (timer as { unref?: () => void }).unref === "function") {
+        (timer as { unref: () => void }).unref();
+      }
+      this.staleTermStatusSweepTimer = timer;
     }
   }
 
@@ -534,7 +564,9 @@ export class FilePortService {
       return { status: "error", error: "Terminal startup status token expired or invalid" };
     }
     if (cleanup) {
-      await unlink(entry.statusPath).catch(() => {});
+      // Mutate token state synchronously BEFORE awaiting unlink so a concurrent expiry timer
+      // firing during unlink cannot detach this entry from pendingTermStartups!
+      const statusPath = entry.statusPath;
       if (entry.resolved) {
         this.pendingTermStartups.delete(token);
         if (this.pendingTermStartups.size === 0 && this.termStartupSweepTimer) {
@@ -562,6 +594,7 @@ export class FilePortService {
         }
         this.scheduleTermStartupSweep();
       }
+      await unlink(statusPath).catch(() => {});
       return { status: "pending" };
     }
     if (entry.resolved) {
@@ -609,10 +642,15 @@ export class FilePortService {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     if (this.termStartupSweepTimer) {
       clearTimeout(this.termStartupSweepTimer);
       this.termStartupSweepTimer = null;
       this.termStartupSweepAtMs = 0;
+    }
+    if (this.staleTermStatusSweepTimer) {
+      clearTimeout(this.staleTermStatusSweepTimer);
+      this.staleTermStatusSweepTimer = null;
     }
     this.termStatusDirIdentity = null;
     this.termStatusDirInitPromise = null;
