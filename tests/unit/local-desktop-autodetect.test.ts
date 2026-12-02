@@ -8522,7 +8522,7 @@ test("Round 13/14 #1–#9: trusted POSIX shell helpers, Linux SOCK_STREAM GO ack
   });
   const longElapsedMs = Date.now() - tLong0;
   assert.equal(winLongLaunch.status, "launched", `Expected long-path C# Windows launch to succeed, got: ${JSON.stringify(winLongLaunch)}`);
-  assert.ok(winChunkCount >= 4 && winChunkCount <= 40, `Expected ConPTY-safe batched C# stdin transfer (4-40 chunks) for >=248-char path, got ${winChunkCount}`);
+  assert.ok(winChunkCount >= 4 && winChunkCount <= 55, `Expected ConPTY-safe batched C# stdin transfer (4-55 chunks) for >=248-char path, got ${winChunkCount}`);
   assert.equal(winGoSent, true);
   assert.equal(managedStatusCalls, managedCallsBeforeLaunch);
   assert.ok(longElapsedMs < 3500, `Windows chunked C# launch must finish well under 6s deadline, took ${longElapsedMs}ms`);

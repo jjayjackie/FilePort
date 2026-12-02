@@ -4996,7 +4996,7 @@ test("Codex Round 1 fixes: non-admin UNC fallback, Windows SSH 3K-path budget, W
     navigatorMock: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
     initialLocalStorage: {
       "@paseo:daemon-registry": JSON.stringify([
-        { serverId: "srv_win_to", label: "WIN-TO", connections: [{ id: "s-wto", type: "directSocket", path: "\\\\.\\pipe\\p-wto" }] },
+        { serverId: "srv_win_to", label: "WIN-TO", connections: [{ id: "s-wto", type: "directPipe", path: "\\\\.\\pipe\\p-wto" }] },
         { serverId: "srv_rem_to", label: "REM-TO", connections: [{ id: "s-rto", type: "remoteSsh", host: "alice@tobox.internal", daemonPort: 6767 }] },
       ]),
     },
