@@ -1606,11 +1606,12 @@ export async function launchNativeSshTerminal(
     if (wtPath) {
       const psPath =
         (await resolveWindowsExecForEnv(env, "powershell.exe")) ?? defaultTrustedWindowsPath("powershell.exe");
+      const shellPath = await resolvePreferredWindowsShellForEnv(env, preferredTerminalId, psPath);
       const innerB64 = buildWindowsEncodedSshLaunchScript(sshPath, argv.slice(1));
       try {
         await env.exec({
           command: wtPath,
-          args: ["new-tab", "--", psPath, "-NoProfile", "-EncodedCommand", innerB64],
+          args: ["new-tab", "--", shellPath, "-NoProfile", "-EncodedCommand", innerB64],
           cwd: getTrustedWindowsSystemRoot(),
           detached: false,
         });

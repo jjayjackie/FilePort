@@ -3488,7 +3488,10 @@ test("Round 3 Fixes (#1–#21): Win Base64/Pipe/Alias/LazySh, Linux re-walk/port
   assert.equal(winExecLog.length, 2);
   assert.match(winExecLog[1].command, /powershell\.exe$/i);
   const pidlEc = Buffer.from(winExecLog[1].args[winExecLog[1].args.indexOf("-EncodedCommand") + 1], "base64").toString("utf16le");
-  assert.ok(pidlEc.includes("SHOpenFolderAndSelectItems") && !pidlEc.includes("/select,"), "Windows server Reveal MUST use PIDL selection (#10)");
+  assert.ok(
+    pidlEc.includes("SHOpenFolderAndSelectItems") && pidlEc.includes("if(!$sel.Contains(','))"),
+    "Windows server Reveal MUST gate /select, on non-comma paths and use PIDL SHOpenFolderAndSelectItems for comma files (#10)",
+  );
 
   // #11 & #20: Windows 2-step `resolveAction` -> `openAction` (no reusableSnapshot) STILL runs `verifySelectedMountLive`
   //            with `localTargetPath` (mountvol check), and slow `executeAction` retry doesn't run redundant `discover(true)`!
@@ -4737,16 +4740,19 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
     "Untrusted commandline path MUST NOT be accepted as explicit_pwsh",
   );
 
-  // 4. Server launchNativeTerminalAtDir prefers trusted pwsh.exe inside Windows Terminal (and respects explicit preferredTerminalId='powershell')
+  // 4. Server launchNativeTerminalAtDir & launchNativeSshTerminal prefer trusted pwsh.exe inside Windows Terminal
+  //    (and respect explicit preferredTerminalId='powershell')
   const launchedWin: ExecCommand[] = [];
   const pwshEnv: DesktopLaunchEnvironment = {
     platform: "win32",
     hasGuiSession: () => true,
-    isExecutableAvailable: async (bin) => bin === "wt.exe" || bin === "pwsh.exe" || bin === "powershell.exe",
+    isExecutableAvailable: async (bin) =>
+      bin === "wt.exe" || bin === "pwsh.exe" || bin === "powershell.exe" || bin === "ssh.exe",
     resolveExecutablePath: async (bin) => {
       if (bin === "wt.exe") return "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe";
       if (bin === "pwsh.exe") return "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
       if (bin === "powershell.exe") return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      if (bin === "ssh.exe") return "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
       return null;
     },
     exec: async (cmd) => {
@@ -4755,7 +4761,14 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
   };
   await launchNativeTerminalAtDir(pwshEnv, "Z:\\project");
   await launchNativeTerminalAtDir(pwshEnv, "Z:\\project", "powershell");
-  assert.equal(launchedWin.length, 2);
+  await launchNativeSshTerminal(pwshEnv, {
+    host: "build.example.com",
+    user: "dev",
+    remoteDir: "/srv/app",
+    remoteFlavor: "posix",
+    remoteShellFlavor: "posix",
+  });
+  assert.equal(launchedWin.length, 3);
   const autoTermScript = Buffer.from(launchedWin[0].args[3] ?? "", "base64").toString("utf16le");
   const explicitPsScript = Buffer.from(launchedWin[1].args[3] ?? "", "base64").toString("utf16le");
   const extractPx = (ps: string) => {
@@ -4764,6 +4777,12 @@ test("Windows pwsh 7.x default shell detection, .NET Core AssemblyBuilder compat
   };
   assert.equal(extractPx(autoTermScript), "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Auto Windows terminal MUST launch pwsh.exe when installed");
   assert.equal(extractPx(explicitPsScript), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "Explicit preferredTerminalId='powershell' MUST launch Windows PowerShell");
+  assert.equal(launchedWin[2].args[2], "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "Windows SSH terminal MUST launch inside pwsh.exe when installed");
+  const sshClientPs = env.localDesktop.buildWindowsPowerShellLaunchSsh(["ssh", "-t", "dev@build.example.com"]);
+  assert.ok(
+    sshClientPs.includes("function FpShell(") && sshClientPs.includes("$psExe = FpShell $la $psFallback;"),
+    "Client Windows SSH launcher MUST resolve default pwsh.exe via FpShell instead of hardcoding Windows PowerShell 5.1",
+  );
   assert.ok(
     autoTermScript.includes("[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly") &&
       !autoTermScript.includes("[AppDomain]::CurrentDomain.DefineDynamicAssembly"),

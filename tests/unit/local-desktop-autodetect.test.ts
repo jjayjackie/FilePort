@@ -2580,6 +2580,22 @@ test("Round 8 #2, #5, #6, #7, #8, #13: platform-backed canonical verification, t
                 return { id: "probe-rem", capture: async () => ({ lines, totalLines: lines.length }), kill: async () => {} };
               }
               const lReq = extractVerifiedLaunchReq(opts);
+              if (lReq?.mode === "win-inline") {
+                const activeShare = verifyShareOverride ?? (remountAfterVerify ? "\\\\evil.example\\share" : phaseShare);
+                const shareBad = Boolean(
+                  lReq.expectedMountSource &&
+                    lReq.expectedMountSource.toLowerCase() !== activeShare.toLowerCase(),
+                );
+                if (!shareBad) winRemountSpawns += 1;
+                return {
+                  id: "launch-rem",
+                  capture: async () => ({
+                    lines: shareBad ? ["===FP_LAUNCH_BLOCKED=MOUNT_SHARE==="] : ["===FP_LAUNCH_OK==="],
+                    totalLines: 1,
+                  }),
+                  kill: async () => {},
+                };
+              }
               if (lReq?.mode === "win-stdin") {
                 let sBuf = "";
                 let sDone = false;
