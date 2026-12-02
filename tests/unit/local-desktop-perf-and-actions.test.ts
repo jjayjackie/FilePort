@@ -2352,18 +2352,22 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
   assert.equal(savedQb.sshPort, 2222, "Quick Bind MUST use refreshed sshPort from revalidateBridge (#18)");
 
   // 2e. Round 4 #21: QuickMountBindModal single-mount prefill MUST use refreshed effectiveSshHint (NOT stale prop sshTargetHint!)
-  const singleSshfsMount: DiscoveredMount = {
+  //     Use an SMB share named `/freshuser` on an unmatched host alias so autoMaterialize skips it and line 340's
+  //     single-mount prefill calls `inferBestRemotePrefixForMount` with `sshUser = parseSshTargetHint(effectiveSshHint)?.user`:
+  //     with refreshed `freshuser` -> matches `/freshuser` to `remoteHomePath` (`/home/sharedhome`);
+  //     with stale `staleuser` -> fails to match and would stay `/var/tmp`!
+  const singleSmbMount: DiscoveredMount = {
     mountId: "mnt-r4-21",
     liveInstanceId: undefined,
-    protocol: "sshfs",
+    protocol: "smb",
     localMountpoint: "Y:\\",
     remoteUri: null,
-    remoteHost: "10.20.30.40",
+    remoteHost: "smb-alias.local",
     remoteUser: null,
-    remotePort: 22,
-    remotePrefix: null,
+    remotePort: null,
+    remotePrefix: "/freshuser",
     mountRoot: null,
-    fsType: "WinFsp.Np",
+    fsType: "smb",
     requiresExplicitMapping: true,
     supportsPosixCwd: true,
     note: null,
@@ -2371,7 +2375,7 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
   const qbBridge4: RegisteredDesktopHostBridge = {
     ...qbBridge,
     key: "qb-r4-prefill",
-    discoverMounts: async () => ({ mounts: [singleSshfsMount], scannedAt: new Date().toISOString(), capabilities: capsWin }),
+    discoverMounts: async () => ({ mounts: [singleSmbMount], scannedAt: new Date().toISOString(), capabilities: capsWin }),
     listMappings: async () => ({ revision: "rev-0", mappings: [] }),
   };
   const qbHarness4 = makeConnHarness({ hosts: [] });
@@ -2386,7 +2390,7 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
       remoteHostLabel: "Linux Box",
       remotePrefix: "/var/tmp",
       remoteFlavor: "posix",
-      remoteHomePath: null,
+      remoteHomePath: "/home/sharedhome",
       sshTargetHint: "ssh://staleuser@10.20.30.40:22",
       skipInitialForceMountScan: true,
       revalidateBridge: async () => ({ ok: true, sshTargetHint: "ssh://freshuser@10.20.30.40:22" }),
@@ -2397,8 +2401,8 @@ test("Bug #2 (UI Scan Deduplication): SettingsScreen, QuickMountBindModal, and a
   const textInputs4 = findNodes(qbTree4, (n) => n.type === "TextInput");
   const remotePrefixVal4 = textInputs4.map((n) => String(n.props.value ?? ""));
   assert.ok(
-    remotePrefixVal4.includes("/home/freshuser"),
-    `Quick Bind single-mount prefill MUST use refreshed effectiveSshHint user (/home/freshuser), got: ${JSON.stringify(remotePrefixVal4)}`,
+    remotePrefixVal4.includes("/home/sharedhome"),
+    `Quick Bind single-mount prefill MUST use refreshed effectiveSshHint user (/home/sharedhome), got: ${JSON.stringify(remotePrefixVal4)}`,
   );
 });
 

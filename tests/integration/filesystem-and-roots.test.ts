@@ -841,8 +841,9 @@ test("Round 3 genuine cross-volume (EXDEV) trash put, trash restore, and move on
     assert.equal(await stat(join(wsDir, "nested-dir")).then(() => true, () => false), false);
   } finally {
     await svc.dispose();
-    await rm(volA, { recursive: true, force: true });
-    await rm(volB, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 30));
+    await rm(volA, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rm(volB, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
